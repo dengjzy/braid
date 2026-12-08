@@ -1,0 +1,657 @@
+//! UDP underlays and the local sidecar control and data planes.
+
+use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
+
+use tokio::net::UdpSocket;
+
+pub struct DirectTransport {
+    socket: UdpSocket,
+    dual_stack: bool,
+}
+
+impl DirectTransport {
+    pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
+        let dual_stack = addr.ip() == Ipv6Addr::UNSPECIFIED;
+        let socket = if dual_stack {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            socket.set_only_v6(false)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&addr.into())?;
+            UdpSocket::from_std(socket.into())?
+        } else {
+            UdpSocket::bind(addr).await?
+        };
+        Ok(Self { socket, dual_stack })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub async fn send_to(&self, packet: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        let addr = match addr {
+            SocketAddr::V4(ipv4) if self.dual_stack => {
+                SocketAddr::new(ipv4.ip().to_ipv6_mapped().into(), ipv4.port())
+            }
+            addr => addr,
+        };
+        self.socket.send_to(packet, addr).await
+    }
+
+    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (len, addr) = self.socket.recv_from(buffer).await?;
+        let addr = match addr {
+            SocketAddr::V6(ipv6) => ipv6
+                .ip()
+                .to_ipv4_mapped()
+                .map_or(addr, |ip| SocketAddr::new(ip.into(), ipv6.port())),
+            addr => addr,
+        };
+        Ok((len, addr))
+    }
+}
+
+/// Read one bounded NDJSON record, keeping partial bytes across cancellation.
+/// The caller clears the buffer after consuming a complete record.
+pub(crate) async fn read_ndjson_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> io::Result<bool> {
+    use braid_proto::rpc::MAX_NDJSON_LINE_LEN;
+    use tokio::io::AsyncBufReadExt;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return if line.is_empty() {
+                Ok(false)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unterminated NDJSON line",
+                ))
+            };
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let bytes = newline.map_or(chunk.len(), |index| index + 1);
+        if line.len() + bytes - usize::from(newline.is_some()) > MAX_NDJSON_LINE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NDJSON line exceeds 1 MiB",
+            ));
+        }
+        line.extend_from_slice(&chunk[..bytes]);
+        reader.consume(bytes);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use sidecar::{SidecarOptions, SidecarSnapshot, SidecarSupervisor};
+
+#[cfg(unix)]
+mod sidecar {
+    use super::{io, read_ndjson_line, SocketAddr, UdpSocket};
+    use anyhow::{anyhow, bail, ensure, Context, Result};
+    use braid_proto::ipc::{IpcDatagram, IPC_TOKEN_LEN, IPV6_HEADER_LEN, MAX_IPC_PAYLOAD};
+    use braid_proto::rpc::{
+        decode_ndjson, encode_ndjson, EventKind, EventNotification, Notification, PeersResult,
+        Request, Response, StartParams, StartResult, StatusResult, StopResult,
+    };
+    use rand::{rngs::OsRng, RngCore};
+    use serde::{de::DeserializeOwned, Serialize};
+    use serde_json::{Map, Value};
+    use sha2::{Digest, Sha256};
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::process::{Child, Command};
+    use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+    use tokio::time::{sleep, timeout, Instant};
+
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    const START_TIMEOUT: Duration = Duration::from_secs(30);
+    const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+    const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+    const MIN_RESTART_DELAY: Duration = Duration::from_secs(1);
+    const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
+
+    pub struct SidecarOptions {
+        pub binary: PathBuf,
+        pub sha256: Option<String>,
+        pub socket_dir: PathBuf,
+        pub node_name: String,
+        pub state_dir: PathBuf,
+        pub listen_port: u16,
+        pub driver_config: Map<String, Value>,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    pub struct SidecarSnapshot {
+        pub pid: Option<u32>,
+        pub start: Option<StartResult>,
+        pub restart_count: u64,
+        pub restart_delay_ms: Option<u64>,
+        pub last_error: Option<String>,
+        pub sha256: Option<String>,
+    }
+
+    struct SidecarState {
+        info: SidecarSnapshot,
+        data: Option<DataEndpoint>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct DataEndpoint {
+        addr: SocketAddr,
+        token: [u8; IPC_TOKEN_LEN],
+    }
+
+    /// Owns one loopback UDP socket and a task that starts and monitors the child.
+    pub struct SidecarSupervisor {
+        udp: UdpSocket,
+        state: watch::Receiver<SidecarState>,
+        notices: Mutex<broadcast::Receiver<Notification>>,
+        requests: mpsc::Sender<Call>,
+        next_id: AtomicU64,
+        stop: watch::Sender<bool>,
+        completion: watch::Receiver<Option<Result<(), String>>>,
+    }
+
+    impl SidecarSupervisor {
+        /// Bind the control socket and data port before scheduling the first launch.
+        /// Startup and restarts are visible through the snapshot and notifications.
+        pub async fn spawn(options: SidecarOptions) -> Result<Self> {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&options.state_dir)
+                .with_context(|| {
+                    format!(
+                        "creating sidecar state directory {}",
+                        options.state_dir.display()
+                    )
+                })?;
+            std::fs::create_dir_all(&options.socket_dir)
+                .context("creating sidecar socket directory")?;
+            let location = tempfile::Builder::new()
+                .prefix("br-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(&options.socket_dir)
+                .context("creating private sidecar socket directory")?;
+            std::fs::set_permissions(location.path(), std::fs::Permissions::from_mode(0o700))?;
+            let listener = UnixListener::bind(location.path().join("c"))
+                .context("binding sidecar control socket")?;
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let (state_tx, state) = watch::channel(SidecarState {
+                info: SidecarSnapshot {
+                    sha256: options.sha256.clone(),
+                    ..SidecarSnapshot::default()
+                },
+                data: None,
+            });
+            let (notices_tx, notices) = broadcast::channel(128);
+            let (requests, requests_rx) = mpsc::channel(32);
+            let (stop, stop_rx) = watch::channel(false);
+            let (completion_tx, completion) = watch::channel(None);
+            let task = SupervisorTask {
+                options,
+                listener,
+                location,
+                core_data_addr: udp.local_addr()?,
+                state: state_tx,
+                notices: notices_tx,
+                requests: requests_rx,
+                stop: stop_rx,
+            };
+            tokio::spawn(async move {
+                let result = task.run().await.map_err(|err| format!("{err:#}"));
+                completion_tx.send_replace(Some(result));
+            });
+            Ok(Self {
+                udp,
+                state,
+                notices: Mutex::new(notices),
+                requests,
+                next_id: AtomicU64::new(2),
+                stop,
+                completion,
+            })
+        }
+
+        pub fn snapshot(&self) -> SidecarSnapshot {
+            self.state.borrow().info.clone()
+        }
+
+        pub fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.udp.local_addr()
+        }
+
+        pub async fn status(&self) -> Result<StatusResult> {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            self.call(Request::status(id)).await
+        }
+
+        pub async fn peers(&self) -> Result<PeersResult> {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            self.call(Request::peers(id)).await
+        }
+
+        pub async fn stop(&self) -> Result<()> {
+            self.stop.send_replace(true);
+            let mut completion = self.completion.clone();
+            loop {
+                if let Some(result) = completion.borrow_and_update().clone() {
+                    return result.map_err(anyhow::Error::msg);
+                }
+                completion
+                    .changed()
+                    .await
+                    .context("sidecar supervisor exited")?;
+            }
+        }
+
+        pub async fn send_to(
+            &self,
+            payload: &[u8],
+            peer_addr: SocketAddr,
+            flags: u8,
+        ) -> Result<usize> {
+            let endpoint = self.endpoint()?;
+            let bytes = IpcDatagram {
+                token: endpoint.token,
+                flags,
+                peer_addr,
+                payload: payload.to_vec(),
+            }
+            .encode()?;
+            self.udp.send_to(&bytes, endpoint.addr).await?;
+            Ok(payload.len())
+        }
+
+        /// Discard invalid frames and accept traffic only from the current child.
+        pub async fn recv(&self) -> Result<IpcDatagram> {
+            let mut bytes = [0; IPV6_HEADER_LEN + MAX_IPC_PAYLOAD + 1];
+            loop {
+                let (len, addr) = self.udp.recv_from(&mut bytes).await?;
+                let Some(endpoint) = self
+                    .state
+                    .borrow()
+                    .data
+                    .filter(|endpoint| endpoint.addr == addr)
+                else {
+                    continue;
+                };
+                if let Ok(frame) = IpcDatagram::decode_with_token(&bytes[..len], &endpoint.token) {
+                    return Ok(frame);
+                }
+            }
+        }
+
+        pub async fn recv_notification(&self) -> Option<Notification> {
+            let mut notices = self.notices.lock().await;
+            loop {
+                match notices.recv().await {
+                    Ok(notification) => return Some(notification),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+
+        fn endpoint(&self) -> Result<DataEndpoint> {
+            self.state.borrow().data.context("sidecar is offline")
+        }
+
+        async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
+            self.endpoint()?;
+            let (reply, result) = oneshot::channel();
+            let response = timeout(RPC_TIMEOUT, async {
+                self.requests
+                    .send(Call { request, reply })
+                    .await
+                    .map_err(|_| anyhow!("sidecar supervisor exited"))?;
+                result.await.context("sidecar control connection closed")?
+            })
+            .await
+            .context("sidecar RPC timed out")??;
+            result_from_response(response)
+        }
+    }
+
+    impl Drop for SidecarSupervisor {
+        fn drop(&mut self) {
+            self.stop.send_replace(true);
+        }
+    }
+
+    struct Call {
+        request: Request,
+        reply: oneshot::Sender<Result<Response>>,
+    }
+
+    struct SupervisorTask {
+        options: SidecarOptions,
+        listener: UnixListener,
+        location: TempDir,
+        core_data_addr: SocketAddr,
+        state: watch::Sender<SidecarState>,
+        notices: broadcast::Sender<Notification>,
+        requests: mpsc::Receiver<Call>,
+        stop: watch::Receiver<bool>,
+    }
+
+    impl SupervisorTask {
+        async fn run(mut self) -> Result<()> {
+            let mut delay = MIN_RESTART_DELAY;
+            while !*self.stop.borrow() {
+                let launch = Launch {
+                    options: &self.options,
+                    listener: &self.listener,
+                    control_path: self.location.path().join("c"),
+                    core_data_addr: self.core_data_addr,
+                    state: &self.state,
+                    notices: &self.notices,
+                };
+                let launched = tokio::select! {
+                    biased;
+                    _ = self.stop.changed() => break,
+                    result = launch.run() => result,
+                };
+                let error = match launched {
+                    Ok((mut child, mut control)) => {
+                        let running_since = Instant::now();
+                        match self.serve(&mut child, &mut control).await {
+                            Ok(()) => {
+                                self.state.send_modify(|state| state.data = None);
+                                let result =
+                                    stop_child(&mut child, &mut control, &self.notices).await;
+                                self.clear_child();
+                                return result;
+                            }
+                            Err(err) => {
+                                let _ = child.kill().await;
+                                if running_since.elapsed() >= MAX_RESTART_DELAY {
+                                    delay = MIN_RESTART_DELAY;
+                                }
+                                err
+                            }
+                        }
+                    }
+                    Err(err) => err,
+                };
+                let message = format!("{error:#}");
+                self.state.send_modify(|state| {
+                    state.data = None;
+                    state.info.start = None;
+                    state.info.pid = None;
+                    state.info.restart_delay_ms = Some(delay.as_secs() * 1_000);
+                    state.info.last_error = Some(message.clone());
+                });
+                let _ = self.notices.send(Notification::event(EventNotification {
+                    kind: EventKind::Offline,
+                    message,
+                    peers: vec![],
+                }));
+                tokio::select! {
+                    biased;
+                    _ = self.stop.changed() => break,
+                    _ = sleep(delay) => {}
+                }
+                self.state.send_modify(|state| {
+                    state.info.restart_count += 1;
+                    state.info.restart_delay_ms = None;
+                });
+                delay = (delay * 2).min(MAX_RESTART_DELAY);
+            }
+            self.clear_child();
+            Ok(())
+        }
+
+        async fn serve(
+            &mut self,
+            child: &mut Child,
+            control: &mut ControlConnection,
+        ) -> Result<()> {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.stop.changed() => return Ok(()),
+                    exited = child.wait() => bail!("sidecar exited with {}", exited?),
+                    Some(call) = self.requests.recv() => {
+                        if call.reply.is_closed() {
+                            continue;
+                        }
+                        let response = tokio::select! {
+                            biased;
+                            _ = self.stop.changed() => return Ok(()),
+                            response = timeout(RPC_TIMEOUT, control.call(call.request, &self.notices)) => response,
+                        };
+                        match response {
+                            Ok(Ok(response)) => { let _ = call.reply.send(Ok(response)); }
+                            Ok(Err(err)) => {
+                                let _ = call.reply.send(Err(anyhow!(err.to_string())));
+                                return Err(err);
+                            }
+                            Err(_) => {
+                                let _ = call.reply.send(Err(anyhow!("sidecar RPC timed out")));
+                                bail!("sidecar RPC timed out");
+                            }
+                        }
+                    }
+                    incoming = control.read(&self.notices) => { incoming?; }
+                }
+            }
+        }
+
+        fn clear_child(&self) {
+            self.state.send_modify(|state| {
+                state.data = None;
+                state.info.pid = None;
+                state.info.start = None;
+                state.info.restart_delay_ms = None;
+            });
+        }
+    }
+
+    struct Launch<'a> {
+        options: &'a SidecarOptions,
+        listener: &'a UnixListener,
+        control_path: PathBuf,
+        core_data_addr: SocketAddr,
+        state: &'a watch::Sender<SidecarState>,
+        notices: &'a broadcast::Sender<Notification>,
+    }
+
+    impl Launch<'_> {
+        async fn run(self) -> Result<(Child, ControlConnection)> {
+            let binary = if let Some(expected) = &self.options.sha256 {
+                let binary = tokio::fs::canonicalize(&self.options.binary)
+                    .await
+                    .with_context(|| {
+                        format!("resolving sidecar {}", self.options.binary.display())
+                    })?;
+                verify_sha256(&binary, expected).await?;
+                binary
+            } else {
+                self.options.binary.clone()
+            };
+            // Discard connections queued by a previous child before accepting a new one.
+            loop {
+                tokio::select! {
+                    biased;
+                    connection = self.listener.accept() => { connection?; }
+                    _ = std::future::ready(()) => break,
+                }
+            }
+            let mut child = Command::new(&binary)
+                .arg("--control-sock")
+                .arg(self.control_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("launching sidecar {}", binary.display()))?;
+            self.state.send_modify(|state| state.info.pid = child.id());
+            let stream = tokio::select! {
+                result = timeout(CONNECT_TIMEOUT, self.listener.accept()) => {
+                    result.context("sidecar did not connect to the control socket")??.0
+                }
+                status = child.wait() => bail!("sidecar exited before connecting with {}", status?),
+            };
+            let mut control = ControlConnection::new(stream);
+            let mut token = [0; IPC_TOKEN_LEN];
+            OsRng.fill_bytes(&mut token);
+            let params = StartParams {
+                node_name: self.options.node_name.clone(),
+                state_dir: self
+                    .options
+                    .state_dir
+                    .to_str()
+                    .context("sidecar state directory must be UTF-8")?
+                    .to_owned(),
+                core_data_addr: self.core_data_addr,
+                ipc_token_hex: hex::encode(token),
+                listen_port: self.options.listen_port,
+                driver_config: self.options.driver_config.clone(),
+            };
+            let response = timeout(
+                START_TIMEOUT,
+                control.call(Request::start(1, params), self.notices),
+            )
+            .await
+            .context("sidecar start timed out")??;
+            let start: StartResult = result_from_response(response).context("starting sidecar")?;
+            let addr = start.sidecar_data_addr;
+            ensure!(
+                addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0 && addr != self.core_data_addr,
+                "sidecar returned an invalid loopback data address"
+            );
+            self.state.send_modify(|state| {
+                state.data = Some(DataEndpoint { addr, token });
+                state.info.start = Some(start);
+                state.info.last_error = None;
+            });
+            Ok((child, control))
+        }
+    }
+
+    async fn stop_child(
+        child: &mut Child,
+        control: &mut ControlConnection,
+        notices: &broadcast::Sender<Notification>,
+    ) -> Result<()> {
+        let stop = timeout(STOP_TIMEOUT, async {
+            let result: StopResult =
+                result_from_response(control.call(Request::stop(0), notices).await?)?;
+            ensure!(result.ok, "sidecar refused to stop");
+            let status = child.wait().await?;
+            ensure!(status.success(), "sidecar stopped with {status}");
+            Ok(())
+        })
+        .await
+        .context("sidecar graceful stop timed out")
+        .and_then(|result| result);
+        if stop.is_err() {
+            let _ = child.kill().await;
+        }
+        stop
+    }
+
+    struct ControlConnection {
+        reader: BufReader<OwnedReadHalf>,
+        writer: OwnedWriteHalf,
+        line: Vec<u8>,
+    }
+
+    impl ControlConnection {
+        fn new(stream: UnixStream) -> Self {
+            let (reader, writer) = stream.into_split();
+            Self {
+                reader: BufReader::new(reader),
+                writer,
+                line: Vec::new(),
+            }
+        }
+
+        async fn read(
+            &mut self,
+            notices: &broadcast::Sender<Notification>,
+        ) -> Result<Option<Response>> {
+            ensure!(
+                read_ndjson_line(&mut self.reader, &mut self.line).await?,
+                "sidecar closed the control socket"
+            );
+            let result = if let Ok(notification) = decode_ndjson::<Notification>(&self.line) {
+                let _ = notices.send(notification);
+                Ok(None)
+            } else {
+                decode_ndjson::<Response>(&self.line).map(Some)
+            };
+            self.line.clear();
+            result.context("invalid sidecar control message")
+        }
+
+        async fn call(
+            &mut self,
+            request: Request,
+            notices: &broadcast::Sender<Notification>,
+        ) -> Result<Response> {
+            self.writer.write_all(&encode_ndjson(&request)?).await?;
+            loop {
+                if let Some(response) = self.read(notices).await? {
+                    if response.id == request.id {
+                        return Ok(response);
+                    }
+                }
+            }
+        }
+    }
+
+    fn result_from_response<T: DeserializeOwned>(response: Response) -> Result<T> {
+        let value = response
+            .into_result()
+            .map_err(|err| anyhow!("sidecar RPC error {}: {}", err.code, err.message))?;
+        serde_json::from_value(value).context("invalid sidecar RPC result")
+    }
+
+    async fn verify_sha256(binary: &Path, expected: &str) -> Result<()> {
+        let expected: [u8; 32] = hex::decode(expected)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .context("sidecar SHA-256 must be 64 hexadecimal characters")?;
+        let mut file = tokio::fs::File::open(binary)
+            .await
+            .with_context(|| format!("opening sidecar binary {} for SHA-256", binary.display()))?;
+        let mut hash = Sha256::new();
+        let mut bytes = [0; 8192];
+        loop {
+            let count = file.read(&mut bytes).await?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&bytes[..count]);
+        }
+        let actual: [u8; 32] = hash.finalize().into();
+        ensure!(
+            actual == expected,
+            "SHA-256 mismatch for sidecar {}",
+            binary.display()
+        );
+        Ok(())
+    }
+}

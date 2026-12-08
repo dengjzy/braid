@@ -1,3 +1,288 @@
-fn main() {
-    println!("braid bootstrap");
+use anyhow::{Context, Result};
+use braid_core::admin::{self, AdminServer, PingResult};
+use braid_core::config::BraidConfig;
+use braid_core::engine::{BraidEngine, EngineOptions, EngineStatus, PingRound};
+use braid_core::hosts::HostsSync;
+use braid_core::identity::Identity;
+use braid_core::link_router::RouterEvent;
+use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::signal::unix::{signal, SignalKind};
+
+#[derive(Parser)]
+#[command(about = "Run and inspect a Braid overlay node", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a private identity file and print the public key.
+    Keygen {
+        #[arg(long, default_value = "identity.key")]
+        out: PathBuf,
+    },
+    /// Parse and validate a Braid configuration file.
+    CheckConfig {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Run the Braid node in the foreground.
+    Up {
+        #[arg(long)]
+        config: PathBuf,
+        /// Start the engine and admin socket without system TUN or hosts changes.
+        #[arg(long)]
+        no_tun: bool,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Show the peer × link matrix.
+    Status {
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure each link and the fused path to a peer.
+    Ping {
+        peer: String,
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..=100))]
+        count: u16,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Show recent routing events.
+    Events {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Show active components and sidecar process state.
+    Components {
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Keygen { out } => {
+            let identity = Identity::generate();
+            identity
+                .write(&out)
+                .with_context(|| format!("write identity to {}", out.display()))?;
+            println!("{}", identity.public_key_string());
+        }
+        Command::CheckConfig { config } => {
+            let parsed = BraidConfig::load(&config)?;
+            println!(
+                "Configuration valid for {} ({})",
+                parsed.node, parsed.overlay.ip
+            );
+        }
+        Command::Up {
+            config,
+            no_tun,
+            admin_sock,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_writer(std::io::stderr)
+                .init();
+            run_node(
+                &config,
+                no_tun,
+                admin_sock.unwrap_or_else(admin::default_socket_path),
+            )
+            .await?;
+        }
+        Command::Status { admin_sock, json } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let status: EngineStatus = admin::call(&path, "status", json!({})).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print_status(&status);
+            }
+        }
+        Command::Ping {
+            peer,
+            count,
+            admin_sock,
+        } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let result: PingResult =
+                admin::call(&path, "ping", json!({ "peer": peer, "count": count })).await?;
+            print_ping(&result.peer, &result.rounds);
+        }
+        Command::Events { limit, admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let events: Vec<RouterEvent> =
+                admin::call(&path, "events", json!({ "limit": limit })).await?;
+            for event in events {
+                println!(
+                    "{}  {}  {} → {}  {:?}  {} ms",
+                    event.timestamp,
+                    event.peer,
+                    event.old_link.as_deref().unwrap_or("—"),
+                    event.new_link.as_deref().unwrap_or("—"),
+                    event.reason,
+                    event.detection_ms
+                );
+            }
+        }
+        Command::Components { admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let components: Value = admin::call(&path, "components", json!({})).await?;
+            println!("{}", serde_json::to_string_pretty(&components)?);
+        }
+    }
+    Ok(())
+}
+
+async fn run_node(config_path: &Path, no_tun: bool, socket: PathBuf) -> Result<()> {
+    let config_path = config_path
+        .canonicalize()
+        .with_context(|| format!("locate configuration {}", config_path.display()))?;
+    let base = config_path
+        .parent()
+        .context("configuration has no parent directory")?;
+    let config = BraidConfig::load(&config_path)?;
+    let identity = Identity::load(config.private_key_path(base))?;
+    let options = EngineOptions::from_config(&config, base)?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+
+    let (device, channel): (Arc<dyn PacketDevice>, _) = if no_tun {
+        let (device, channel) = ChannelPacketDevice::new(config.overlay.mtu, 16);
+        (Arc::new(device), Some(channel))
+    } else {
+        (
+            Arc::new(TunDevice::new(
+                config.overlay.ip,
+                config.overlay.cidr,
+                config.overlay.mtu,
+            )?),
+            None,
+        )
+    };
+    let mut hosts = if !no_tun && config.overlay.hosts_sync {
+        let node = std::iter::once((config.node.as_str(), config.overlay.ip));
+        let peers = config
+            .peers
+            .iter()
+            .map(|(name, peer)| (name.as_str(), peer.ip));
+        Some(HostsSync::install("/etc/hosts", node.chain(peers)).context("update /etc/hosts")?)
+    } else {
+        None
+    };
+
+    let mut engine = BraidEngine::start(config, identity, device, options).await?;
+    let admin = match AdminServer::start(&socket, engine.handle()).await {
+        Ok(admin) => admin,
+        Err(error) => {
+            let _ = engine.shutdown().await;
+            return Err(error);
+        }
+    };
+    let drain =
+        channel.map(|mut port| tokio::spawn(async move { while port.recv().await.is_some() {} }));
+    let result = tokio::select! {
+        _ = interrupt.recv() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+        result = engine.wait() => result,
+    };
+    drop(admin);
+    let stopped = engine.shutdown().await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    let removed = if let Some(hosts) = &mut hosts {
+        hosts
+            .remove()
+            .context("remove Braid entries from /etc/hosts")
+    } else {
+        Ok(())
+    };
+    result.and(stopped).and(removed)
+}
+
+fn print_status(status: &EngineStatus) {
+    println!("{} ({})", status.node, status.overlay_ip);
+    println!(
+        "{:<18} {:<35} {:<27} {:>10} {:>8} {:<7} Route",
+        "Peer", "Link", "State", "RTT", "Loss", "Path"
+    );
+    for (name, peer) in &status.peers {
+        if peer.links.is_empty() {
+            println!("{name:<18} —");
+        }
+        for link in &peer.links {
+            let state = format!("{:?}", link.state);
+            let route = if link.primary {
+                "primary"
+            } else if link.backup {
+                "backup"
+            } else {
+                "—"
+            };
+            let path = if link.tcp {
+                "TCP"
+            } else if link.relay {
+                "relay"
+            } else {
+                "direct"
+            };
+            let rtt = link
+                .rtt_ms
+                .map_or_else(|| "—".into(), |rtt| format!("{rtt:.1} ms"));
+            println!(
+                "{name:<18} {:<35} {state:<27} {rtt:>10} {:>7.1}% {path:<7} {route}",
+                link.id,
+                link.loss_rate * 100.0
+            );
+        }
+    }
+}
+
+fn print_ping(peer: &str, rounds: &[PingRound]) {
+    let links: BTreeSet<_> = rounds.iter().flat_map(|round| round.links.keys()).collect();
+    for link in links {
+        let samples = rounds
+            .iter()
+            .map(|round| round.links.get(link).copied().flatten());
+        print_samples(peer, link, samples, rounds.len());
+    }
+    print_samples(
+        peer,
+        "fused",
+        rounds.iter().map(|round| round.fused_ms),
+        rounds.len(),
+    );
+}
+
+fn print_samples(peer: &str, link: &str, samples: impl Iterator<Item = Option<f64>>, count: usize) {
+    let measured: Vec<_> = samples.flatten().collect();
+    let average = if measured.is_empty() {
+        "—".to_owned()
+    } else {
+        format!(
+            "{:.2} ms",
+            measured.iter().sum::<f64>() / measured.len() as f64
+        )
+    };
+    println!(
+        "{peer}  {link}  {}/{} replies  avg {average}",
+        measured.len(),
+        count
+    );
 }

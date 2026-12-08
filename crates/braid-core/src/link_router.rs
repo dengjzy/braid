@@ -1,0 +1,1051 @@
+use braid_proto::packet::PacketClass;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const ACTIVE_PROBE_INTERVAL: Duration = Duration::from_millis(400);
+const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(20);
+const ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_RETRY: Duration = Duration::from_secs(1);
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const SAMPLE_COUNT: usize = 30;
+const EVENT_CAPACITY: usize = 256;
+const EWMA_WEIGHT: f64 = 0.2;
+const BETTER_COST_ROUNDS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeMode {
+    ActiveProbe,
+    IdleProbe,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkState {
+    Idle,
+    Handshaking,
+    Up { mode: ProbeMode },
+    Suspect,
+    Down,
+}
+
+impl LinkState {
+    fn is_up(self) -> bool {
+        matches!(self, Self::Up { .. })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LinkStatus {
+    pub id: String,
+    #[serde(flatten)]
+    pub state: LinkState,
+    pub rtt_ms: Option<f64>,
+    pub loss_rate: f64,
+    pub jitter_ms: f64,
+    pub cost: Option<f64>,
+    pub relay: bool,
+    pub tcp: bool,
+    pub primary: bool,
+    pub backup: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReason {
+    LinkAvailable,
+    BetterCost,
+    ProbeTimeout,
+    SidecarOffline,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RouterEvent {
+    /// Milliseconds since the Unix epoch.
+    pub timestamp: u64,
+    pub peer: String,
+    pub old_link: Option<String>,
+    pub new_link: Option<String>,
+    pub reason: SwitchReason,
+    pub detection_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkAction {
+    Handshake {
+        peer: String,
+        link: String,
+    },
+    Probe {
+        peer: String,
+        link: String,
+        sequence: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct LinkRouter {
+    peers: BTreeMap<String, PeerRoutes>,
+    events: VecDeque<RouterEvent>,
+    hysteresis: f64,
+    dup_rate_limit: usize,
+    dup_max_rtt_diff_ms: f64,
+}
+
+impl LinkRouter {
+    pub fn new(hysteresis: f64, dup_rate_limit: usize, dup_max_rtt_diff: Duration) -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            events: VecDeque::with_capacity(EVENT_CAPACITY),
+            hysteresis,
+            dup_rate_limit,
+            dup_max_rtt_diff_ms: milliseconds(dup_max_rtt_diff),
+        }
+    }
+
+    pub fn add_link(&mut self, peer: &str, link: &str, relay: bool, tcp: bool, now: Instant) {
+        self.peers
+            .entry(peer.to_owned())
+            .or_insert_with(|| PeerRoutes::new(self.dup_rate_limit, now))
+            .links
+            .entry(link.to_owned())
+            .or_insert_with(|| Link::new(relay, tcp, now));
+    }
+
+    pub fn set_preference(&mut self, peer: &str, preference: Vec<String>) {
+        self.peers
+            .entry(peer.to_owned())
+            .or_insert_with(|| PeerRoutes::new(self.dup_rate_limit, Instant::now()))
+            .preference = preference;
+    }
+
+    pub fn set_link_path(&mut self, peer: &str, link: &str, relay: bool, tcp: bool, _now: Instant) {
+        if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
+            link.relay = relay;
+            link.tcp = tcp;
+        }
+    }
+
+    pub fn set_link_hints(
+        &mut self,
+        peer: &str,
+        link: &str,
+        relay: bool,
+        tcp: bool,
+        _now: Instant,
+    ) {
+        if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
+            link.relay |= relay;
+            link.tcp |= tcp;
+        }
+    }
+
+    pub fn mark_established(&mut self, peer: &str, link: &str, now: Instant) {
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let mode = routes.probe_mode(now);
+        let Some(link) = routes.links.get_mut(link) else {
+            return;
+        };
+        if !link.offline
+            && matches!(
+                link.state,
+                LinkState::Idle | LinkState::Handshaking | LinkState::Down
+            )
+        {
+            link.pending.clear();
+            link.become_up(mode, now);
+        }
+        let event = routes.ensure_primary(peer, SwitchReason::LinkAvailable, Duration::ZERO);
+        self.record(event);
+    }
+
+    pub fn mark_offline(&mut self, peer: &str, link: &str, now: Instant) {
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let Some(link) = routes.links.get_mut(link) else {
+            return;
+        };
+        link.offline = true;
+        if link.state != LinkState::Down {
+            link.become_down(now);
+        }
+        let event = routes.ensure_primary(peer, SwitchReason::SidecarOffline, Duration::ZERO);
+        self.record(event);
+    }
+
+    pub fn mark_online(&mut self, peer: &str, link: &str, _now: Instant) {
+        if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
+            link.offline = false;
+        }
+    }
+
+    pub fn note_traffic(&mut self, peer: &str, now: Instant) {
+        if let Some(routes) = self.peers.get_mut(peer) {
+            routes.last_data = Some(now);
+            for link in routes.links.values_mut() {
+                link.set_probe_mode(ProbeMode::ActiveProbe, now);
+            }
+        }
+    }
+
+    pub fn probe_ack(&mut self, peer: &str, link: &str, sequence: u64, now: Instant) {
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let mode = routes.probe_mode(now);
+        let Some(link) = routes.links.get_mut(link) else {
+            return;
+        };
+        if link.acknowledge(sequence, mode, now) {
+            let event = routes.ensure_primary(peer, SwitchReason::LinkAvailable, Duration::ZERO);
+            self.record(event);
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<LinkAction> {
+        let mut actions = Vec::new();
+        let mut events = Vec::new();
+        for (peer, routes) in &mut self.peers {
+            let mode = routes.probe_mode(now);
+            let mut detection = None;
+            for (id, link) in &mut routes.links {
+                let detected = link.poll(peer, id, mode, now, &mut actions);
+                if routes.primary.as_ref() == Some(id) {
+                    detection = detected;
+                }
+            }
+            if let Some(detection) = detection {
+                events.extend(routes.ensure_primary(peer, SwitchReason::ProbeTimeout, detection));
+            } else {
+                events.extend(routes.ensure_primary(
+                    peer,
+                    SwitchReason::LinkAvailable,
+                    Duration::ZERO,
+                ));
+            }
+            events.extend(routes.evaluate(peer, self.hysteresis, now));
+        }
+        for event in events {
+            self.record(Some(event));
+        }
+        actions
+    }
+
+    /// Plan a single encrypted frame. The engine sends the same frame on both links.
+    pub fn plan(
+        &mut self,
+        peer: &str,
+        class: PacketClass,
+        bytes: usize,
+        now: Instant,
+    ) -> Vec<String> {
+        if bytes != 0 {
+            self.note_traffic(peer, now);
+        }
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        let Some(primary) = routes.primary.clone() else {
+            return Vec::new();
+        };
+        routes.egress.record(bytes, now);
+        match class {
+            PacketClass::Bulk | PacketClass::Other => vec![primary],
+            PacketClass::Icmp => routes.top_two(),
+            PacketClass::TcpControl => {
+                let top_two = routes.top_two();
+                if top_two.len() == 2 && routes.control_bucket.take(bytes, now) {
+                    top_two
+                } else {
+                    vec![primary]
+                }
+            }
+            PacketClass::SmallInteractive => {
+                let backup = routes.best_up(Some(&primary));
+                let mut plan = vec![primary];
+                if let Some((id, link)) = backup {
+                    let primary_rtt = routes.links[&plan[0]].metrics.rtt_ms;
+                    let eligible_rtt = link.metrics.rtt_ms.zip(primary_rtt).is_some_and(
+                        |(backup_rtt, primary_rtt)| {
+                            backup_rtt - primary_rtt < self.dup_max_rtt_diff_ms
+                        },
+                    );
+                    if routes.egress.total < self.dup_rate_limit
+                        && eligible_rtt
+                        && link.metrics.loss() < 0.2
+                    {
+                        plan.push(id.to_owned());
+                    }
+                }
+                plan
+            }
+        }
+    }
+
+    pub fn primary(&self, peer: &str) -> Option<&str> {
+        self.peers.get(peer)?.primary.as_deref()
+    }
+
+    pub fn links(&self, peer: &str) -> Vec<LinkStatus> {
+        let Some(routes) = self.peers.get(peer) else {
+            return Vec::new();
+        };
+        let backup = routes.best_up(routes.primary.as_deref()).map(|(id, _)| id);
+        routes
+            .links
+            .iter()
+            .map(|(id, link)| LinkStatus {
+                id: id.clone(),
+                state: link.state,
+                rtt_ms: link.metrics.rtt_ms,
+                loss_rate: link.metrics.loss(),
+                jitter_ms: link.metrics.jitter_ms,
+                cost: link.state.is_up().then(|| link.cost()),
+                relay: link.relay,
+                tcp: link.tcp,
+                primary: routes.primary.as_ref() == Some(id),
+                backup: backup == Some(id),
+            })
+            .collect()
+    }
+
+    /// The newest events appear first.
+    pub fn events(&self, limit: usize) -> Vec<RouterEvent> {
+        self.events.iter().rev().take(limit).cloned().collect()
+    }
+
+    fn record(&mut self, event: Option<RouterEvent>) {
+        if let Some(event) = event {
+            if self.events.len() == EVENT_CAPACITY {
+                self.events.pop_front();
+            }
+            self.events.push_back(event);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PeerRoutes {
+    links: BTreeMap<String, Link>,
+    primary: Option<String>,
+    preference: Vec<String>,
+    candidate: Option<(String, u8)>,
+    next_evaluation: Instant,
+    last_data: Option<Instant>,
+    egress: EgressRate,
+    control_bucket: TokenBucket,
+}
+
+impl PeerRoutes {
+    fn new(dup_rate: usize, now: Instant) -> Self {
+        Self {
+            links: BTreeMap::new(),
+            primary: None,
+            preference: Vec::new(),
+            candidate: None,
+            next_evaluation: now,
+            last_data: None,
+            egress: EgressRate::new(dup_rate),
+            control_bucket: TokenBucket::new(dup_rate, now),
+        }
+    }
+
+    fn probe_mode(&self, now: Instant) -> ProbeMode {
+        if self
+            .last_data
+            .is_some_and(|sent| now.saturating_duration_since(sent) < ACTIVE_WINDOW)
+        {
+            ProbeMode::ActiveProbe
+        } else {
+            ProbeMode::IdleProbe
+        }
+    }
+
+    fn rank(&self, id: &str) -> usize {
+        // Several Direct endpoints may share the configured "direct" preference.
+        let driver = id.split_once('/').map_or(id, |(driver, _)| driver);
+        self.preference
+            .iter()
+            .position(|preferred| preferred == id || preferred == driver)
+            .unwrap_or(usize::MAX)
+    }
+
+    fn best_up(&self, exclude: Option<&str>) -> Option<(&str, &Link)> {
+        self.links
+            .iter()
+            .filter(|(id, link)| link.state.is_up() && exclude != Some(id.as_str()))
+            .min_by(|(left_id, left), (right_id, right)| {
+                left.cost()
+                    .total_cmp(&right.cost())
+                    .then_with(|| self.rank(left_id).cmp(&self.rank(right_id)))
+                    .then_with(|| left_id.cmp(right_id))
+            })
+            .map(|(id, link)| (id.as_str(), link))
+    }
+
+    fn top_two(&self) -> Vec<String> {
+        let Some((best, _)) = self.best_up(None) else {
+            return Vec::new();
+        };
+        let mut links = vec![best.to_owned()];
+        if let Some((backup, _)) = self.best_up(Some(best)) {
+            links.push(backup.to_owned());
+        }
+        links
+    }
+
+    fn ensure_primary(
+        &mut self,
+        peer: &str,
+        reason: SwitchReason,
+        detection: Duration,
+    ) -> Option<RouterEvent> {
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|id| self.links[id].state.is_up())
+        {
+            return None;
+        }
+        let next = self.best_up(None).map(|(id, _)| id.to_owned());
+        self.switch(peer, next, reason, detection)
+    }
+
+    fn evaluate(&mut self, peer: &str, hysteresis: f64, now: Instant) -> Option<RouterEvent> {
+        if now < self.next_evaluation {
+            return None;
+        }
+        self.next_evaluation = now + ACTIVE_PROBE_INTERVAL;
+        if let Some(primary) = self.primary.as_deref() {
+            let primary_cost = self.links[primary].cost();
+            if let Some((candidate, link)) = self.best_up(Some(primary)) {
+                let candidate_cost = link.cost();
+                if candidate_cost < primary_cost
+                    && candidate_cost <= primary_cost * (1.0 - hysteresis)
+                {
+                    let rounds = self.candidate.as_ref().map_or(1, |(previous, rounds)| {
+                        if previous == candidate {
+                            rounds + 1
+                        } else {
+                            1
+                        }
+                    });
+                    let candidate = candidate.to_owned();
+                    if rounds == BETTER_COST_ROUNDS {
+                        return self.switch(
+                            peer,
+                            Some(candidate),
+                            SwitchReason::BetterCost,
+                            Duration::ZERO,
+                        );
+                    }
+                    self.candidate = Some((candidate, rounds));
+                    return None;
+                }
+            }
+        }
+        self.candidate = None;
+        None
+    }
+
+    fn switch(
+        &mut self,
+        peer: &str,
+        next: Option<String>,
+        reason: SwitchReason,
+        detection: Duration,
+    ) -> Option<RouterEvent> {
+        if self.primary == next {
+            return None;
+        }
+        self.candidate = None;
+        let old_link = std::mem::replace(&mut self.primary, next.clone());
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Some(RouterEvent {
+            timestamp: integer_ms(timestamp),
+            peer: peer.to_owned(),
+            old_link,
+            new_link: next,
+            reason,
+            detection_ms: integer_ms(detection),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Link {
+    state: LinkState,
+    offline: bool,
+    relay: bool,
+    tcp: bool,
+    metrics: ProbeMetrics,
+    probe_sequence: u64,
+    pending: VecDeque<(u64, Instant)>,
+    next_probe: Instant,
+    watchdog_anchor: Instant,
+    first_missed_probe: Option<Instant>,
+    successes: u8,
+    failures: u8,
+    handshake_deadline: Instant,
+    next_handshake: Instant,
+    retry_at: Instant,
+    backoff: Duration,
+}
+
+impl Link {
+    fn new(relay: bool, tcp: bool, now: Instant) -> Self {
+        Self {
+            state: LinkState::Idle,
+            offline: false,
+            relay,
+            tcp,
+            metrics: ProbeMetrics::default(),
+            probe_sequence: 0,
+            pending: VecDeque::new(),
+            next_probe: now,
+            watchdog_anchor: now,
+            first_missed_probe: None,
+            successes: 0,
+            failures: 0,
+            handshake_deadline: now,
+            next_handshake: now,
+            retry_at: now,
+            backoff: MIN_BACKOFF,
+        }
+    }
+
+    fn become_up(&mut self, mode: ProbeMode, now: Instant) {
+        self.state = LinkState::Up { mode };
+        self.backoff = MIN_BACKOFF;
+        self.watchdog_anchor = now;
+        self.next_probe = now;
+        self.reset_streaks();
+    }
+
+    fn become_down(&mut self, now: Instant) {
+        self.state = LinkState::Down;
+        self.retry_at = now + self.backoff;
+        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        self.pending.clear();
+        self.reset_streaks();
+    }
+
+    fn reset_streaks(&mut self) {
+        self.successes = 0;
+        self.failures = 0;
+        self.first_missed_probe = None;
+    }
+
+    fn set_probe_mode(&mut self, mode: ProbeMode, now: Instant) {
+        if let LinkState::Up { mode: previous } = self.state {
+            if previous != mode {
+                self.state = LinkState::Up { mode };
+                self.next_probe = match mode {
+                    ProbeMode::ActiveProbe => now,
+                    ProbeMode::IdleProbe => now + IDLE_PROBE_INTERVAL,
+                };
+                self.watchdog_anchor = now;
+            }
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        let rtt_ms = self.metrics.rtt_ms.unwrap_or_default();
+        Duration::from_secs_f64(rtt_ms * 0.003).max(MIN_PROBE_TIMEOUT)
+    }
+
+    fn acknowledge(&mut self, sequence: u64, mode: ProbeMode, now: Instant) -> bool {
+        let Some(index) = self.pending.iter().position(|(seq, _)| *seq == sequence) else {
+            return false;
+        };
+        let (_, sent) = self.pending.remove(index).expect("pending probe index");
+        let elapsed = now.saturating_duration_since(sent);
+        if elapsed > self.timeout() {
+            self.miss(sent, now);
+            return false;
+        }
+        self.metrics.record(Some(milliseconds(elapsed)));
+        self.watchdog_anchor = now;
+        self.first_missed_probe = None;
+        self.failures = 0;
+        self.successes = self.successes.saturating_add(1);
+        let handshaking = self.state == LinkState::Handshaking;
+        if handshaking || (self.state == LinkState::Suspect && self.successes >= 5) {
+            if handshaking {
+                // Earlier probes may have been skipped while session keys were unavailable.
+                self.pending.clear();
+            }
+            self.become_up(mode, now);
+            self.next_probe = now + probe_interval(mode);
+        }
+        true
+    }
+
+    fn cost(&self) -> f64 {
+        self.metrics.rtt_ms.unwrap_or(500.0) * (1.0 + 5.0 * self.metrics.loss())
+            + if self.relay { 30.0 } else { 0.0 }
+            + if self.tcp { 100.0 } else { 0.0 }
+            + self.metrics.jitter_ms
+    }
+
+    fn miss(&mut self, sent: Instant, now: Instant) {
+        if self.state == LinkState::Handshaking {
+            return;
+        }
+        self.metrics.record(None);
+        self.first_missed_probe.get_or_insert(sent);
+        self.failures = self.failures.saturating_add(1);
+        self.successes = 0;
+        if self.state == LinkState::Suspect && self.failures >= 5 {
+            self.become_down(now);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        peer: &str,
+        id: &str,
+        mode: ProbeMode,
+        now: Instant,
+        actions: &mut Vec<LinkAction>,
+    ) -> Option<Duration> {
+        if self.offline {
+            return None;
+        }
+        self.set_probe_mode(mode, now);
+        let timeout = self.timeout();
+        while self
+            .pending
+            .front()
+            .is_some_and(|(_, sent)| now.saturating_duration_since(*sent) >= timeout)
+        {
+            if let Some((_, sent)) = self.pending.pop_front() {
+                self.miss(sent, now);
+            }
+        }
+
+        let mut detection = None;
+        if let LinkState::Up { mode } = self.state {
+            // During idle keep-alive, the deadline starts when a probe is sent.
+            let anchor = match mode {
+                ProbeMode::ActiveProbe => Some(self.watchdog_anchor),
+                ProbeMode::IdleProbe => self
+                    .first_missed_probe
+                    .or_else(|| self.pending.front().map(|p| p.1)),
+            };
+            let elapsed = anchor.map(|start| now.saturating_duration_since(start));
+            if self.failures >= 2 || elapsed.is_some_and(|elapsed| elapsed >= timeout) {
+                self.state = LinkState::Suspect;
+                self.successes = 0;
+                self.next_probe = now;
+                detection = Some(elapsed.unwrap_or_default());
+            }
+        }
+
+        match self.state {
+            LinkState::Idle => self.begin_handshake(peer, id, now, actions),
+            LinkState::Down if now >= self.retry_at => {
+                self.begin_handshake(peer, id, now, actions);
+            }
+            LinkState::Handshaking if now >= self.handshake_deadline => self.become_down(now),
+            LinkState::Handshaking => {
+                if now >= self.next_handshake {
+                    self.send_handshake(peer, id, now, actions);
+                }
+                self.maybe_probe(peer, id, ACTIVE_PROBE_INTERVAL, now, actions);
+            }
+            LinkState::Up { mode } => {
+                self.maybe_probe(peer, id, probe_interval(mode), now, actions);
+            }
+            LinkState::Suspect => self.maybe_probe(peer, id, ACTIVE_PROBE_INTERVAL, now, actions),
+            LinkState::Down => {}
+        }
+        detection
+    }
+
+    fn begin_handshake(
+        &mut self,
+        peer: &str,
+        id: &str,
+        now: Instant,
+        actions: &mut Vec<LinkAction>,
+    ) {
+        self.state = LinkState::Handshaking;
+        self.handshake_deadline = now + HANDSHAKE_TIMEOUT;
+        self.next_probe = now;
+        self.send_handshake(peer, id, now, actions);
+    }
+
+    fn send_handshake(
+        &mut self,
+        peer: &str,
+        id: &str,
+        now: Instant,
+        actions: &mut Vec<LinkAction>,
+    ) {
+        self.next_handshake = now + HANDSHAKE_RETRY;
+        actions.push(LinkAction::Handshake {
+            peer: peer.to_owned(),
+            link: id.to_owned(),
+        });
+    }
+
+    fn maybe_probe(
+        &mut self,
+        peer: &str,
+        id: &str,
+        interval: Duration,
+        now: Instant,
+        actions: &mut Vec<LinkAction>,
+    ) {
+        if now >= self.next_probe {
+            let sequence = self.probe_sequence;
+            self.probe_sequence = self.probe_sequence.wrapping_add(1);
+            self.pending.push_back((sequence, now));
+            self.next_probe = now + interval;
+            actions.push(LinkAction::Probe {
+                peer: peer.to_owned(),
+                link: id.to_owned(),
+                sequence,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProbeMetrics {
+    samples: VecDeque<bool>,
+    rtt_ms: Option<f64>,
+    last_rtt_ms: Option<f64>,
+    jitter_ms: f64,
+}
+
+impl ProbeMetrics {
+    fn record(&mut self, rtt: Option<f64>) {
+        if self.samples.len() == SAMPLE_COUNT {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(rtt.is_some());
+        if let Some(rtt) = rtt {
+            self.rtt_ms = Some(self.rtt_ms.map_or(rtt, |previous| ewma(previous, rtt)));
+            if let Some(previous) = self.last_rtt_ms {
+                self.jitter_ms = ewma(self.jitter_ms, (rtt - previous).abs());
+            }
+            self.last_rtt_ms = Some(rtt);
+        }
+    }
+
+    fn loss(&self) -> f64 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let lost = self.samples.iter().filter(|&&success| !success).count();
+        lost as f64 / self.samples.len() as f64
+    }
+}
+
+#[derive(Debug)]
+struct EgressRate {
+    samples: VecDeque<(Instant, usize)>,
+    total: usize,
+    limit: usize,
+}
+
+impl EgressRate {
+    fn new(limit: usize) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            total: 0,
+            limit,
+        }
+    }
+
+    fn record(&mut self, bytes: usize, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(sent, _)| now.saturating_duration_since(*sent) >= Duration::from_secs(1))
+        {
+            if let Some((_, expired)) = self.samples.pop_front() {
+                self.total -= expired;
+            }
+        }
+        let recorded = bytes.min(self.limit);
+        if recorded == 0 {
+            return;
+        }
+        // Retain only the newest bytes needed to determine whether the limit was reached.
+        let retain = self.limit - recorded;
+        while self.total > retain {
+            let Some((_, oldest)) = self.samples.front_mut() else {
+                break;
+            };
+            let remove = (*oldest).min(self.total - retain);
+            *oldest -= remove;
+            self.total -= remove;
+            if *oldest == 0 {
+                self.samples.pop_front();
+            }
+        }
+        self.samples.push_back((now, recorded));
+        self.total += recorded;
+    }
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    capacity: f64,
+    tokens: f64,
+    updated: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: usize, now: Instant) -> Self {
+        Self {
+            capacity: capacity as f64,
+            tokens: capacity as f64,
+            updated: now,
+        }
+    }
+
+    fn take(&mut self, bytes: usize, now: Instant) -> bool {
+        let seconds = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.tokens = (self.tokens + seconds * self.capacity).min(self.capacity);
+        self.updated = now;
+        if self.tokens < bytes as f64 {
+            return false;
+        }
+        self.tokens -= bytes as f64;
+        true
+    }
+}
+
+fn ewma(previous: f64, sample: f64) -> f64 {
+    previous + EWMA_WEIGHT * (sample - previous)
+}
+
+fn probe_interval(mode: ProbeMode) -> Duration {
+    match mode {
+        ProbeMode::ActiveProbe => ACTIVE_PROBE_INTERVAL,
+        ProbeMode::IdleProbe => IDLE_PROBE_INTERVAL,
+    }
+}
+
+fn milliseconds(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+fn integer_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: &str = "nas";
+
+    fn router(limit: usize) -> LinkRouter {
+        LinkRouter::new(0.15, limit, Duration::from_millis(150))
+    }
+
+    fn accept_probe(router: &mut LinkRouter, action: LinkAction, sent: Instant, rtt_ms: u64) {
+        let LinkAction::Probe {
+            peer,
+            link,
+            sequence,
+        } = action
+        else {
+            panic!("expected probe");
+        };
+        router.probe_ack(&peer, &link, sequence, sent + Duration::from_millis(rtt_ms));
+    }
+
+    #[test]
+    fn wakes_from_idle_and_recovers_after_five_successful_probes() {
+        let started = Instant::now();
+        let mut router = router(128 * 1024);
+        router.add_link(PEER, "direct", false, false, started);
+        router.mark_established(PEER, "direct", started);
+        let initial_probe = router.tick(started).pop().unwrap();
+        accept_probe(&mut router, initial_probe, started, 10);
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::IdleProbe
+            }
+        );
+
+        let wake = started + Duration::from_secs(19);
+        assert!(router.tick(wake).is_empty());
+        router.note_traffic(PEER, wake);
+        let wake_probe = router.tick(wake).pop().unwrap();
+        accept_probe(&mut router, wake_probe, wake, 10);
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::ActiveProbe
+            }
+        );
+
+        assert_eq!(router.tick(wake + Duration::from_millis(400)).len(), 1);
+        assert_eq!(router.tick(wake + Duration::from_millis(510)).len(), 1);
+        assert_eq!(router.links(PEER)[0].state, LinkState::Suspect);
+
+        for offset in [1010, 1410, 1810, 2210] {
+            let sent = wake + Duration::from_millis(offset);
+            let probe = router.tick(sent).pop().unwrap();
+            accept_probe(&mut router, probe, sent, 10);
+            assert_eq!(router.links(PEER)[0].state, LinkState::Suspect);
+        }
+        let sent = wake + Duration::from_millis(2610);
+        let probe = router.tick(sent).pop().unwrap();
+        accept_probe(&mut router, probe, sent, 10);
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::ActiveProbe
+            }
+        );
+
+        let idle = wake + ACTIVE_WINDOW;
+        assert!(router.tick(idle).is_empty());
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::IdleProbe
+            }
+        );
+        assert_eq!(router.tick(idle + IDLE_PROBE_INTERVAL).len(), 1);
+    }
+
+    #[test]
+    fn hysteresis_requires_three_rounds_and_offline_switches_immediately() {
+        let start = Instant::now();
+        let mut router = router(128 * 1024);
+        router.add_link(PEER, "primary", false, false, start);
+        router.add_link(PEER, "backup", false, false, start);
+        router.mark_established(PEER, "primary", start);
+        router.mark_established(PEER, "backup", start);
+        let mut probes = router.tick(start).into_iter();
+        accept_probe(&mut router, probes.next().unwrap(), start, 10);
+        accept_probe(&mut router, probes.next().unwrap(), start, 50);
+        assert_eq!(router.primary(PEER), Some("primary"));
+
+        for elapsed in [400, 800] {
+            router.tick(start + Duration::from_millis(elapsed));
+            assert_eq!(router.primary(PEER), Some("primary"));
+        }
+        let switched = start + Duration::from_millis(1200);
+        router.tick(switched);
+        assert_eq!(router.primary(PEER), Some("backup"));
+        assert_eq!(router.events(1)[0].reason, SwitchReason::BetterCost);
+
+        router.mark_offline(PEER, "backup", switched);
+        assert_eq!(router.primary(PEER), Some("primary"));
+        let event = &router.events(1)[0];
+        assert_eq!(event.reason, SwitchReason::SidecarOffline);
+        assert_eq!(event.old_link.as_deref(), Some("backup"));
+        assert_eq!(event.new_link.as_deref(), Some("primary"));
+        assert_eq!(event.detection_ms, 0);
+    }
+
+    #[test]
+    fn backs_off_after_exhausting_handshake_attempts() {
+        let start = Instant::now();
+        let mut router = router(128 * 1024);
+        router.add_link(PEER, "direct", false, false, start);
+        for (idle, retry) in [(0, 0), (3, 4), (7, 9), (12, 16)] {
+            let down = start + Duration::from_secs(idle);
+            let retry = start + Duration::from_secs(retry);
+            if idle > 0 {
+                assert!(router.tick(down).is_empty());
+                assert_eq!(router.links(PEER)[0].state, LinkState::Down);
+                assert!(router.tick(retry - Duration::from_millis(1)).is_empty());
+            }
+            assert!(matches!(
+                router.tick(retry).as_slice(),
+                [LinkAction::Handshake { .. }]
+            ));
+            assert_eq!(router.links(PEER)[0].state, LinkState::Handshaking);
+        }
+    }
+
+    #[test]
+    fn unused_handshake_probe_cannot_turn_a_new_idle_link_suspect() {
+        let start = Instant::now();
+        let mut router = router(128 * 1024);
+        router.add_link(PEER, "direct", false, false, start);
+        assert!(matches!(
+            router.tick(start).as_slice(),
+            [LinkAction::Handshake { .. }]
+        ));
+        assert!(matches!(
+            router.tick(start + Duration::from_millis(25)).as_slice(),
+            [LinkAction::Probe { .. }]
+        ));
+        let sent = start + Duration::from_millis(425);
+        let confirmed = router.tick(sent).pop().unwrap();
+        accept_probe(&mut router, confirmed, sent, 5);
+        assert!(router.tick(start + Duration::from_millis(525)).is_empty());
+        let link = &router.links(PEER)[0];
+        assert_eq!(
+            link.state,
+            LinkState::Up {
+                mode: ProbeMode::IdleProbe
+            }
+        );
+        assert_eq!(link.loss_rate, 0.0);
+    }
+
+    #[test]
+    fn send_planner_respects_rolling_egress_and_tcp_duplication_budget() {
+        let start = Instant::now();
+        let mut router = router(100);
+        router.add_link(PEER, "primary", false, false, start);
+        router.add_link(PEER, "backup", false, false, start);
+        router.mark_established(PEER, "primary", start);
+        router.mark_established(PEER, "backup", start);
+        let mut probes = router.tick(start).into_iter();
+        accept_probe(&mut router, probes.next().unwrap(), start, 20);
+        accept_probe(&mut router, probes.next().unwrap(), start, 20);
+
+        let now = start + Duration::from_millis(20);
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 48, now),
+            ["primary", "backup"]
+        );
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 52, now),
+            ["primary"]
+        );
+        assert_eq!(router.plan(PEER, PacketClass::Icmp, 48, now).len(), 2);
+        assert_eq!(router.plan(PEER, PacketClass::Bulk, 70, now), ["primary"]);
+        assert_eq!(router.plan(PEER, PacketClass::TcpControl, 60, now).len(), 2);
+        assert_eq!(
+            router.plan(PEER, PacketClass::TcpControl, 60, now),
+            ["primary"]
+        );
+
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 48, later),
+            ["primary", "backup"]
+        );
+        assert_eq!(
+            router.plan(PEER, PacketClass::TcpControl, 60, later).len(),
+            2
+        );
+    }
+}

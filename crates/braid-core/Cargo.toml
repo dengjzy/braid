@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait = "0.1"
 base64.workspace = true
 braid-proto = { path = "../braid-proto" }
 bytes.workspace = true
@@ -13,12 +14,17 @@ chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 hkdf.workspace = true
+if-addrs = "0.16"
+ipnet = { version = "2", features = ["serde"] }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
+socket2 = "0.6"
+tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tun-rs = { version = "2", features = ["async_tokio"] }
 x25519-dalek.workspace = true
