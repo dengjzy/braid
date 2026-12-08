@@ -1,0 +1,1 @@
+//! Braid daemon core library.
