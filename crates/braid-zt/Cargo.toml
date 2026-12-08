@@ -1,0 +1,25 @@
+[package]
+name = "braid-zt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+libzt = ["dep:libloading"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+braid-proto = { path = "../braid-proto" }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libloading = { version = "0.8", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

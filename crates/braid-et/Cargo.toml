@@ -1,0 +1,30 @@
+[package]
+name = "braid-et"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+embed = ["dep:easytier", "dep:pnet_packet", "dep:url", "dep:cidr"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+braid-proto = { path = "../braid-proto" }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+easytier = { git = "https://github.com/EasyTier/EasyTier", rev = "8428a89d2dabc94c97d370ec607c6ca142473626", default-features = false, features = ["wireguard", "websocket"], optional = true }
+cidr = { version = "0.3", optional = true }
+url = { version = "2", features = ["serde"], optional = true }
+pnet_packet = { version = "0.35", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
