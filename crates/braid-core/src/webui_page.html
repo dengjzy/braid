@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Braid</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f8fa; --bg-alt: #eef0f4; --panel: #ffffff; --panel-2: #fafbfc;
+    --line: #e5e7eb; --line-strong: #d6dae1;
+    --text: #111318; --text-2: #4b5563; --text-3: #8b93a2;
+    --accent: #2563eb; --accent-soft: #eff4ff;
+    --ok: #16a34a; --ok-soft: #ecfdf3;
+    --warn: #d97706; --warn-soft: #fff8eb;
+    --bad: #dc2626; --bad-soft: #fef2f2;
+    --radius: 12px; --radius-sm: 8px;
+    --shadow: 0 1px 2px rgb(16 24 40 / .05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0c0e12; --bg-alt: #12151b; --panel: #15181f; --panel-2: #1a1e26;
+      --line: #242933; --line-strong: #313845;
+      --text: #e8ebf1; --text-2: #a2aab8; --text-3: #6c7686;
+      --accent: #60a5fa; --accent-soft: #16233a;
+      --ok: #4ade80; --ok-soft: #10261a;
+      --warn: #fbbf24; --warn-soft: #2a2010;
+      --bad: #f87171; --bad-soft: #2a1416;
+      --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .app { display: grid; grid-template-columns: 224px 1fr; min-height: 100%; }
+  @media (max-width: 860px) { .app { grid-template-columns: 1fr; } .side { position: static; height: auto; } .nav { display: flex; overflow-x: auto; } }
+
+  /* sidebar */
+  .side {
+    background: var(--panel); border-right: 1px solid var(--line);
+    position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 20px 18px 16px; }
+  .logo {
+    width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
+    background: linear-gradient(145deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #7c3aed));
+    color: #fff; font-weight: 700; font-size: 13px; letter-spacing: -.02em;
+  }
+  .brand b { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+  .brand span { display: block; font-size: 11px; color: var(--text-3); letter-spacing: .02em; }
+  .nav { padding: 4px 10px; display: flex; flex-direction: column; gap: 2px; flex: 1; }
+  .nav a {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm);
+    color: var(--text-2); text-decoration: none; font-size: 13.5px; font-weight: 500;
+    white-space: nowrap;
+  }
+  .nav a:hover { background: var(--bg-alt); color: var(--text); }
+  .nav a.active { background: var(--accent-soft); color: var(--accent); }
+  .nav a svg { width: 16px; height: 16px; flex: none; opacity: .85; }
+  .side-foot { padding: 12px 18px 18px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--text-3); }
+  .side-foot .mono { color: var(--text-2); }
+
+  /* main */
+  .main { min-width: 0; display: flex; flex-direction: column; }
+  header.top {
+    position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); padding: 14px 26px;
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  .top h1 { margin: 0; font-size: 16px; font-weight: 620; letter-spacing: -.01em; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); font-size: 12px; color: var(--text-2);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .dot.up { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.suspect, .dot.handshaking { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  .dot.down, .dot.idle { background: var(--text-3); box-shadow: 0 0 0 3px var(--bg-alt); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+
+  main { padding: 22px 26px 60px; display: grid; gap: 20px; max-width: 1240px; }
+  .grid { display: grid; gap: 16px; }
+  .grid.peers { grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); align-items: start; }
+  .grid.comps { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); align-items: start; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow); overflow: hidden;
+  }
+  .card > .head {
+    display: flex; align-items: center; gap: 10px; padding: 13px 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel-2);
+  }
+  .card > .head h2 { margin: 0; font-size: 13.5px; font-weight: 620; letter-spacing: -.01em; }
+  .card > .head .sub { margin-left: auto; font-size: 12px; color: var(--text-3); }
+  .card > .body { padding: 14px 16px; }
+  .section-title { font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-3); margin: 0 0 10px; }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 9px 16px; text-align: left; }
+  th { font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-3); border-bottom: 1px solid var(--line); background: var(--panel-2); }
+  td { border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); font-size: 13px; }
+  tbody tr:first-child td { border-top: none; }
+  tbody tr:hover td { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); }
+  .right { text-align: right; }
+  .muted { color: var(--text-3); }
+  .strong { font-weight: 600; }
+
+  .tag {
+    display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    border: 1px solid transparent; line-height: 1.6;
+  }
+  .tag.primary { background: var(--accent-soft); color: var(--accent); }
+  .tag.backup { background: var(--ok-soft); color: var(--ok); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+  .tag.bad { background: var(--bad-soft); color: var(--bad); }
+  .tag.plain { background: var(--bg-alt); color: var(--text-2); }
+
+  .kv { display: grid; grid-template-columns: 132px 1fr; gap: 8px 16px; font-size: 13px; }
+  .kv dt { color: var(--text-3); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .kv + .kv { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+
+  .peer-card .body { display: grid; gap: 12px; }
+  .peer-head { display: flex; align-items: baseline; gap: 10px; }
+  .peer-head b { font-size: 15px; font-weight: 620; }
+  .peer-head .ip { font-size: 12px; color: var(--text-3); }
+  .peer-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .stat { background: var(--bg-alt); border-radius: var(--radius-sm); padding: 9px 11px; }
+  .stat .k { font-size: 11px; color: var(--text-3); }
+  .stat .v { font-size: 15px; font-weight: 600; margin-top: 1px; }
+  .spark { width: 100%; height: 40px; display: block; }
+  .spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+  .spark-mean { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
+  .spark-empty { height: 40px; display: grid; place-items: center; color: var(--text-3); font-size: 11.5px; }
+  .chan-list { display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+  .chan { display: grid; grid-template-columns: 10px 92px 1fr auto; align-items: center; gap: 10px;
+          background: var(--panel); padding: 8px 11px; font-size: 12.5px; }
+  .chan-name { color: var(--text-2); font-weight: 550; }
+  .chan-addr { color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chan-rtt { color: var(--text); }
+  .chan.more { display: block; color: var(--text-3); font-size: 11.5px; padding: 7px 11px; }
+  .spark-caption { font-size: 11px; color: var(--text-3); margin-top: 2px; }
+
+  .timeline { list-style: none; margin: 0; padding: 0; }
+  .timeline li { display: grid; grid-template-columns: 78px 1fr; gap: 14px; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 13px; }
+  .timeline li:first-child { border-top: none; }
+  .timeline time { color: var(--text-3); font-size: 12px; }
+  .timeline .from { color: var(--text-2); text-decoration: line-through; text-decoration-color: var(--line-strong); }
+  .timeline .arrow { color: var(--text-3); margin: 0 6px; }
+  .timeline .to { color: var(--text); font-weight: 550; }
+
+  .empty { padding: 26px 16px; text-align: center; color: var(--text-3); font-size: 13px; }
+  .banner {
+    display: flex; gap: 10px; align-items: flex-start; padding: 12px 16px; border-radius: var(--radius);
+    background: var(--accent-soft); color: var(--accent); font-size: 13px; border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  }
+  .banner.warn { background: var(--warn-soft); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 25%, transparent); }
+  .readonly {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3);
+    border: 1px dashed var(--line-strong); padding: 2px 8px; border-radius: 6px;
+  }
+  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; background: var(--bg-alt); padding: 1px 6px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="logo">B</div>
+      <div><b>Braid</b><span id="brand-node">连接中…</span></div>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#overview" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        概览
+      </a>
+      <a href="#links" data-view="links">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 15l6-6"/><path d="M11 6l1-1a4 4 0 015.6 5.6l-1 1"/><path d="M13 18l-1 1A4 4 0 016.4 13.4l1-1"/></svg>
+        链路
+      </a>
+      <a href="#components" data-view="components">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        组件
+      </a>
+      <a href="#events" data-view="events">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        事件
+      </a>
+      <a href="#settings" data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
+        设置
+      </a>
+    </nav>
+    <div class="side-foot">
+      <div class="mono" id="foot-overlay">—</div>
+      <div id="foot-stamp">—</div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <h1 id="view-title">概览</h1>
+      <div class="chips" id="chips"></div>
+    </header>
+    <main id="view"></main>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const TITLES = { overview: "概览", links: "链路", components: "组件", events: "事件", settings: "设置" };
+const DRIVER_LABEL = {
+  direct: "直连", tailscale: "Tailscale", netbird: "NetBird",
+  easytier: "EasyTier", vnt: "VNT", zerotier: "ZeroTier",
+};
+const REASON = {
+  link_available: "链路可用", better_cost: "更优路径",
+  probe_timeout: "探测超时", sidecar_offline: "通道离线",
+};
+const STATE_LABEL = {
+  up: "正常", suspect: "可疑", handshaking: "握手中", down: "断开", idle: "空闲",
+};
+
+const state = { status: null, components: [], events: [], config: null, history: {}, view: "overview" };
+
+function driverOf(id) { return id.split("/")[0]; }
+function destOf(id) { return id.slice(id.indexOf("/") + 1); }
+function fmtMs(v) { return v == null ? "—" : `${v.toFixed(1)} ms`; }
+function fmtPct(v) { return v == null ? "—" : `${(v * 100).toFixed(1)}%`; }
+function when(ts) { return new Date(ts).toLocaleTimeString([], { hour12: false }); }
+
+function pushHistory(links) {
+  for (const [key, link] of Object.entries(links)) {
+    const series = state.history[key] ?? (state.history[key] = []);
+    series.push(link.state === "up" && link.rtt_ms != null ? link.rtt_ms : null);
+    if (series.length > 60) series.shift();
+  }
+}
+
+function flatLinks() {
+  const out = {};
+  for (const [peer, info] of Object.entries(state.status?.peers ?? {})) {
+    for (const link of info.links) out[`${peer}|${link.id}`] = link;
+  }
+  return out;
+}
+
+function sparkline(key) {
+  const series = state.history[key] ?? [];
+  const values = series.filter((v) => v != null);
+  if (values.length < 2) return `<div class="spark-empty">采样中…</div>`;
+  const w = 240, h = 40;
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const lo = Math.min(...values), hi = Math.max(...values);
+  const pad = Math.max((hi - lo) * 0.35, mean * 0.08, 0.05);
+  const yOf = (v) => h - ((v - (lo - pad)) / ((hi + pad) - (lo - pad))) * (h - 8) - 4;
+  const xOf = (i) => (i / (series.length - 1)) * w;
+  const pts = series.map((v, i) => (v == null ? null : [xOf(i), yOf(v)])).filter(Boolean);
+  if (pts.length < 2) return `<div class="spark-empty">采样中…</div>`;
+  const line = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <line x1="0" y1="${yOf(mean).toFixed(1)}" x2="${w}" y2="${yOf(mean).toFixed(1)}" class="spark-mean"/>
+    <polyline points="${line}"/></svg>`;
+}
+
+function chip(label, value, cls = "") {
+  return `<span class="chip"><span class="dot ${cls}"></span>${esc(label)} <b>${esc(value)}</b></span>`;
+}
+
+function renderChips() {
+  const peers = Object.values(state.status?.peers ?? {});
+  const links = Object.values(flatLinks());
+  const up = links.filter((l) => l.state === "up").length;
+  const primaries = links.filter((l) => l.primary).length;
+  const best = links.filter((l) => l.state === "up" && l.rtt_ms != null).map((l) => l.rtt_ms);
+  const healthy = up > 0;
+  $("chips").innerHTML = [
+    chip("对端", peers.length, healthy ? "up" : "down"),
+    chip("链路", `${up}/${links.length}`, up === links.length ? "up" : "suspect"),
+    chip("主路", primaries, "up"),
+    best.length ? chip("最佳 RTT", fmtMs(Math.min(...best)), "up") : "",
+  ].join("");
+}
+
+/* ---------- views ---------- */
+
+function viewOverview() {
+  const peers = state.status?.peers ?? {};
+  const links = flatLinks();
+  const names = Object.keys(peers);
+  if (!names.length) return `<div class="card"><div class="empty">还没有对端节点</div></div>`;
+  const cards = names.map((peer) => {
+    const info = peers[peer];
+    const own = Object.fromEntries(Object.entries(links).filter(([k]) => k.startsWith(`${peer}|`)));
+    const up = Object.values(own).filter((l) => l.state === "up")
+      .sort((a, b) => (a.rtt_ms ?? 1e9) - (b.rtt_ms ?? 1e9));
+    const primary = up.find((l) => l.primary) ?? up[0];
+    const key = primary ? `${peer}|${primary.id}` : null;
+    const channels = new Set(up.map((l) => driverOf(l.id)));
+    const rows = up.slice(0, 6).map((l) => `<div class="chan">
+        <span class="dot ${l.state}"></span>
+        <span class="chan-name">${esc(DRIVER_LABEL[driverOf(l.id)] ?? driverOf(l.id))}</span>
+        <span class="chan-addr mono">${esc(destOf(l.id))}</span>
+        <span class="chan-rtt mono">${l.primary ? `<b>${fmtMs(l.rtt_ms)}</b>` : fmtMs(l.rtt_ms)}</span>
+      </div>`).join("") || `<div class="empty" style="padding:14px 0">所有通道均不可用</div>`;
+    const more = up.length > 6 ? `<div class="chan more">另有 ${up.length - 6} 条可用通道</div>` : "";
+    return `<div class="card peer-card">
+      <div class="head">
+        <span class="dot ${up.length ? "up" : "down"}"></span>
+        <h2>${esc(peer)}</h2>
+        <span class="sub mono">${esc(info.ip)}</span>
+      </div>
+      <div class="body">
+        <div class="peer-stats">
+          <div class="stat"><div class="k">最佳 RTT</div><div class="v mono">${fmtMs(primary?.rtt_ms)}</div></div>
+          <div class="stat"><div class="k">丢包</div><div class="v mono">${fmtPct(primary?.loss_rate)}</div></div>
+          <div class="stat"><div class="k">通道</div><div class="v mono">${up.length}/${Object.keys(own).length}</div></div>
+        </div>
+        <div>
+          ${key ? sparkline(key) : ""}
+          <div class="spark-caption">${up.length ? `${channels.size} 类通道在线 · 紫色为主路` : "无可用通道"}</div>
+        </div>
+        <div class="chan-list">${rows}${more}</div>
+      </div>
+    </div>`;
+  });
+  return `<div class="grid peers">${cards.join("")}</div>`;
+}
+
+function viewLinks() {
+  const peers = state.status?.peers ?? {};
+  const names = Object.keys(peers);
+  if (!names.length) return `<div class="card"><div class="empty">还没有对端节点</div></div>`;
+  const groups = names.map((peer) => {
+    const rows = [...peers[peer].links]
+      .sort((a, b) => Number(b.primary) - Number(a.primary) || (a.rtt_ms ?? 1e9) - (b.rtt_ms ?? 1e9))
+      .map((link) => {
+        const role = link.primary ? '<span class="tag primary">主路</span>'
+                   : link.backup ? '<span class="tag backup">备路</span>' : '<span class="muted">—</span>';
+        return `<tr>
+          <td><span class="dot ${link.state}"></span> <span class="mono">${esc(destOf(link.id))}</span></td>
+          <td>${esc(DRIVER_LABEL[driverOf(link.id)] ?? driverOf(link.id))}${link.relay ? ' <span class="tag warn">中继</span>' : ""}${link.tcp ? ' <span class="tag warn">TCP</span>' : ""}</td>
+          <td>${esc(STATE_LABEL[link.state] ?? link.state)}${link.mode ? `<span class="muted"> · ${esc(link.mode === "active_probe" ? "主动探测" : "空闲探测")}</span>` : ""}</td>
+          <td class="right mono">${fmtMs(link.rtt_ms)}</td>
+          <td class="right mono">${fmtPct(link.loss_rate)}</td>
+          <td class="right mono">${fmtMs(link.jitter_ms)}</td>
+          <td class="right">${role}</td>
+        </tr>`;
+      }).join("");
+    return `<div class="card">
+      <div class="head"><h2>${esc(peer)}</h2><span class="sub mono">${esc(peers[peer].ip)} · ${peers[peer].links.length} 条</span></div>
+      <table>
+        <thead><tr><th>对端地址</th><th>通道</th><th>状态</th><th class="right">RTT</th><th class="right">丢包</th><th class="right">抖动</th><th class="right">角色</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  });
+  return `<div class="grid">${groups.join("")}</div>`;
+}
+
+function viewComponents() {
+  if (!state.components.length) return `<div class="card"><div class="empty">没有组件</div></div>`;
+  const cards = state.components.map((c) => {
+    const side = c.sidecar;
+    const running = side ? Boolean(side.pid) : true;
+    const ip = side?.start?.self_underlay_ip;
+    const detail = side ? `
+      <dl class="kv">
+        <dt>进程</dt><dd class="mono">${esc(side.pid ?? "—")}</dd>
+        <dt>通道内 IP</dt><dd class="mono">${esc(ip ?? "—")}</dd>
+        <dt>重启次数</dt><dd class="mono">${esc(side.restart_count)}</dd>
+        <dt>二进制</dt><dd class="mono" style="font-size:11.5px">${esc(c.binary ?? "—")}</dd>
+      </dl>` : `<dl class="kv">
+        <dt>监听</dt><dd class="mono">${esc(c.direct_addr ?? "—")}</dd>
+        <dt>二进制</dt><dd class="mono" style="font-size:11.5px">built in</dd>
+      </dl>`;
+    return `<div class="card">
+      <div class="head">
+        <span class="dot ${running ? "up" : "bad"}"></span>
+        <h2>${esc(DRIVER_LABEL[c.driver] ?? c.driver)}</h2>
+        <span class="sub">${running ? "运行中" : "已停止"}</span>
+      </div>
+      <div class="body">
+        ${detail}
+        ${side?.last_error ? `<div class="banner warn" style="margin-top:12px">${esc(side.last_error)}</div>` : ""}
+      </div>
+    </div>`;
+  });
+  return `<div class="grid comps">${cards.join("")}</div>`;
+}
+
+function viewEvents() {
+  if (!state.events.length) return `<div class="card"><div class="empty">还没有发生切换</div></div>`;
+  const items = state.events.map((e) => `<li>
+      <time class="mono">${when(e.timestamp)}</time>
+      <div>
+        <b>${esc(e.peer)}</b>
+        <span class="from mono">${esc(e.old_link ? `${DRIVER_LABEL[driverOf(e.old_link)] ?? driverOf(e.old_link)}` : "—")}</span>
+        <span class="arrow">→</span>
+        <span class="to">${esc(e.new_link ? `${DRIVER_LABEL[driverOf(e.new_link)] ?? driverOf(e.new_link)}` : "—")}</span>
+        <span class="muted"> · ${esc(REASON[e.reason] ?? e.reason)} · 发现 ${e.detection_ms} ms</span>
+      </div>
+    </li>`).join("");
+  return `<div class="card"><div class="head"><h2>切换时间线</h2><span class="sub">最近 ${state.events.length} 条</span></div><ul class="timeline">${items}</ul></div>`;
+}
+
+function viewSettings() {
+  const c = state.config;
+  if (!c) return `<div class="card"><div class="empty">读取配置失败</div></div>`;
+  const driverCards = c.drivers.map((d) => {
+    const creds = d.credentials.length
+      ? d.credentials.map((k) => `<dt>${esc(k.name)}</dt><dd>${k.present
+          ? `<span class="tag backup">已配置</span> <span class="mono muted">${esc(k.source)}</span>`
+          : `<span class="tag warn">未配置</span>`}</dd>`).join("")
+      : "";
+    const options = Object.entries(d.options ?? {}).map(([k, v]) => {
+      const shown = Array.isArray(v) ? v.join(", ") : (v && typeof v === "object" ? JSON.stringify(v) : String(v));
+      return `<dt>${esc(k)}</dt><dd class="mono" style="font-size:12px">${esc(shown)}</dd>`;
+    }).join("");
+    return `<div class="card">
+      <div class="head">
+        <span class="dot ${d.enabled ? "up" : "idle"}"></span>
+        <h2>${esc(DRIVER_LABEL[d.driver] ?? d.driver)}</h2>
+        <span class="sub">${d.enabled ? "已启用" : "未启用"}</span>
+      </div>
+      <div class="body"><dl class="kv">
+        ${d.listen ? `<dt>监听</dt><dd class="mono">${esc(d.listen)}</dd>` : ""}
+        ${d.listen_port ? `<dt>通道端口</dt><dd class="mono">${d.listen_port}</dd>` : ""}
+        ${creds}${options}
+        <dt>二进制</dt><dd class="mono" style="font-size:11.5px">${esc(d.binary)}</dd>
+      </dl></div>
+    </div>`;
+  }).join("");
+
+  const peerCards = c.peers.length ? `<div class="card">
+      <div class="head"><h2>对端</h2><span class="sub">${c.peers.length} 台</span></div>
+      <table>
+        <thead><tr><th>名称</th><th>网段 IP</th><th>直连地址</th><th>通道地址</th></tr></thead>
+        <tbody>${c.peers.map((p) => `<tr>
+          <td class="strong">${esc(p.name)}</td>
+          <td class="mono">${esc(p.ip)}</td>
+          <td class="mono muted">${esc(p.static_direct.join(", ") || "—")}</td>
+          <td class="mono muted">${esc(p.underlay.map((u) => `${DRIVER_LABEL[u.driver] ?? u.driver} ${u.addresses.join(" ")}`).join(" · ") || "—")}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>` : "";
+
+  return `<div class="banner">
+      <span class="readonly">只读预览</span>
+      <div>这是当前生效的配置。就地编辑（改网段、换 key、增删对端）是下一步要做的事，届时写入这里会重新加载对应组件。</div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>节点与网段</h2></div>
+      <div class="body"><dl class="kv">
+        <dt>节点名</dt><dd class="strong">${esc(c.node)}</dd>
+        <dt>网段</dt><dd class="mono">${esc(c.overlay.cidr)}</dd>
+        <dt>本机 IP</dt><dd class="mono">${esc(c.overlay.ip)}</dd>
+        <dt>MTU</dt><dd class="mono">${esc(c.overlay.mtu)}</dd>
+        <dt>托管 hosts</dt><dd>${c.overlay.hosts_sync ? '<span class="tag backup">开</span>' : '<span class="tag plain">关</span>'}</dd>
+        <dt>内嵌 DNS</dt><dd>${c.overlay.split_dns ? '<span class="tag backup">开</span>' : '<span class="tag plain">关</span>'}</dd>
+      </dl></div>
+    </div>
+    <div class="grid comps">${driverCards}</div>
+    ${peerCards}
+    <div class="card">
+      <div class="head"><h2>选路参数</h2></div>
+      <div class="body"><dl class="kv">
+        <dt>迟滞</dt><dd class="mono">${esc(c.routing.hysteresis)}</dd>
+        <dt>双发阈值</dt><dd class="mono">${esc(c.routing.dup_small_bytes)} 字节</dd>
+        <dt>双发限速</dt><dd class="mono">${(c.routing.dup_rate_limit_bytes_per_second / 1024).toFixed(0)} KiB/s</dd>
+        <dt>双发最大 RTT 差</dt><dd class="mono">${esc(c.routing.dup_max_rtt_diff_ms)} ms</dd>
+        ${c.routing.prefer.length ? `<dt>通道偏好</dt><dd class="mono">${esc(c.routing.prefer.map((p) => `${p.peer}: ${p.drivers.join(" > ")}`).join("; "))}</dd>` : ""}
+      </dl></div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>文件位置</h2></div>
+      <div class="body"><dl class="kv">
+        <dt>配置</dt><dd><code>${esc(c.paths.config)}</code></dd>
+        <dt>身份</dt><dd><code>${esc(c.paths.identity)}</code></dd>
+        <dt>状态</dt><dd><code>${esc(c.paths.state)}</code></dd>
+        <dt>控制 socket</dt><dd><code>${esc(c.paths.socks)}</code></dd>
+      </dl></div>
+    </div>`;
+}
+
+/* ---------- routing ---------- */
+
+const VIEWS = { overview: viewOverview, links: viewLinks, components: viewComponents, events: viewEvents, settings: viewSettings };
+
+function render() {
+  $("view-title").textContent = TITLES[state.view];
+  $("view").innerHTML = VIEWS[state.view]();
+  for (const a of document.querySelectorAll("#nav a")) {
+    a.classList.toggle("active", a.dataset.view === state.view);
+  }
+}
+
+async function getJSON(path) {
+  const res = await fetch(path, { cache: "no-store" });
+  if (!res.ok) throw new Error(`${path}: ${res.status}`);
+  return res.json();
+}
+
+async function tick() {
+  try {
+    const [status, components, events] = await Promise.all([
+      getJSON("/api/status"), getJSON("/api/components"), getJSON("/api/events?limit=40"),
+    ]);
+    state.status = status;
+    state.components = components;
+    state.events = events;
+    if (!state.config) state.config = await getJSON("/api/config").catch(() => null);
+    pushHistory(flatLinks());
+    $("brand-node").textContent = status.node;
+    $("foot-overlay").textContent = `${status.overlay_ip}`;
+    $("foot-stamp").textContent = `刷新于 ${new Date().toLocaleTimeString([], { hour12: false })}`;
+    renderChips();
+    render();
+  } catch (error) {
+    $("foot-stamp").textContent = `读取失败：${error.message}`;
+  }
+}
+
+function route() {
+  const view = (location.hash || "#overview").slice(1);
+  state.view = VIEWS[view] ? view : "overview";
+  render();
+}
+addEventListener("hashchange", route);
+route();
+tick();
+setInterval(tick, 1500);
+</script>
+</body>
+</html>

@@ -6,6 +6,7 @@ use braid_core::hosts::HostsSync;
 use braid_core::identity::Identity;
 use braid_core::link_router::RouterEvent;
 use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
+use braid_core::webui::WebUi;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -41,6 +42,15 @@ enum Command {
         no_tun: bool,
         #[arg(long)]
         admin_sock: Option<PathBuf>,
+        /// Loopback address for the read-only web panel.
+        #[arg(long, default_value = "127.0.0.1:7735")]
+        ui: std::net::SocketAddr,
+        /// Do not serve the web panel.
+        #[arg(long)]
+        no_ui: bool,
+        /// Serve the web panel without opening a browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Show the peer × link matrix.
     Status {
@@ -93,6 +103,9 @@ async fn main() -> Result<()> {
             config,
             no_tun,
             admin_sock,
+            ui,
+            no_ui,
+            no_open,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -102,6 +115,7 @@ async fn main() -> Result<()> {
                 &config,
                 no_tun,
                 admin_sock.unwrap_or_else(admin::default_socket_path),
+                (!no_ui).then_some((ui, !no_open)),
             )
             .await?;
         }
@@ -149,7 +163,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_node(config_path: &Path, no_tun: bool, socket: PathBuf) -> Result<()> {
+async fn run_node(
+    config_path: &Path,
+    no_tun: bool,
+    socket: PathBuf,
+    ui: Option<(std::net::SocketAddr, bool)>,
+) -> Result<()> {
     let config_path = config_path
         .canonicalize()
         .with_context(|| format!("locate configuration {}", config_path.display()))?;
@@ -186,13 +205,31 @@ async fn run_node(config_path: &Path, no_tun: bool, socket: PathBuf) -> Result<(
         None
     };
 
-    let mut engine = BraidEngine::start(config, identity, device, options).await?;
+    let mut engine = BraidEngine::start(config.clone(), identity, device, options).await?;
     let admin = match AdminServer::start(&socket, engine.handle()).await {
         Ok(admin) => admin,
         Err(error) => {
             let _ = engine.shutdown().await;
             return Err(error);
         }
+    };
+    let panel = match ui {
+        Some((addr, open)) => match WebUi::start(addr, engine.handle(), &config, base).await {
+            Ok(panel) => {
+                eprintln!("Braid panel: http://{}/", panel.addr());
+                if open {
+                    if let Err(error) = braid_core::webui::open_browser(panel.addr()) {
+                        eprintln!("Could not open the browser: {error}");
+                    }
+                }
+                Some(panel)
+            }
+            Err(error) => {
+                eprintln!("Web panel disabled: {error}");
+                None
+            }
+        },
+        None => None,
     };
     let drain =
         channel.map(|mut port| tokio::spawn(async move { while port.recv().await.is_some() {} }));
@@ -201,6 +238,7 @@ async fn run_node(config_path: &Path, no_tun: bool, socket: PathBuf) -> Result<(
         _ = terminate.recv() => Ok(()),
         result = engine.wait() => result,
     };
+    drop(panel);
     drop(admin);
     let stopped = engine.shutdown().await;
     if let Some(drain) = drain {

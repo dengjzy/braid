@@ -9,3 +9,4 @@ pub mod identity;
 pub mod link_router;
 pub mod transport;
 pub mod tun;
+pub mod webui;
