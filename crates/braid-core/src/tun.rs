@@ -172,14 +172,20 @@ pub fn subnets_overlap(left: Ipv4Net, right: Ipv4Net) -> bool {
     left.contains(&right.network()) || right.contains(&left.network())
 }
 
+/// Point-to-point interfaces report a 0.0.0.0 netmask, which would read as 0.0.0.0/0 and
+/// overlap every overlay. A /0 host netmask is an artifact, not a subnet.
+fn host_ipv4_subnet(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Net> {
+    let subnet = Ipv4Net::with_netmask(ip, netmask).ok()?.trunc();
+    (subnet.prefix_len() > 0).then_some(subnet)
+}
+
 pub fn local_ipv4_subnet_conflicts(overlay: Ipv4Net) -> io::Result<Vec<SubnetConflict>> {
     let mut conflicts = Vec::new();
     for interface in get_if_addrs()? {
         if let IfAddr::V4(addr) = interface.addr {
-            let Ok(subnet) = Ipv4Net::with_netmask(addr.ip, addr.netmask) else {
+            let Some(subnet) = host_ipv4_subnet(addr.ip, addr.netmask) else {
                 continue;
             };
-            let subnet = subnet.trunc();
             if subnets_overlap(overlay, subnet) {
                 conflicts.push(SubnetConflict {
                     interface: interface.name,
@@ -208,4 +214,34 @@ fn check_packet_size(packet: &[u8], mtu: u16) -> io::Result<()> {
 
 fn device_closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "packet device is closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_to_point_zero_netmask_is_not_a_subnet() {
+        assert_eq!(
+            host_ipv4_subnet(
+                "10.160.196.36".parse().unwrap(),
+                "255.255.254.0".parse().unwrap()
+            ),
+            Some("10.160.196.0/23".parse().unwrap())
+        );
+        assert_eq!(
+            host_ipv4_subnet("100.65.245.117".parse().unwrap(), Ipv4Addr::UNSPECIFIED),
+            None
+        );
+    }
+
+    #[test]
+    fn overlap_detection_ignores_distant_subnets() {
+        let overlay: Ipv4Net = "10.173.0.0/16".parse().unwrap();
+        assert!(!subnets_overlap(
+            overlay,
+            "10.160.196.0/23".parse().unwrap()
+        ));
+        assert!(subnets_overlap(overlay, "10.173.4.0/24".parse().unwrap()));
+    }
 }
