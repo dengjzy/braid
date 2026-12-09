@@ -18,6 +18,16 @@ if [ ! -d "$src/.git" ]; then
 fi
 git -C "$src" checkout --detach "$rev"
 git -C "$src" submodule update --init --depth 1
+# GCC 14 rejects the vendored prometheus headers: std::invalid_argument without <stdexcept>.
+prom="$src/ext/ZeroTierOne/ext/prometheus-cpp-lite-1.0/core/include/prometheus"
+for header in "$prom/family.h" "$prom/registry.h"; do
+    if [ -f "$header" ] && ! grep -q 'include <stdexcept>' "$header"; then
+        tmp=$(mktemp)
+        { printf '#include <stdexcept>\n'; cat "$header"; } > "$tmp"
+        mv "$tmp" "$header"
+    fi
+done
+
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_HOST_SELFTEST=OFF "$@"
 cmake --build "$build" --target zt-shared --parallel "${JOBS:-6}"
