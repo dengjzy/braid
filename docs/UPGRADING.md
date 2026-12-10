@@ -41,6 +41,20 @@ cargo test --locked --features embed
 Build with the feature on, or you silently get the mock driver: it starts, reports a synthetic
 `self_underlay_ip`, and forwards nothing. `tests/` in each crate drives a real engine.
 
+Build the Windows x64 EasyTier sidecar from the repository root with the Rust
+`x86_64-pc-windows-gnu` target, MinGW-w64 binutils and `protoc` on `PATH`.
+
+```sh
+cargo build --locked --manifest-path crates/braid-et/Cargo.toml \
+  --release --features embed --target x86_64-pc-windows-gnu
+```
+
+The GNU build generates a delay import for `Packet.dll` from `Packet.def`. The
+usual Windows adapter enumeration and UDP, TCP and WebSocket transports work
+without Npcap. EasyTier's fallback to pnet adapter enumeration requires a
+compatible `Packet.dll`. If a dependency bump changes the pnet Windows ABI,
+update `Packet.def` and run `braid-et.exe --self-test` on Windows.
+
 ## ZeroTier
 
 ```sh

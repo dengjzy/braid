@@ -254,13 +254,18 @@ impl DriverKind {
     }
 
     pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Direct => "braid",
-            Self::Tailscale => "braid-ts",
-            Self::Netbird => "braid-nb",
-            Self::Easytier => "braid-et",
-            Self::Vnt => "braid-vnt",
-            Self::Zerotier => "braid-zt",
+        let (unix, windows) = match self {
+            Self::Direct => ("braid", "braid.exe"),
+            Self::Tailscale => ("braid-ts", "braid-ts.exe"),
+            Self::Netbird => ("braid-nb", "braid-nb.exe"),
+            Self::Easytier => ("braid-et", "braid-et.exe"),
+            Self::Vnt => ("braid-vnt", "braid-vnt.exe"),
+            Self::Zerotier => ("braid-zt", "braid-zt.exe"),
+        };
+        if cfg!(windows) {
+            windows
+        } else {
+            unix
         }
     }
 }
@@ -544,7 +549,7 @@ impl DriversConfig {
             DriverKind::Direct | DriverKind::Zerotier => return Ok(json),
             DriverKind::Tailscale => ("auth_key", self.tailscale.auth_key_file.as_ref()),
             DriverKind::Netbird => ("setup_key", self.netbird.setup_key_file.as_ref()),
-            DriverKind::Easytier => ("secret", self.easytier.secret_file.as_ref()),
+            DriverKind::Easytier => ("network_secret", self.easytier.secret_file.as_ref()),
             DriverKind::Vnt => ("token", self.vnt.token_file.as_ref()),
         };
         if let Some(file) = file {
@@ -840,6 +845,22 @@ mod tests {
             config.private_key_path(dir.path()),
             dir.path().join("identity.key")
         );
+    }
+
+    #[test]
+    fn easytier_secret_file_uses_the_embedded_driver_option() {
+        let config = BraidConfig::from_yaml(&format!(
+            "{OVERLAY}drivers:\n  easytier:\n    enabled: true\n    secret_file: et.key\n",
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let value = "fixture-value";
+        fs::write(dir.path().join("et.key"), format!("{value}\n")).unwrap();
+        let options = config
+            .drivers
+            .driver_options(DriverKind::Easytier, dir.path())
+            .unwrap();
+        assert_eq!(options["network_secret"], value);
     }
 
     #[test]

@@ -120,10 +120,10 @@ pub(crate) async fn read_ndjson_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use sidecar::{SidecarOptions, SidecarSnapshot, SidecarSupervisor};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod sidecar {
     use super::{io, read_ndjson_line, SocketAddr, UdpSocket};
     use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -137,16 +137,23 @@ mod sidecar {
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+    use std::future::Future;
     use std::net::Ipv4Addr;
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+    #[cfg(unix)]
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+    #[cfg(windows)]
+    use tokio::net::windows::named_pipe::{NamedPipeServer as ControlStream, ServerOptions};
+    #[cfg(unix)]
+    use tokio::net::{UnixListener, UnixStream as ControlStream};
     use tokio::process::{Child, Command};
     use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
     use tokio::time::{sleep, timeout, Instant};
@@ -205,29 +212,33 @@ mod sidecar {
     }
 
     impl SidecarSupervisor {
-        /// Bind the control socket and data port before scheduling the first launch.
+        /// Set up local IPC before launching the child.
         /// Startup and restarts are visible through the snapshot and notifications.
         pub async fn spawn(options: SidecarOptions) -> Result<Self> {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&options.state_dir)
-                .with_context(|| {
-                    format!(
-                        "creating sidecar state directory {}",
-                        options.state_dir.display()
-                    )
-                })?;
-            std::fs::create_dir_all(&options.socket_dir)
-                .context("creating sidecar socket directory")?;
-            let location = tempfile::Builder::new()
-                .prefix("br-")
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in(&options.socket_dir)
-                .context("creating private sidecar socket directory")?;
-            std::fs::set_permissions(location.path(), std::fs::Permissions::from_mode(0o700))?;
-            let listener = UnixListener::bind(location.path().join("c"))
-                .context("binding sidecar control socket")?;
+            let mut state_dir = std::fs::DirBuilder::new();
+            state_dir.recursive(true);
+            #[cfg(unix)]
+            state_dir.mode(0o700);
+            state_dir.create(&options.state_dir).with_context(|| {
+                format!(
+                    "creating sidecar state directory {}",
+                    options.state_dir.display()
+                )
+            })?;
+            #[cfg(unix)]
+            let (listener, location) = {
+                std::fs::create_dir_all(&options.socket_dir)
+                    .context("creating sidecar socket directory")?;
+                let location = tempfile::Builder::new()
+                    .prefix("br-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&options.socket_dir)
+                    .context("creating private sidecar socket directory")?;
+                std::fs::set_permissions(location.path(), std::fs::Permissions::from_mode(0o700))?;
+                let listener = UnixListener::bind(location.path().join("c"))
+                    .context("binding sidecar control socket")?;
+                (listener, location)
+            };
             let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let (state_tx, state) = watch::channel(SidecarState {
                 info: SidecarSnapshot {
@@ -242,7 +253,9 @@ mod sidecar {
             let (completion_tx, completion) = watch::channel(None);
             let task = SupervisorTask {
                 options,
+                #[cfg(unix)]
                 listener,
+                #[cfg(unix)]
                 location,
                 core_data_addr: udp.local_addr()?,
                 state: state_tx,
@@ -378,7 +391,9 @@ mod sidecar {
 
     struct SupervisorTask {
         options: SidecarOptions,
+        #[cfg(unix)]
         listener: UnixListener,
+        #[cfg(unix)]
         location: TempDir,
         core_data_addr: SocketAddr,
         state: watch::Sender<SidecarState>,
@@ -393,7 +408,9 @@ mod sidecar {
             while !*self.stop.borrow() {
                 let launch = Launch {
                     options: &self.options,
+                    #[cfg(unix)]
                     listener: &self.listener,
+                    #[cfg(unix)]
                     control_path: self.location.path().join("c"),
                     core_data_addr: self.core_data_addr,
                     state: &self.state,
@@ -498,7 +515,9 @@ mod sidecar {
 
     struct Launch<'a> {
         options: &'a SidecarOptions,
+        #[cfg(unix)]
         listener: &'a UnixListener,
+        #[cfg(unix)]
         control_path: PathBuf,
         core_data_addr: SocketAddr,
         state: &'a watch::Sender<SidecarState>,
@@ -530,6 +549,7 @@ mod sidecar {
                 binary = self.binary() => binary?,
             };
             // Discard connections queued by a previous child before accepting a new one.
+            #[cfg(unix)]
             loop {
                 tokio::select! {
                     biased;
@@ -537,9 +557,17 @@ mod sidecar {
                     _ = std::future::ready(()) => break,
                 }
             }
-            let mut child = Command::new(&binary)
+            #[cfg(unix)]
+            let control_path = &self.control_path;
+            #[cfg(windows)]
+            let (control_path, pipe) = bind_control_pipe(&self.options.state_dir)?;
+            let mut command = Command::new(&binary);
+            // Let the supervisor handle shutdown over RPC when the parent console is interrupted.
+            #[cfg(windows)]
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            let mut child = command
                 .arg("--control-sock")
-                .arg(&self.control_path)
+                .arg(control_path)
                 .envs(&self.options.env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -547,10 +575,14 @@ mod sidecar {
                 .spawn()
                 .with_context(|| format!("launching sidecar {}", binary.display()))?;
             self.state.send_modify(|state| state.info.pid = child.id());
+            #[cfg(unix)]
+            let accept = async { Ok(self.listener.accept().await?.0) };
+            #[cfg(windows)]
+            let accept = connect_control_pipe(pipe, child.id().context("missing sidecar PID")?);
             let control = tokio::select! {
                 biased;
                 _ = stop.changed() => None,
-                result = self.start(&mut child) => Some(result),
+                result = self.start(&mut child, accept) => Some(result),
             };
             match control {
                 Some(Ok(control)) => Ok(Some((child, control))),
@@ -559,8 +591,7 @@ mod sidecar {
                     Err(error)
                 }
                 None => {
-                    child
-                        .kill()
+                    terminate_child(&mut child)
                         .await
                         .context("stopping sidecar during startup")?;
                     Ok(None)
@@ -568,10 +599,14 @@ mod sidecar {
             }
         }
 
-        async fn start(&self, child: &mut Child) -> Result<ControlConnection> {
+        async fn start(
+            &self,
+            child: &mut Child,
+            accept: impl Future<Output = io::Result<ControlStream>>,
+        ) -> Result<ControlConnection> {
             let stream = tokio::select! {
-                result = timeout(CONNECT_TIMEOUT, self.listener.accept()) => {
-                    result.context("sidecar did not connect to the control socket")??.0
+                result = timeout(CONNECT_TIMEOUT, accept) => {
+                    result.context("sidecar did not connect to the control endpoint")??
                 }
                 status = child.wait() => bail!("sidecar exited before connecting with {}", status?),
             };
@@ -613,6 +648,54 @@ mod sidecar {
         }
     }
 
+    #[cfg(windows)]
+    fn bind_control_pipe(state_dir: &Path) -> Result<(String, ControlStream)> {
+        let driver = state_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                name.len() <= 32 && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .unwrap_or("driver");
+        let mut nonce = [0; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let name = format!(
+            r"\\.\pipe\braid-sc-{}-{driver}-{}",
+            std::process::id(),
+            hex::encode(nonce)
+        );
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .create(&name)
+            .context("binding sidecar control pipe")?;
+        Ok((name, pipe))
+    }
+
+    #[cfg(windows)]
+    async fn connect_control_pipe(
+        pipe: ControlStream,
+        expected_pid: u32,
+    ) -> io::Result<ControlStream> {
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+        pipe.connect().await?;
+        let mut client_pid = 0;
+        // The pipe handle is live and the output pointer refers to an initialized DWORD.
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Only the child should receive the credentials in the start RPC.
+        if client_pid != expected_pid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sidecar control pipe client is not the launched process",
+            ));
+        }
+        Ok(pipe)
+    }
+
     async fn stop_child(
         child: &mut Child,
         control: &mut ControlConnection,
@@ -629,21 +712,31 @@ mod sidecar {
         .await
         .context("sidecar graceful stop timed out")
         .and_then(|result| result);
-        if stop.is_err() {
-            let _ = child.kill().await;
+        if let Err(error) = stop {
+            terminate_child(child).await.with_context(|| {
+                format!("terminating sidecar after graceful stop failed: {error:#}")
+            })?;
+            return Err(error);
         }
-        stop
+        Ok(())
+    }
+
+    async fn terminate_child(child: &mut Child) -> io::Result<()> {
+        if child.try_wait()?.is_none() {
+            child.kill().await?;
+        }
+        Ok(())
     }
 
     struct ControlConnection {
-        reader: BufReader<OwnedReadHalf>,
-        writer: OwnedWriteHalf,
+        reader: BufReader<ReadHalf<ControlStream>>,
+        writer: WriteHalf<ControlStream>,
         line: Vec<u8>,
     }
 
     impl ControlConnection {
-        fn new(stream: UnixStream) -> Self {
-            let (reader, writer) = stream.into_split();
+        fn new(stream: ControlStream) -> Self {
+            let (reader, writer) = tokio::io::split(stream);
             Self {
                 reader: BufReader::new(reader),
                 writer,

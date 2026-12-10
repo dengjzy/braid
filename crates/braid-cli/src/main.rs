@@ -10,12 +10,14 @@ use braid_core::ticket::{self, Ticket};
 use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
 use braid_core::webui::WebUi;
 
+#[cfg(unix)]
 mod service;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 
 // Rust ignores SIGPIPE, so a CLI piped into `head` panics on the first short write.
@@ -51,7 +53,7 @@ enum Command {
     Up {
         #[arg(long)]
         config: PathBuf,
-        /// Start the engine and admin socket without system TUN or hosts changes.
+        /// Start the engine and admin endpoint without system TUN or hosts changes.
         #[arg(long)]
         no_tun: bool,
         #[arg(long)]
@@ -135,6 +137,7 @@ enum Command {
         name: Option<String>,
     },
     /// Install the node as a supervised service that starts at boot.
+    #[cfg(unix)]
     Install {
         #[arg(long)]
         config: PathBuf,
@@ -146,6 +149,7 @@ enum Command {
         no_open: bool,
     },
     /// Remove the service installed by `braid install`.
+    #[cfg(unix)]
     Uninstall,
 }
 
@@ -259,6 +263,7 @@ async fn main() -> Result<()> {
                 config.display()
             );
         }
+        #[cfg(unix)]
         Command::Install {
             config,
             no_ui,
@@ -272,6 +277,7 @@ async fn main() -> Result<()> {
             );
             println!("Logs: braid status / journalctl -u braid -f");
         }
+        #[cfg(unix)]
         Command::Uninstall => {
             service::uninstall()?;
             println!("Service removed. Configuration, state and keys are untouched.");
@@ -318,10 +324,7 @@ fn join(
         let ip = ip.context("--ip is required when creating a new configuration")?;
         let node = match name {
             Some(name) => name,
-            None => std::env::var("HOSTNAME")
-                .ok()
-                .or_else(hostname_from_uname)
-                .context("pass --name to name this node")?,
+            None => local_hostname().context("pass --name to name this node")?,
         };
         ticket::bootstrap(
             config_path,
@@ -355,6 +358,12 @@ fn ensure_identity(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    std::env::var("HOSTNAME").ok().or_else(hostname_from_uname)
+}
+
+#[cfg(unix)]
 fn hostname_from_uname() -> Option<String> {
     let output = std::process::Command::new("uname")
         .arg("-n")
@@ -363,6 +372,26 @@ fn hostname_from_uname() -> Option<String> {
     let name = String::from_utf8(output.stdout).ok()?;
     let name = name.trim().to_lowercase();
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(windows)]
+fn local_hostname() -> Option<String> {
+    let name = std::env::var("COMPUTERNAME").ok()?;
+    let name = name.trim().to_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(unix)]
+fn system_hosts_path() -> PathBuf {
+    PathBuf::from("/etc/hosts")
+}
+
+#[cfg(windows)]
+fn system_hosts_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join(r"System32\drivers\etc\hosts")
 }
 
 async fn run_node(
@@ -381,8 +410,31 @@ async fn run_node(
     let identity = Identity::load(config.private_key_path(base))?;
     let mut options = EngineOptions::from_config(&config, base)?;
     options.config_path = Some(config_path.clone());
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
+    let shutdown = {
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    #[cfg(windows)]
+    let shutdown = {
+        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        let mut console_break = tokio::signal::windows::ctrl_break()?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = console_break.recv() => {}
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    tokio::pin!(shutdown);
 
     let (device, channel): (Arc<dyn PacketDevice>, _) = if no_tun {
         let (device, channel) = ChannelPacketDevice::new(config.overlay.mtu, 16);
@@ -392,18 +444,26 @@ async fn run_node(
         options.tun_name = Some(tun.name().context("resolve TUN interface name")?);
         (Arc::new(tun), None)
     };
+    let hosts_path = system_hosts_path();
     let mut hosts = if !no_tun && config.overlay.hosts_sync {
         let node = std::iter::once((config.node.as_str(), config.overlay.ip));
         let peers = config
             .peers
             .iter()
             .map(|(name, peer)| (name.as_str(), peer.ip));
-        Some(HostsSync::install("/etc/hosts", node.chain(peers)).context("update /etc/hosts")?)
+        Some(
+            HostsSync::install(&hosts_path, node.chain(peers))
+                .with_context(|| format!("update {}", hosts_path.display()))?,
+        )
     } else {
         None
     };
 
-    let mut engine = BraidEngine::start(config.clone(), identity, device, options).await?;
+    let mut engine = tokio::select! {
+        biased;
+        result = &mut shutdown => return result.context("listen for shutdown"),
+        result = BraidEngine::start(config.clone(), identity, device, options) => result?,
+    };
     let admin = match AdminServer::start(&socket, engine.handle()).await {
         Ok(admin) => admin,
         Err(error) => {
@@ -434,8 +494,7 @@ async fn run_node(
     let drain =
         channel.map(|mut port| tokio::spawn(async move { while port.recv().await.is_some() {} }));
     let result = tokio::select! {
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
+        result = &mut shutdown => result.context("listen for shutdown"),
         result = engine.wait() => result,
     };
     drop(panel);
@@ -447,7 +506,7 @@ async fn run_node(
     let removed = if let Some(hosts) = &mut hosts {
         hosts
             .remove()
-            .context("remove Braid entries from /etc/hosts")
+            .with_context(|| format!("remove Braid entries from {}", hosts_path.display()))
     } else {
         Ok(())
     };

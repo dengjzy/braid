@@ -2483,7 +2483,32 @@ fn process_rss(pid: u32) -> Option<u64> {
     (fields.next()? == "kB").then(|| kib.saturating_mul(1024))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn process_rss(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: OpenProcess returns an owned handle on success.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    // SAFETY: The non-null handle came from OpenProcess and has no other owner.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..PROCESS_MEMORY_COUNTERS::default()
+    };
+    // SAFETY: The process handle is live, and counters is writable for cb bytes.
+    let ok =
+        unsafe { K32GetProcessMemoryInfo(process.as_raw_handle(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn process_rss(_: u32) -> Option<u64> {
     None
 }

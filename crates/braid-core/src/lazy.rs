@@ -956,10 +956,12 @@ impl PeerState {
         if now.saturating_duration_since(deficient_since) < config.replace_after {
             return None;
         }
+        // Symmetric mode can ask the peer to wake a driver already running here.
         let next = ranked.iter().copied().find(|driver| {
             !self.selected.contains(driver)
                 && !self.tried.contains(driver)
-                && !running.contains(driver)
+                && !peer.up(*driver)
+                && (config.mode == LazyMode::Symmetric || !running.contains(driver))
         });
         if let Some(driver) = next {
             self.tried.insert(driver);
@@ -1323,6 +1325,42 @@ mod tests {
                 message,
                 ControlMessage::Lease { drivers, .. } if drivers == &[DriverId::Netbird, DriverId::Easytier]
             )
+        }));
+    }
+
+    #[test]
+    fn proactive_wake_can_request_driver_running_for_another_peer() {
+        let now = Instant::now();
+        let running: Drivers = [Tailscale, Netbird, Easytier].into();
+        let mut policy = LazyController::new(
+            config(LazyMode::Symmetric),
+            running.clone(),
+            Vec::new(),
+            now,
+        );
+        let mut peers = [
+            peer("affected", true, true, &[Tailscale, Netbird]),
+            peer("other", false, false, &[Easytier]),
+        ];
+        let initial = policy.tick(&peers, &running, now, 101);
+        assert_eq!(initial.desired[&Easytier], ["peer:other"]);
+
+        peers[0].links.remove(&Tailscale);
+        let deficient = policy.tick(&peers, &running, now + sec(1), 102);
+        assert_eq!(deficient.desired[&Easytier], ["peer:other"]);
+
+        let replacement = policy.tick(&peers, &running, now + sec(3), 104);
+        assert_eq!(
+            replacement.desired[&Easytier],
+            ["replacement:affected", "peer:other"]
+        );
+        assert!(replacement.messages.iter().any(|(name, message)| {
+            name == "affected"
+                && matches!(
+                    message,
+                    ControlMessage::Wake { drivers, reason: WakeReason::Proactive, .. }
+                        if drivers == &[DriverId::Easytier]
+                )
         }));
     }
 

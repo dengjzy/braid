@@ -9,6 +9,7 @@ const ACTIVE_PROBE_INTERVAL: Duration = Duration::from_millis(400);
 const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 const ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const INITIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_RETRY: Duration = Duration::from_secs(1);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -659,8 +660,10 @@ impl Link {
     }
 
     fn timeout(&self) -> Duration {
-        let rtt_ms = self.metrics.rtt_ms.unwrap_or_default();
-        Duration::from_secs_f64(rtt_ms * 0.003).max(MIN_PROBE_TIMEOUT)
+        // Until the first RTT sample, a relay can exceed the steady-state floor.
+        self.metrics.rtt_ms.map_or(INITIAL_PROBE_TIMEOUT, |rtt_ms| {
+            Duration::from_secs_f64(rtt_ms * 0.003).max(MIN_PROBE_TIMEOUT)
+        })
     }
 
     fn acknowledge(&mut self, sequence: u64, mode: ProbeMode, now: Instant) -> bool {
@@ -1051,6 +1054,25 @@ mod tests {
         router.note_traffic(PEER, done);
         assert!(router.peer_is_active(PEER, done + ACTIVE_WINDOW - Duration::from_secs(1)));
         assert!(!router.peer_is_active(PEER, done + ACTIVE_WINDOW));
+    }
+
+    #[test]
+    fn learns_first_sample_on_a_high_latency_link() {
+        let mut router = router(4096);
+        let start = Instant::now();
+        // The driver may have yet to identify the path as a relay.
+        router.add_link(PEER, LINK, false, false, start);
+        router.note_traffic(PEER, start);
+        router.mark_established(PEER, LINK, start);
+        let probe = router.tick(start).pop().unwrap();
+        router.tick(start + Duration::from_millis(510));
+        assert!(router.links(PEER)[0].state.is_up());
+
+        accept_probe(&mut router, probe, start, 650);
+        let link = &router.links(PEER)[0];
+        assert!(link.state.is_up());
+        assert_eq!(link.rtt_ms, Some(650.0));
+        assert_eq!(link.loss_rate, 0.0);
     }
 
     #[test]

@@ -127,8 +127,11 @@ impl TunDevice {
             .mtu(mtu)
             .enable(true);
         // macOS allocates an available utun name.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let builder = builder.name("braid0");
+        // tun-rs applies mtu() to both families on Windows. Windows rejects sub-1280 IPv6 MTUs.
+        #[cfg(windows)]
+        let builder = builder.mtu_v6(mtu.max(1280));
         Ok(Self {
             device: builder.build_async()?,
             mtu,
@@ -239,6 +242,9 @@ mod tests {
     fn overlap_detection_ignores_distant_subnets() {
         let overlay: Ipv4Net = "10.173.0.0/16".parse().unwrap();
         assert!(!subnets_overlap(overlay, "192.0.2.0/23".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "198.18.0.0/30".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "127.0.0.0/8".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "169.254.0.0/16".parse().unwrap()));
         assert!(subnets_overlap(overlay, "10.173.4.0/24".parse().unwrap()));
     }
 }
