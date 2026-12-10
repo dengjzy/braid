@@ -118,6 +118,9 @@ enum Command {
         /// Start without the web panel.
         #[arg(long)]
         no_ui: bool,
+        /// Serve the panel but never try to open a browser (headless hosts).
+        #[arg(long)]
+        no_open: bool,
     },
     /// Remove the service installed by `braid install`.
     Uninstall,
@@ -215,8 +218,12 @@ async fn main() -> Result<()> {
                 config.display()
             );
         }
-        Command::Install { config, no_ui } => {
-            let report = service::install(&config, !no_ui)?;
+        Command::Install {
+            config,
+            no_ui,
+            no_open,
+        } => {
+            let report = service::install(&config, !no_ui, !no_open)?;
             println!(
                 "Installed {} at {}; the node now starts at boot and restarts on failure.",
                 report.manager,

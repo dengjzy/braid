@@ -13,7 +13,7 @@ pub struct Report {
 }
 
 /// Install and start the service, replacing an existing install.
-pub fn install(config: &Path, ui: bool) -> Result<Report> {
+pub fn install(config: &Path, ui: bool, open: bool) -> Result<Report> {
     require_root()?;
     let exe = std::env::current_exe().context("locate the braid binary")?;
     let config = config
@@ -29,6 +29,9 @@ pub fn install(config: &Path, ui: bool) -> Result<Report> {
     ];
     if !ui {
         args.push("--no-ui".to_string());
+    } else if !open {
+        // Headless hosts still want the panel, they just cannot open a browser.
+        args.push("--no-open".to_string());
     }
     if cfg!(target_os = "macos") {
         install_launchd(&args)
@@ -92,7 +95,9 @@ fn install_systemd(args: &[String], config: &Path) -> Result<Report> {
     );
     fs::write(&unit, body).with_context(|| format!("write {}", unit.display()))?;
     run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["enable", "--now", UNIT_NAME])?;
+    // `enable --now` leaves an already-running unit on its old command line.
+    run("systemctl", &["enable", UNIT_NAME])?;
+    run("systemctl", &["restart", UNIT_NAME])?;
     Ok(Report {
         manager: "systemd",
         unit,
