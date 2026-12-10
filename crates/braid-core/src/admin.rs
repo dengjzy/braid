@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{chown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -64,7 +64,10 @@ impl AdminServer {
             inode: metadata.ino(),
         };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        let task = tokio::spawn(serve(listener, engine, metadata.uid()));
+        // A root daemon started through sudo should answer the user who started it,
+        // not lock every CLI command behind another sudo.
+        let owners = socket_owners(metadata.uid(), path);
+        let task = tokio::spawn(serve(listener, engine, owners));
         Ok(Self {
             task,
             _socket: socket,
@@ -121,13 +124,35 @@ async fn bind(path: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
-async fn serve(listener: UnixListener, engine: EngineHandle, uid: u32) {
+/// uids allowed to talk to the socket: the daemon's, plus the invoking user under sudo.
+fn socket_owners(daemon_uid: u32, path: &Path) -> Vec<u32> {
+    let mut owners = vec![daemon_uid];
+    if daemon_uid == 0 {
+        // SUDO_UID covers `sudo braid up`; BRAID_OPERATOR_UID is baked into the unit
+        // at install time so the CLI keeps working when a service owns the process.
+        let operator = ["SUDO_UID", "BRAID_OPERATOR_UID"].iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+        });
+        if let Some(uid) = operator {
+            if uid != 0 && chown(path, Some(uid), None).is_ok() {
+                owners.push(uid);
+            }
+        }
+    }
+    owners
+}
+
+async fn serve(listener: UnixListener, engine: EngineHandle, owners: Vec<u32>) {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             _ = clients.join_next(), if !clients.is_empty() => {}
             connection = listener.accept(), if clients.len() < 32 => match connection {
-                Ok((stream, _)) if stream.peer_cred().is_ok_and(|credential| credential.uid() == uid) => {
+                Ok((stream, _)) if stream
+                    .peer_cred()
+                    .is_ok_and(|credential| owners.contains(&credential.uid())) => {
                     let engine = engine.clone();
                     clients.spawn(async move {
                         if let Err(error) = serve_client(stream, engine).await {
