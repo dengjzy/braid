@@ -101,6 +101,7 @@ impl ExitProxyServer {
 pub struct LocalExitForwarder(ListenerTask);
 
 impl LocalExitForwarder {
+    /// Prefer `addr` and use a kernel-assigned loopback port if it is occupied.
     pub async fn bind(
         addr: SocketAddr,
         target: watch::Receiver<Option<SocketAddr>>,
@@ -108,7 +109,17 @@ impl LocalExitForwarder {
         if !addr.ip().to_canonical().is_loopback() {
             return Err(invalid("local exit forwarder must bind loopback"));
         }
-        let listener = TcpListener::bind(addr).await?;
+        let listener = match TcpListener::bind(addr).await {
+            Err(error) if error.kind() == ErrorKind::AddrInUse && addr.port() != 0 => {
+                let mut fallback = addr;
+                fallback.set_port(0);
+                let listener = TcpListener::bind(fallback).await?;
+                let bound = listener.local_addr()?;
+                tracing::info!(preferred = %addr, %bound, "local exit proxy port in use");
+                listener
+            }
+            result => result?,
+        };
         let local = listener.local_addr()?;
         let task = ListenerTask::start(listener, move |mut client, _peer| {
             let target = *target.borrow();

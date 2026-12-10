@@ -108,6 +108,9 @@ pub struct ExitNodeStatus {
     pub os_route_active: bool,
     pub os_route_error: Option<String>,
     pub proxy_active: bool,
+    /// Actual local forwarder socket, including any automatically selected port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proxy_bound: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_error: Option<String>,
 }
@@ -504,7 +507,7 @@ struct Peer {
 }
 
 struct Forwarder {
-    listen: SocketAddr,
+    preferred_listen: SocketAddr,
     target: watch::Sender<Option<SocketAddr>>,
     listener: LocalExitForwarder,
 }
@@ -538,7 +541,7 @@ impl ExitProxies {
                 server.shutdown().await;
             }
         }
-        if self.forwarder.as_ref().map(|f| f.listen) != listen {
+        if self.forwarder.as_ref().map(|f| f.preferred_listen) != listen {
             if let Some(forwarder) = self.forwarder.take() {
                 forwarder.listener.shutdown().await;
             }
@@ -563,7 +566,7 @@ impl ExitProxies {
                         .await
                         .with_context(|| format!("bind local exit forwarder at {addr}"))?;
                     self.forwarder = Some(Forwarder {
-                        listen: addr,
+                        preferred_listen: addr,
                         target: tx,
                         listener,
                     });
@@ -2151,6 +2154,11 @@ impl EngineActor {
                     .forwarder
                     .as_ref()
                     .is_some_and(|f| f.target.borrow().is_some()),
+            local_proxy_bound: self
+                .exit_proxies
+                .forwarder
+                .as_ref()
+                .map(|f| f.listener.local_addr()),
             proxy_error: self.exit_proxies.error.clone(),
         }
     }

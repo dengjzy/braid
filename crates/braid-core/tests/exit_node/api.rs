@@ -7,7 +7,9 @@ use braid_core::engine::{BraidEngine, EngineStatus};
 use braid_core::webui::WebUi;
 use http::{request, Response};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::Path;
+use tokio::net::{TcpListener, TcpStream};
 
 async fn panel(engine: &BraidEngine, path: &Path) -> WebUi {
     WebUi::start(
@@ -70,28 +72,47 @@ async fn exit_settings_persist_and_apply_live() {
     assert!(disk.advertise);
     assert_eq!(disk.use_node, None);
 
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let preferred = occupied.local_addr().unwrap();
     let proxy = update(
         &dell,
         json!({
             "advertise": false, "use_node": "ubuntu", "mode": "proxy",
-            "allow_lan": false, "local_proxy_listen": "127.0.0.1:0"
+            "allow_lan": false, "local_proxy_listen": preferred
         }),
     )
     .await;
     assert_eq!(proxy["use_node"], "ubuntu");
     assert_eq!(proxy["mode"], "proxy");
     assert_eq!(proxy["proxy_active"], true);
+    assert_eq!(proxy["proxy_error"], Value::Null);
+    let bound: SocketAddr = serde_json::from_value(proxy["local_proxy_bound"].clone()).unwrap();
+    assert_eq!(bound.ip(), preferred.ip());
+    assert_ne!(bound.port(), 0);
+    assert_ne!(bound, preferred);
+    TcpStream::connect(bound).await.unwrap();
+    let view = request(dell.addr(), "GET", "/api/status", None)
+        .await
+        .json();
+    assert_eq!(view["exit_node"]["local_proxy_bound"], json!(bound));
+    assert_eq!(view["exit_node"]["local_proxy_listen"], json!(preferred));
     let disk = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    assert_eq!(disk.local_proxy_listen, Some(preferred));
     assert_eq!(disk.use_node.as_deref(), Some("ubuntu"));
     assert_eq!(disk.mode, ExitMode::Proxy);
     assert!(!disk.allow_lan);
     assert!(!disk.advertise);
 
+    // Once clients have the published address, reconciliation must keep it stable.
+    drop(occupied);
+    let updated = update(&dell, json!({"mode": "tun"})).await;
+    assert_eq!(updated["local_proxy_bound"], json!(bound));
     let (tun, port) = tokio::join!(
         update(&dell, json!({"mode": "tun", "local_proxy_listen": null})),
         update(&dell, json!({"exit_proxy_port": 7788})),
     );
     assert_eq!(tun["mode"], "tun");
+    assert_eq!(tun["local_proxy_bound"], Value::Null);
     assert_eq!(port["exit_proxy_port"], 7788);
     for path in ["/api/config", "/api/status"] {
         let response = request(dell.addr(), "GET", path, None).await;

@@ -178,8 +178,12 @@ async fn new_connections_follow_target_switch_and_shutdown_releases_listener() {
         let a = TcpListener::bind(loopback(0)).await.unwrap();
         let b = TcpListener::bind(loopback(0)).await.unwrap();
         let (switch, target) = watch::channel(Some(a.local_addr().unwrap()));
-        let forwarder = LocalExitForwarder::bind(loopback(0), target).await.unwrap();
+        let occupied = TcpListener::bind(loopback(0)).await.unwrap();
+        let preferred = occupied.local_addr().unwrap();
+        let forwarder = LocalExitForwarder::bind(preferred, target).await.unwrap();
         let addr = forwarder.local_addr();
+        assert_eq!(addr.ip(), preferred.ip());
+        assert_ne!(addr.port(), preferred.port());
         let mut on_a = TcpStream::connect(addr).await.unwrap();
         let (mut exit_a, _) = a.accept().await.unwrap();
         switch.send(Some(b.local_addr().unwrap())).unwrap();
@@ -197,4 +201,16 @@ async fn new_connections_follow_target_switch_and_shutdown_releases_listener() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_busy_port_does_not_override_loopback_validation() {
+    let occupied = TcpListener::bind(loopback(0)).await.unwrap();
+    let wildcard = (Ipv4Addr::UNSPECIFIED, occupied.local_addr().unwrap().port()).into();
+    let (_, target) = watch::channel(None);
+    let result = LocalExitForwarder::bind(wildcard, target).await;
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
