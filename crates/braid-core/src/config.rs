@@ -485,6 +485,44 @@ mod tests {
     }
 
     #[test]
+    fn overlay_edit_validates_partial_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        fs::write(&path, OVERLAY).unwrap();
+        let parsed = BraidConfig::apply_overlay_edit(
+            &path,
+            &OverlayEdit {
+                ip: Some("10.174.0.20".parse().unwrap()),
+                ..OverlayEdit::default()
+            },
+        );
+        assert!(
+            parsed.is_err(),
+            "an address outside the CIDR must be refused"
+        );
+        assert_eq!(
+            BraidConfig::load(&path).unwrap().overlay.ip,
+            "10.173.0.20".parse::<Ipv4Addr>().unwrap()
+        );
+        BraidConfig::apply_overlay_edit(
+            &path,
+            &OverlayEdit {
+                mtu: Some(1400),
+                node: Some("laptop-2".into()),
+                ..OverlayEdit::default()
+            },
+        )
+        .unwrap();
+        let edited = BraidConfig::load(&path).unwrap();
+        assert_eq!(edited.overlay.mtu, 1400);
+        assert_eq!(edited.node, "laptop-2");
+        assert_eq!(
+            edited.overlay.ip,
+            "10.173.0.20".parse::<Ipv4Addr>().unwrap()
+        );
+    }
+
+    #[test]
     fn rejects_invalid_cidr_membership_mtu_and_peer_identity() {
         assert!(BraidConfig::from_yaml(&OVERLAY.replace("10.173.0.20", "10.174.0.20")).is_err());
         for mtu in [575, 1501] {
@@ -500,4 +538,97 @@ mod tests {
             format!("{OVERLAY}peers:\n  nas:\n    ip: 10.173.0.10\n    pubkey: ed25519:bad\n");
         assert!(BraidConfig::from_yaml(&malformed).is_err());
     }
+}
+
+/// Fields the settings page can change without rewriting the whole file.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayEdit {
+    pub node: Option<String>,
+    pub cidr: Option<Ipv4Net>,
+    pub ip: Option<Ipv4Addr>,
+    pub mtu: Option<u16>,
+    pub hosts_sync: Option<bool>,
+}
+
+impl BraidConfig {
+    /// Rewrite only the overlay block, then prove the result still loads.
+    pub fn apply_overlay_edit(path: &Path, edit: &OverlayEdit) -> Result<()> {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
+        let root = document
+            .as_mapping_mut()
+            .context("configuration is not a mapping")?;
+        if let Some(node) = &edit.node {
+            root.insert("node".into(), serde_yaml::Value::from(node.clone()));
+        }
+        let key = serde_yaml::Value::from("overlay");
+        let overlay = root
+            .entry(key)
+            .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
+            .as_mapping_mut()
+            .context("overlay is not a mapping")?;
+        // A partial edit keeps whatever the file already says for the fields it omits.
+        let cidr = edit
+            .cidr
+            .or_else(|| current_overlay_cidr(overlay))
+            .context("overlay needs a CIDR")?;
+        let ip = edit
+            .ip
+            .or_else(|| current_overlay_ip(overlay))
+            .context("overlay needs an address")?;
+        anyhow::ensure!(cidr.contains(&ip), "overlay address {ip} is outside {cidr}");
+        overlay.insert("cidr".into(), serde_yaml::Value::from(cidr.to_string()));
+        overlay.insert("ip".into(), serde_yaml::Value::from(ip.to_string()));
+        if let Some(mtu) = edit.mtu {
+            overlay.insert("mtu".into(), serde_yaml::Value::from(mtu));
+        }
+        if let Some(hosts_sync) = edit.hosts_sync {
+            overlay.insert("hosts_sync".into(), serde_yaml::Value::from(hosts_sync));
+        }
+        let rendered = serde_yaml::to_string(&document)?;
+        // Reject an edit that would leave peers outside the new network.
+        BraidConfig::from_yaml(&rendered).context("edited configuration is invalid")?;
+        rewrite(path, &rendered)
+    }
+
+    /// Path a credential is stored at, plus whether that path is the default.
+    pub fn credential_path(&self, base: &Path, driver: DriverKind) -> Result<PathBuf> {
+        let configured = match driver {
+            DriverKind::Tailscale => self.drivers.tailscale.auth_key_file.clone(),
+            DriverKind::Netbird => self.drivers.netbird.setup_key_file.clone(),
+            DriverKind::Easytier => self.drivers.easytier.secret_file.clone(),
+            DriverKind::Vnt => self.drivers.vnt.token_file.clone(),
+            DriverKind::Zerotier | DriverKind::Direct => {
+                anyhow::bail!("{driver} does not take a credential file")
+            }
+        };
+        Ok(base.join(
+            configured.unwrap_or_else(|| PathBuf::from("secrets").join(format!("{driver}.key"))),
+        ))
+    }
+}
+
+fn current_overlay_cidr(overlay: &serde_yaml::Mapping) -> Option<Ipv4Net> {
+    overlay
+        .get(serde_yaml::Value::from("cidr"))
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(|value| value.parse().ok())
+}
+
+fn current_overlay_ip(overlay: &serde_yaml::Mapping) -> Option<Ipv4Addr> {
+    overlay
+        .get(serde_yaml::Value::from("ip"))
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(|value| value.parse().ok())
+}
+
+fn rewrite(path: &Path, text: &str) -> Result<()> {
+    fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }

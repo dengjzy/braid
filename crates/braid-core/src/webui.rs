@@ -1,12 +1,13 @@
 //! Loopback read-only web panel for a running node.
 
-use crate::config::{BraidConfig, DriverKind};
+use crate::config::{BraidConfig, DriverKind, OverlayEdit};
 use crate::engine::EngineHandle;
+use crate::identity::Identity;
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,20 +22,27 @@ pub struct WebUi {
 }
 
 impl WebUi {
-    /// Bind a loopback panel. Every endpoint is read-only.
+    /// Bind the loopback panel. Reads are always allowed; writes touch the config file.
     pub async fn start(
         addr: SocketAddr,
         engine: EngineHandle,
         config: &BraidConfig,
         base: &Path,
+        config_path: &Path,
     ) -> Result<Self> {
         anyhow::ensure!(addr.ip().is_loopback(), "web panel must bind loopback");
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("bind web panel {addr}"))?;
         let addr = listener.local_addr()?;
-        let view = SettingsView::build(config, base)?;
-        let task = tokio::spawn(serve(listener, engine, view));
+        let panel = Panel {
+            config: serde_json::to_value(SettingsView::build(config, base)?)?,
+            base: base.to_path_buf(),
+            config_path: config_path.to_path_buf(),
+            managed: std::env::var_os("INVOCATION_ID").is_some()
+                || std::env::var_os("XPC_SERVICE_NAME").is_some(),
+        };
+        let task = tokio::spawn(serve(listener, engine, panel));
         Ok(Self { task, addr })
     }
 
@@ -267,72 +275,195 @@ fn format_public_key(bytes: &[u8; 32]) -> String {
     format!("ed25519:{}", STANDARD.encode(bytes))
 }
 
-async fn serve(listener: TcpListener, engine: EngineHandle, view: SettingsView) {
-    let view = match serde_json::to_value(&view) {
-        Ok(view) => view,
-        Err(error) => {
-            tracing::error!(%error, "web panel settings view");
-            return;
-        }
-    };
+struct Panel {
+    config: Value,
+    base: PathBuf,
+    config_path: PathBuf,
+    managed: bool,
+}
+
+async fn serve(listener: TcpListener, engine: EngineHandle, panel: Panel) {
+    let panel = std::sync::Arc::new(panel);
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         let engine = engine.clone();
-        let view = view.clone();
+        let panel = panel.clone();
         tokio::spawn(async move {
-            if let Err(error) = respond(stream, engine, &view).await {
+            if let Err(error) = respond(stream, engine, &panel).await {
                 tracing::debug!(%error, "web panel request failed");
             }
         });
     }
 }
 
-async fn respond(mut stream: TcpStream, engine: EngineHandle, config: &Value) -> Result<()> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-        anyhow::ensure!(buffer.len() <= MAX_REQUEST_BYTES, "request too large");
-    }
-    let request = String::from_utf8_lossy(&buffer);
-    let target = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let response = match path {
-        "/" | "/index.html" => reply("text/html; charset=utf-8", PAGE.as_bytes()),
-        "/api/status" => match engine.status().await {
+async fn respond(mut stream: TcpStream, engine: EngineHandle, panel: &Panel) -> Result<()> {
+    let request = read_request(&mut stream).await?;
+    let (path, query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((request.target.as_str(), ""));
+    let response = match (request.method.as_str(), path) {
+        ("GET", "/") | ("GET", "/index.html") => reply("text/html; charset=utf-8", PAGE.as_bytes()),
+        ("GET", "/api/status") => match engine.status().await {
             Ok(status) => json_reply(&status),
             Err(error) => json_error(&error),
         },
-        "/api/events" => {
+        ("GET", "/api/events") => {
             let limit = parse_limit(query).unwrap_or(50);
             match engine.events(limit).await {
                 Ok(events) => json_reply(&events),
                 Err(error) => json_error(&error),
             }
         }
-        "/api/components" => match engine.components().await {
+        ("GET", "/api/components") => match engine.components().await {
             Ok(components) => json_reply(&components),
             Err(error) => json_error(&error),
         },
-        "/api/config" => json_reply(config),
+        ("GET", "/api/config") => {
+            let mut view = panel.config.clone();
+            if let Some(object) = view.as_object_mut() {
+                object.insert("managed".into(), Value::Bool(panel.managed));
+            }
+            json_reply(&view)
+        }
+        ("GET", "/api/invite") => match invite(panel) {
+            Ok(ticket) => json_reply(&json!({ "ticket": ticket })),
+            Err(error) => json_error(&error),
+        },
+        ("POST", "/api/overlay") => match overlay(panel, &request.body) {
+            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
+            Err(error) => json_error(&error),
+        },
+        ("POST", "/api/credential") => match credential(panel, &request.body) {
+            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
+            Err(error) => json_error(&error),
+        },
+        ("POST", "/api/join") => match join(panel, &request.body) {
+            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
+            Err(error) => json_error(&error),
+        },
+        ("POST", "/api/restart") => {
+            if !panel.managed {
+                return finish(
+                    &mut stream,
+                    json_error(&anyhow::anyhow!(
+                        "this node is not supervised; restart it yourself"
+                    )),
+                )
+                .await;
+            }
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                std::process::exit(0);
+            });
+            json_reply(&json!({ "ok": true }))
+        }
         _ => not_found(),
     };
+    finish(&mut stream, response).await
+}
+
+async fn finish(stream: &mut TcpStream, response: Vec<u8>) -> Result<()> {
     stream.write_all(&response).await?;
     stream.flush().await?;
+    Ok(())
+}
+
+struct Request {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Request> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        anyhow::ensure!(read > 0, "connection closed before the request completed");
+        buffer.extend_from_slice(&chunk[..read]);
+        anyhow::ensure!(buffer.len() <= MAX_REQUEST_BYTES, "request too large");
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+    let mut lines = head.lines();
+    let request_line = lines.next().context("empty request")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    anyhow::ensure!(length <= MAX_REQUEST_BYTES, "request body too large");
+    let mut body = buffer[head_end..].to_vec();
+    while body.len() < length {
+        let read = stream.read(&mut chunk).await?;
+        anyhow::ensure!(read > 0, "connection closed before the body completed");
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    Ok(Request {
+        method,
+        target,
+        body,
+    })
+}
+
+fn invite(panel: &Panel) -> Result<String> {
+    let config = BraidConfig::load(&panel.config_path)?;
+    let identity = Identity::load(config.private_key_path(&panel.base))?;
+    let endpoints = crate::ticket::local_direct_endpoints(config.drivers.direct.listen);
+    Ok(crate::ticket::Ticket::of(&config, identity.public_key_string(), endpoints).encode())
+}
+
+#[derive(Deserialize)]
+struct JoinRequest {
+    ticket: String,
+}
+
+fn join(panel: &Panel, body: &[u8]) -> Result<()> {
+    let request: JoinRequest = serde_json::from_slice(body).context("join body is not JSON")?;
+    let incoming = crate::ticket::Ticket::decode(&request.ticket)?;
+    let config = BraidConfig::load(&panel.config_path)?;
+    crate::ticket::check_conflict(&config, &incoming)?;
+    crate::ticket::merge_peer(&panel.config_path, &incoming)
+}
+
+fn overlay(panel: &Panel, body: &[u8]) -> Result<()> {
+    let edit: OverlayEdit = serde_json::from_slice(body).context("overlay body is not JSON")?;
+    BraidConfig::apply_overlay_edit(&panel.config_path, &edit)
+}
+
+#[derive(Deserialize)]
+struct CredentialRequest {
+    driver: DriverKind,
+    value: String,
+}
+
+fn credential(panel: &Panel, body: &[u8]) -> Result<()> {
+    let request: CredentialRequest =
+        serde_json::from_slice(body).context("credential body is not JSON")?;
+    let value = request.value.trim();
+    anyhow::ensure!(!value.is_empty(), "credential is empty");
+    let config = BraidConfig::load(&panel.config_path)?;
+    let path = config.credential_path(&panel.base, request.driver)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{value}\n"))
+        .with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 

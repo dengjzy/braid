@@ -168,6 +168,36 @@
     border: 1px dashed var(--line-strong); padding: 2px 8px; border-radius: 6px;
   }
   code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; background: var(--bg-alt); padding: 1px 6px; border-radius: 5px; }
+
+  .form { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); align-items: end; }
+  .field { display: grid; gap: 5px; }
+  .field label { font-size: 11.5px; color: var(--text-3); }
+  .field input[type=text], .field input[type=password], .field input[type=number], .field select {
+    width: 100%; padding: 7px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 13px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  .field input:focus, .field select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent); outline-offset: 1px; }
+  .field.check { grid-template-columns: auto 1fr; align-items: center; }
+  .field.check input { width: 15px; height: 15px; }
+  .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; grid-column: 1 / -1; }
+  button {
+    padding: 7px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line-strong);
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: var(--bg-alt); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 550; }
+  button.primary:hover { filter: brightness(1.06); }
+  button:disabled { opacity: .5; cursor: default; }
+  textarea {
+    width: 100%; min-height: 74px; padding: 9px 11px; border-radius: var(--radius-sm);
+    border: 1px solid var(--line-strong); background: var(--panel-2); color: var(--text);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; resize: vertical;
+  }
+  .note { font-size: 11.5px; color: var(--text-3); }
+  .note.ok { color: var(--ok); }
+  .note.bad { color: var(--bad); }
+  .banner-close { margin-left: auto; background: none; border: none; color: inherit; cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; }
 </style>
 </head>
 <body>
@@ -210,6 +240,7 @@
       <h1 id="view-title">概览</h1>
       <div class="chips" id="chips"></div>
     </header>
+    <div id="banners" style="padding: 16px 26px 0; display: grid; gap: 10px;"></div>
     <main id="view"></main>
   </div>
 </div>
@@ -417,12 +448,19 @@ function viewEvents() {
 function viewSettings() {
   const c = state.config;
   if (!c) return `<div class="card"><div class="empty">读取配置失败</div></div>`;
+  const credField = (d, name) => {
+    const configured = d.credentials.find((k) => k.name === name);
+    return `<div class="field">
+        <label>${esc(driverName(d.driver))} · ${esc(name)}${configured?.present ? ` · 已配置（${esc(configured.source)}）` : " · 未配置"}</label>
+        <input type="password" placeholder="粘贴新的 key，留空不改" data-cred="${esc(d.driver)}">
+      </div>`;
+  };
+  const credDrivers = c.drivers.filter((d) => d.credentials.length);
+
   const driverCards = c.drivers.map((d) => {
-    const creds = d.credentials.length
-      ? d.credentials.map((k) => `<dt>${esc(k.name)}</dt><dd>${k.present
-          ? `<span class="tag backup">已配置</span> <span class="mono muted">${esc(k.source)}</span>`
-          : `<span class="tag warn">未配置</span>`}</dd>`).join("")
-      : "";
+    const creds = d.credentials.map((k) => `<dt>${esc(k.name)}</dt><dd>${k.present
+        ? `<span class="tag backup">已配置</span> <span class="mono muted">${esc(k.source)}</span>`
+        : `<span class="tag warn">未配置</span>`}</dd>`).join("");
     const options = Object.entries(d.options ?? {}).map(([k, v]) => {
       const shown = Array.isArray(v) ? v.join(", ") : (v && typeof v === "object" ? JSON.stringify(v) : String(v));
       return `<dt>${esc(k)}</dt><dd class="mono" style="font-size:12px">${esc(shown)}</dd>`;
@@ -430,7 +468,7 @@ function viewSettings() {
     return `<div class="card">
       <div class="head">
         <span class="dot ${d.enabled ? "up" : "idle"}"></span>
-        <h2>${esc(DRIVER_LABEL[d.driver] ?? d.driver)}</h2>
+        <h2>${esc(driverName(d.driver))}</h2>
         <span class="sub">${d.enabled ? "已启用" : "未启用"}</span>
       </div>
       <div class="body"><dl class="kv">
@@ -442,36 +480,78 @@ function viewSettings() {
     </div>`;
   }).join("");
 
-  const peerCards = c.peers.length ? `<div class="card">
+  const peerRows = c.peers.map((p) => `<tr>
+      <td class="strong">${esc(p.name)}</td>
+      <td class="mono">${esc(p.ip)}</td>
+      <td class="mono muted">${esc(p.static_direct.join(", ") || "—")}</td>
+      <td class="mono muted">${esc(p.underlay.map((u) => `${driverName(u.driver)} ${u.addresses.join(" ")}`).join(" · ") || "—")}</td>
+    </tr>`).join("");
+
+  return `<div class="card">
+      <div class="head"><h2>节点与网段</h2><span class="sub">改动写入配置文件，重启后生效</span></div>
+      <div class="body">
+        <div class="form" id="overlay-form">
+          <div class="field"><label>节点名</label><input type="text" id="f-node" value="${esc(c.node)}"></div>
+          <div class="field"><label>网段</label><input type="text" id="f-cidr" value="${esc(c.overlay.cidr)}"></div>
+          <div class="field"><label>本机 IP</label><input type="text" id="f-ip" value="${esc(c.overlay.ip)}"></div>
+          <div class="field"><label>MTU</label><input type="number" id="f-mtu" value="${esc(c.overlay.mtu)}" min="576" max="1500"></div>
+          <div class="field check"><input type="checkbox" id="f-hosts" ${c.overlay.hosts_sync ? "checked" : ""}><label for="f-hosts">托管 /etc/hosts</label></div>
+          <div class="actions">
+            <button class="primary" id="save-overlay">保存网段</button>
+            <span class="note" id="overlay-note"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="head"><h2>通道凭据</h2><span class="sub">写到各自的 secret 文件，权限 0600</span></div>
+      <div class="body">
+        <div class="form" id="cred-form">
+          ${credDrivers.map((d) => credField(d, d.credentials[0].name)).join("")}
+          <div class="actions">
+            <button class="primary" id="save-cred">保存凭据</button>
+            <span class="note" id="cred-note"></span>
+          </div>
+        </div>
+        <div class="note" style="margin-top:10px">Tailscale 的 auth key 默认 90 天过期，到期前这里会出现提醒。</div>
+      </div>
+    </div>
+
+    <div class="grid comps">${driverCards}</div>
+
+    <div class="card">
+      <div class="head"><h2>添加节点</h2><span class="sub">两步交换票据，无需服务器</span></div>
+      <div class="body" style="display:grid;gap:16px">
+        <div>
+          <p class="section-title">1 · 把本机票据给对方</p>
+          <textarea id="invite-out" readonly placeholder="点“生成票据”"></textarea>
+          <div class="actions" style="margin-top:10px">
+            <button id="gen-invite">生成票据</button>
+            <button id="copy-invite">复制</button>
+            <span class="note" id="invite-note"></span>
+          </div>
+        </div>
+        <div>
+          <p class="section-title">2 · 粘贴对方的票据</p>
+          <textarea id="join-in" placeholder="braid1:..."></textarea>
+          <div class="actions" style="margin-top:10px">
+            <button class="primary" id="do-join">添加对端</button>
+            <span class="note" id="join-note"></span>
+          </div>
+        </div>
+        <div class="note">对端首次加入用 <code>braid join &lt;票据&gt; --ip &lt;它自己的网段地址&gt;</code> 引导生成配置，再把回复票据贴回这里。两端都添加后重启节点。</div>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="head"><h2>对端</h2><span class="sub">${c.peers.length} 台</span></div>
       <table>
         <thead><tr><th>名称</th><th>网段 IP</th><th>直连地址</th><th>通道地址</th></tr></thead>
-        <tbody>${c.peers.map((p) => `<tr>
-          <td class="strong">${esc(p.name)}</td>
-          <td class="mono">${esc(p.ip)}</td>
-          <td class="mono muted">${esc(p.static_direct.join(", ") || "—")}</td>
-          <td class="mono muted">${esc(p.underlay.map((u) => `${DRIVER_LABEL[u.driver] ?? u.driver} ${u.addresses.join(" ")}`).join(" · ") || "—")}</td>
-        </tr>`).join("")}</tbody>
+        <tbody>${peerRows || `<tr><td colspan="4" class="empty">还没有对端，用上面的票据加一台</td></tr>`}</tbody>
       </table>
-    </div>` : "";
+    </div>
 
-  return `<div class="banner">
-      <span class="readonly">只读预览</span>
-      <div>这是当前生效的配置。就地编辑（改网段、换 key、增删对端）是下一步要做的事，届时写入这里会重新加载对应组件。</div>
-    </div>
-    <div class="card">
-      <div class="head"><h2>节点与网段</h2></div>
-      <div class="body"><dl class="kv">
-        <dt>节点名</dt><dd class="strong">${esc(c.node)}</dd>
-        <dt>网段</dt><dd class="mono">${esc(c.overlay.cidr)}</dd>
-        <dt>本机 IP</dt><dd class="mono">${esc(c.overlay.ip)}</dd>
-        <dt>MTU</dt><dd class="mono">${esc(c.overlay.mtu)}</dd>
-        <dt>托管 hosts</dt><dd>${c.overlay.hosts_sync ? '<span class="tag backup">开</span>' : '<span class="tag plain">关</span>'}</dd>
-        <dt>内嵌 DNS</dt><dd>${c.overlay.split_dns ? '<span class="tag backup">开</span>' : '<span class="tag plain">关</span>'}</dd>
-      </dl></div>
-    </div>
-    <div class="grid comps">${driverCards}</div>
-    ${peerCards}
     <div class="card">
       <div class="head"><h2>选路参数</h2></div>
       <div class="body"><dl class="kv">
@@ -482,26 +562,148 @@ function viewSettings() {
         ${c.routing.prefer.length ? `<dt>通道偏好</dt><dd class="mono">${esc(c.routing.prefer.map((p) => `${p.peer}: ${p.drivers.join(" > ")}`).join("; "))}</dd>` : ""}
       </dl></div>
     </div>
+
     <div class="card">
-      <div class="head"><h2>文件位置</h2></div>
+      <div class="head"><h2>文件位置</h2><span class="sub">${c.managed ? "由系统服务托管" : "手动前台运行"}</span></div>
       <div class="body"><dl class="kv">
         <dt>配置</dt><dd><code>${esc(c.paths.config)}</code></dd>
         <dt>身份</dt><dd><code>${esc(c.paths.identity)}</code></dd>
         <dt>状态</dt><dd><code>${esc(c.paths.state)}</code></dd>
         <dt>控制 socket</dt><dd><code>${esc(c.paths.socks)}</code></dd>
-      </dl></div>
+      </dl>
+      ${c.managed ? `<div class="actions" style="margin-top:14px"><button id="do-restart">重启节点</button><span class="note" id="restart-note">由 ${"服务"} 拉起，重启只需一秒</span></div>`
+        : `<div class="note" style="margin-top:12px">没有安装服务。<code>sudo braid install --config ${esc(c.paths.config)}</code> 之后这里会出现“重启节点”。</div>`}
+      </div>
     </div>`;
+}
+
+function driverName(k) { return DRIVER_LABEL[k] ?? k; }
+
+function bindSettings() {
+  if (state.view !== "settings") return;
+  const post = async (path, body, noteId) => {
+    const note = $(noteId);
+    if (note) { note.className = "note"; note.textContent = "保存中…"; }
+    try {
+      const res = await fetch(path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error ?? res.status);
+      if (note) { note.className = "note ok"; note.textContent = "已写入，重启后生效"; }
+      state.config = await getJSON("/api/config");
+      return data;
+    } catch (error) {
+      if (note) { note.className = "note bad"; note.textContent = `失败：${error.message}`; }
+      return null;
+    }
+  };
+
+  $("save-overlay")?.addEventListener("click", () => post("/api/overlay", {
+    node: $("f-node").value.trim(),
+    cidr: $("f-cidr").value.trim(),
+    ip: $("f-ip").value.trim(),
+    mtu: Number($("f-mtu").value),
+    hosts_sync: $("f-hosts").checked,
+  }, "overlay-note"));
+
+  $("save-cred")?.addEventListener("click", async () => {
+    const inputs = [...document.querySelectorAll("[data-cred]")].filter((el) => el.value.trim());
+    if (!inputs.length) {
+      const note = $("cred-note"); note.className = "note bad"; note.textContent = "没有填写任何 key";
+      return;
+    }
+    for (const input of inputs) {
+      const ok = await post("/api/credential", { driver: input.dataset.cred, value: input.value.trim() }, "cred-note");
+      if (!ok) return;
+      input.value = "";
+    }
+    state.config = await getJSON("/api/config");
+    render();
+  });
+
+  $("gen-invite")?.addEventListener("click", async () => {
+    try {
+      const { ticket } = await getJSON("/api/invite");
+      $("invite-out").value = ticket;
+      const note = $("invite-note"); note.className = "note ok"; note.textContent = "给对方执行 braid join";
+    } catch (error) {
+      const note = $("invite-note"); note.className = "note bad"; note.textContent = `失败：${error.message}`;
+    }
+  });
+
+  $("copy-invite")?.addEventListener("click", async () => {
+    const value = $("invite-out").value;
+    if (!value) return;
+    try { await navigator.clipboard.writeText(value); } catch { $("invite-out").select(); document.execCommand("copy"); }
+    const note = $("invite-note"); note.className = "note ok"; note.textContent = "已复制";
+  });
+
+  $("do-join")?.addEventListener("click", async () => {
+    const ticket = $("join-in").value.trim();
+    if (!ticket) {
+      const note = $("join-note"); note.className = "note bad"; note.textContent = "先粘贴票据";
+      return;
+    }
+    if (!(await post("/api/join", { ticket }, "join-note"))) return;
+    $("join-in").value = "";
+    state.config = await getJSON("/api/config");
+    render();
+  });
+
+  $("do-restart")?.addEventListener("click", async () => {
+    const note = $("restart-note");
+    note.className = "note"; note.textContent = "重启中…（本页会在几秒后自动恢复）";
+    await fetch("/api/restart", { method: "POST" }).catch(() => {});
+    setTimeout(() => location.reload(), 2500);
+  });
 }
 
 /* ---------- routing ---------- */
 
 const VIEWS = { overview: viewOverview, links: viewLinks, components: viewComponents, events: viewEvents, settings: viewSettings };
 
-function render() {
+function render(force) {
+  const view = $("view");
+  // 输入中的表单不重绘，否则每 1.5 秒会清掉用户敲到一半的内容
+  const typing = view.contains(document.activeElement) &&
+    ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (typing && !force) return;
   $("view-title").textContent = TITLES[state.view];
-  $("view").innerHTML = VIEWS[state.view]();
+  view.innerHTML = VIEWS[state.view]();
   for (const a of document.querySelectorAll("#nav a")) {
     a.classList.toggle("active", a.dataset.view === state.view);
+  }
+  bindSettings();
+}
+
+const DISMISSED = new Set();
+function renderBanners() {
+  const out = [];
+  for (const c of state.components) {
+    const expiry = c.sidecar?.key_expiry;
+    if (!expiry) continue;
+    const when = new Date(expiry);
+    if (Number.isNaN(when.getTime())) continue;
+    const days = Math.floor((when - Date.now()) / 86400000);
+    if (days > 21) continue;
+    const key = `${c.driver}:${expiry}`;
+    if (DISMISSED.has(key)) continue;
+    const bad = days <= 0;
+    out.push(`<div class="banner ${bad ? "warn" : ""}" data-key="${esc(key)}">
+      <span class="readonly">${esc(DRIVER_LABEL[c.driver] ?? c.driver)}</span>
+      <div>${bad
+        ? `凭据<b>已过期</b>，这个通道不会再连上。重新签发后填到设置页。`
+        : `凭据将在 <b>${days}</b> 天后过期（${when.toLocaleDateString()}）。到期前重新签发并更新，否则该通道会掉线。`}</div>
+      <button class="banner-close" title="忽略">×</button>
+    </div>`);
+  }
+  $("banners").innerHTML = out.join("");
+  for (const button of document.querySelectorAll(".banner-close")) {
+    button.addEventListener("click", () => {
+      DISMISSED.add(button.parentElement.dataset.key);
+      renderBanners();
+    });
   }
 }
 
@@ -525,6 +727,7 @@ async function tick() {
     $("foot-overlay").textContent = `${status.overlay_ip}`;
     $("foot-stamp").textContent = `刷新于 ${new Date().toLocaleTimeString([], { hour12: false })}`;
     renderChips();
+    renderBanners();
     render();
   } catch (error) {
     $("foot-stamp").textContent = `读取失败：${error.message}`;

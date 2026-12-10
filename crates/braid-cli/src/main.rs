@@ -5,14 +5,27 @@ use braid_core::engine::{BraidEngine, EngineOptions, EngineStatus, PingRound};
 use braid_core::hosts::HostsSync;
 use braid_core::identity::Identity;
 use braid_core::link_router::RouterEvent;
+use braid_core::ticket::{self, Ticket};
 use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
 use braid_core::webui::WebUi;
+
+mod service;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
+
+// Rust ignores SIGPIPE, so a CLI piped into `head` panics on the first short write.
+#[cfg(unix)]
+fn restore_sigpipe() {
+    // SAFETY: restoring the default disposition has no preconditions.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
 
 #[derive(Parser)]
 #[command(about = "Run and inspect a Braid overlay node", version)]
@@ -79,10 +92,40 @@ enum Command {
         #[arg(long)]
         admin_sock: Option<PathBuf>,
     },
+    /// Print a ticket another node consumes to add this node.
+    Invite {
+        #[arg(long)]
+        config: PathBuf,
+        /// Address another node can dial; defaults to this host's IPv4 addresses.
+        #[arg(long = "endpoint")]
+        endpoints: Vec<std::net::SocketAddr>,
+    },
+    /// Add a peer described by a ticket and print the ticket that peer consumes.
+    Join {
+        ticket: String,
+        #[arg(long)]
+        config: PathBuf,
+        /// Overlay address for this node when the configuration does not exist yet.
+        #[arg(long)]
+        ip: Option<std::net::Ipv4Addr>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Install the node as a supervised service that starts at boot.
+    Install {
+        #[arg(long)]
+        config: PathBuf,
+        /// Start without the web panel.
+        #[arg(long)]
+        no_ui: bool,
+    },
+    /// Remove the service installed by `braid install`.
+    Uninstall,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    restore_sigpipe();
     let cli = Cli::parse();
     match cli.command {
         Command::Keygen { out } => {
@@ -154,6 +197,37 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Command::Invite { config, endpoints } => {
+            let ticket = invite(&config, endpoints)?;
+            println!("{}", ticket.encode());
+            eprintln!("Give this to the other node: braid join <ticket> --ip <its overlay ip>");
+        }
+        Command::Join {
+            ticket,
+            config,
+            ip,
+            name,
+        } => {
+            let reply = join(&ticket, &config, ip, name)?;
+            println!("{}", reply.encode());
+            eprintln!(
+                "Peer added to {}. Restart the node, then run `braid join` there with this ticket.",
+                config.display()
+            );
+        }
+        Command::Install { config, no_ui } => {
+            let report = service::install(&config, !no_ui)?;
+            println!(
+                "Installed {} at {}; the node now starts at boot and restarts on failure.",
+                report.manager,
+                report.unit.display()
+            );
+            println!("Logs: braid status / journalctl -u braid -f");
+        }
+        Command::Uninstall => {
+            service::uninstall()?;
+            println!("Service removed. Configuration, state and keys are untouched.");
+        }
         Command::Components { admin_sock } => {
             let path = admin_sock.unwrap_or_else(admin::default_socket_path);
             let components: Value = admin::call(&path, "components", json!({})).await?;
@@ -161,6 +235,61 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn invite(config_path: &Path, endpoints: Vec<std::net::SocketAddr>) -> Result<Ticket> {
+    let config = BraidConfig::load(config_path)?;
+    let base = config_path
+        .parent()
+        .context("configuration has no parent directory")?;
+    let identity = Identity::load(config.private_key_path(base))?;
+    let direct = if endpoints.is_empty() {
+        ticket::local_direct_endpoints(config.drivers.direct.listen)
+    } else {
+        endpoints
+    };
+    Ok(Ticket::of(&config, identity.public_key_string(), direct))
+}
+
+fn join(
+    text: &str,
+    config_path: &Path,
+    ip: Option<std::net::Ipv4Addr>,
+    name: Option<String>,
+) -> Result<Ticket> {
+    let incoming = Ticket::decode(text)?;
+    if config_path.exists() {
+        let config = BraidConfig::load(config_path)?;
+        ticket::check_conflict(&config, &incoming)?;
+        ticket::merge_peer(config_path, &incoming)?;
+    } else {
+        let ip = ip.context("--ip is required when creating a new configuration")?;
+        let node = match name {
+            Some(name) => name,
+            None => std::env::var("HOSTNAME")
+                .ok()
+                .or_else(hostname_from_uname)
+                .context("pass --name to name this node")?,
+        };
+        ticket::bootstrap(
+            config_path,
+            &incoming,
+            &node,
+            ip,
+            "[::]:7733".parse().context("listen address")?,
+        )?;
+    }
+    invite(config_path, Vec::new())
+}
+
+fn hostname_from_uname() -> Option<String> {
+    let output = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .ok()?;
+    let name = String::from_utf8(output.stdout).ok()?;
+    let name = name.trim().to_lowercase();
+    (!name.is_empty()).then_some(name)
 }
 
 async fn run_node(
@@ -214,21 +343,23 @@ async fn run_node(
         }
     };
     let panel = match ui {
-        Some((addr, open)) => match WebUi::start(addr, engine.handle(), &config, base).await {
-            Ok(panel) => {
-                eprintln!("Braid panel: http://{}/", panel.addr());
-                if open {
-                    if let Err(error) = braid_core::webui::open_browser(panel.addr()) {
-                        eprintln!("Could not open the browser: {error}");
+        Some((addr, open)) => {
+            match WebUi::start(addr, engine.handle(), &config, base, &config_path).await {
+                Ok(panel) => {
+                    eprintln!("Braid panel: http://{}/", panel.addr());
+                    if open {
+                        if let Err(error) = braid_core::webui::open_browser(panel.addr()) {
+                            eprintln!("Could not open the browser: {error}");
+                        }
                     }
+                    Some(panel)
                 }
-                Some(panel)
+                Err(error) => {
+                    eprintln!("Web panel disabled: {error}");
+                    None
+                }
             }
-            Err(error) => {
-                eprintln!("Web panel disabled: {error}");
-                None
-            }
-        },
+        }
         None => None,
     };
     let drain =
