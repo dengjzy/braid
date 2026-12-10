@@ -27,6 +27,10 @@ struct PollFd {
     revents: c_short,
 }
 
+const NODE_ONLINE: Duration = Duration::from_secs(30);
+/// Controller authorization is out of braid's hands, so this is generous on purpose.
+const NETWORK_READY: Duration = Duration::from_secs(300);
+
 #[repr(C, align(4))]
 struct AddrStorage([u8; 28]);
 
@@ -171,25 +175,37 @@ pub async fn open(params: &StartParams) -> Result<Backend> {
     )?;
     let mut node = Node::start(api).await?;
     let mut ip = [0; IP_MAX_STR_LEN];
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(NODE_ONLINE, async {
         while unsafe { (api.zts_node_is_online)() } != 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        check(unsafe { (api.zts_net_join)(id) }, "network join")?;
-        node.network = Some(id);
+    })
+    .await
+    .context("libzt node never came online")?;
+    check(unsafe { (api.zts_net_join)(id) }, "network join")?;
+    node.network = Some(id);
+    // A private network waits for the controller to authorize this member, which can
+    // take minutes on a cold controller. Report progress instead of restarting the sidecar.
+    let authorized = tokio::time::timeout(NETWORK_READY, async {
         loop {
             if unsafe { (api.zts_net_transport_is_ready)(id) } == 1
                 && unsafe {
                     (api.zts_addr_get_str)(id, AF_INET as u32, ip.as_mut_ptr(), ip.len() as u32)
                 } == 0
             {
-                return Ok::<_, anyhow::Error>(());
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
-    .await
-    .context("ZeroTier network not ready with an IPv4 address (check authorization)")??;
+    .await;
+    if authorized.is_err() {
+        anyhow::bail!(
+            "ZeroTier network {} has no IPv4 address after {}s; authorize this node in the network's member list",
+            settings.network_id,
+            NETWORK_READY.as_secs()
+        );
+    }
     let ip = ip.iter().map(|&c| c as u8).collect::<Vec<_>>();
     let address = CStr::from_bytes_until_nul(&ip)?
         .to_str()?
