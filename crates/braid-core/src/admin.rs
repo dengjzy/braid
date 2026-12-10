@@ -14,14 +14,24 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::{JoinHandle, JoinSet};
 
+/// Where a serviced node puts its socket, so the CLI finds it regardless of HOME.
+pub const SERVICE_SOCKET: &str = "/var/run/braid/admin.sock";
+
 pub fn default_socket_path() -> PathBuf {
+    let mut candidates = Vec::new();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("braid/admin.sock");
+        candidates.push(PathBuf::from(runtime).join("braid/admin.sock"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".braid/sock/admin.sock");
+        candidates.push(PathBuf::from(home).join(".braid/sock/admin.sock"));
     }
-    PathBuf::from("sock/admin.sock")
+    candidates.push(PathBuf::from(SERVICE_SOCKET));
+    candidates
+        .iter()
+        .find(|path| path.exists())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+        .unwrap_or_else(|| PathBuf::from("sock/admin.sock"))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -49,9 +59,10 @@ impl AdminServer {
     pub async fn start(path: impl AsRef<Path>, engine: EngineHandle) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            // 0755 so the operator can traverse to the socket; the socket itself is 0600.
             fs::DirBuilder::new()
                 .recursive(true)
-                .mode(0o700)
+                .mode(0o755)
                 .create(parent)?;
         }
         let listener = bind(path)

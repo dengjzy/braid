@@ -24,6 +24,8 @@ pub fn install(config: &Path, ui: bool) -> Result<Report> {
         "up".to_string(),
         "--config".to_string(),
         config.display().to_string(),
+        "--admin-sock".to_string(),
+        braid_core::admin::SERVICE_SOCKET.to_string(),
     ];
     if !ui {
         args.push("--no-ui".to_string());
