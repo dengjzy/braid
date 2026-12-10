@@ -225,6 +225,9 @@ pub struct StatusResult {
     pub sidecar_data_addr: SocketAddr,
     pub version: String,
     pub detail: String,
+    /// RFC 3339 expiry of the channel credential, when the engine reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_expiry: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

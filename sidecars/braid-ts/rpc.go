@@ -62,6 +62,7 @@ type statusResult struct {
 	SidecarDataAddr netip.AddrPort `json:"sidecar_data_addr"`
 	Version         string         `json:"version"`
 	Detail          string         `json:"detail"`
+	KeyExpiry       string         `json:"key_expiry,omitempty"`
 }
 
 type peersResult struct {
@@ -236,7 +237,14 @@ func (c *control) handle(ctx context.Context, line []byte) (bool, error) {
 			return false, c.reply(req.ID, nil, &rpcError{-32000, "sidecar not started"})
 		}
 		s := c.started
-		return false, c.reply(req.ID, statusResult{c.last.online, s.SelfUnderlayIP, s.SidecarDataAddr, version, c.last.detail}, nil)
+		return false, c.reply(req.ID, statusResult{
+			Online:          c.last.online,
+			SelfUnderlayIP:  s.SelfUnderlayIP,
+			SidecarDataAddr: s.SidecarDataAddr,
+			Version:         version,
+			Detail:          c.last.detail,
+			KeyExpiry:       c.last.keyExpiry,
+		}, nil)
 	}
 	panic("unreachable RPC method")
 }

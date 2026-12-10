@@ -148,6 +148,8 @@ mod sidecar {
         pub restart_delay_ms: Option<u64>,
         pub last_error: Option<String>,
         pub sha256: Option<String>,
+        /// Credential expiry reported by the engine (RFC 3339), when it has one.
+        pub key_expiry: Option<String>,
     }
 
     struct SidecarState {
@@ -545,6 +547,7 @@ mod sidecar {
                 state.data = Some(DataEndpoint { addr, token });
                 state.info.start = Some(start);
                 state.info.last_error = None;
+                state.info.key_expiry = None;
             });
             Ok((child, control))
         }

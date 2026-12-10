@@ -168,6 +168,7 @@ async fn check_start_and_rpc(
             sidecar_data_addr: start.sidecar_data_addr,
             version: start.version,
             detail: "mock_loopback".into(),
+            key_expiry: None,
         }
     );
     let peers: PeersResult = supervisor.peers().await.unwrap();

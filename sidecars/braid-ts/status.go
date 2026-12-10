@@ -17,7 +17,9 @@ type peerEndpoint struct {
 type snapshot struct {
 	online bool
 	detail string
-	peers  []peerEndpoint
+	// keyExpiry is the node key expiry reported by the control plane, if any.
+	keyExpiry string
+	peers     []peerEndpoint
 }
 
 func (s *snapshot) normalize(port uint16) {

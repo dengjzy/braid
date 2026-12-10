@@ -280,6 +280,7 @@ fn mock_sidecar_process() {
                             sidecar_data_addr: data_addr,
                             version: "test-version".into(),
                             detail: "mock connected".into(),
+                            key_expiry: None,
                         },
                     ),
                 );

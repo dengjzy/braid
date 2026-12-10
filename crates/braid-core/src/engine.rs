@@ -199,6 +199,7 @@ impl BraidEngine {
             sidecars: sidecars.clone(),
             binaries,
             sidecar_online: BTreeMap::new(),
+            expiries: BTreeMap::new(),
             tun_tx,
             started: Instant::now(),
             pings: Vec::new(),
@@ -308,6 +309,7 @@ enum Input {
     Packet(Vec<u8>),
     Underlay(Path, u8, Vec<u8>),
     SidecarOnline(DriverKind, bool),
+    SidecarExpiry(DriverKind, Option<String>),
     SidecarPeers(DriverKind, Vec<PeerEndpoint>),
     DeviceError(std::io::Error),
 }
@@ -364,6 +366,7 @@ struct EngineActor {
     sidecars: BTreeMap<DriverKind, Arc<SidecarSupervisor>>,
     binaries: BTreeMap<DriverKind, PathBuf>,
     sidecar_online: BTreeMap<DriverKind, bool>,
+    expiries: BTreeMap<DriverKind, Option<String>>,
     tun_tx: mpsc::Sender<Vec<u8>>,
     started: Instant,
     pings: Vec<PendingPing>,
@@ -439,6 +442,7 @@ impl EngineActor {
                 Some(message) = input.recv() => match message {
                     Input::Packet(packet) => self.outbound(packet, Instant::now()).await,
                     Input::Underlay(path, flags, bytes) => self.inbound(path, flags, &bytes, Instant::now()).await,
+                    Input::SidecarExpiry(driver, expiry) => self.sidecar_expiry(driver, expiry),
                     Input::SidecarOnline(driver, online) => self.sidecar_online(driver, online, Instant::now()),
                     Input::SidecarPeers(driver, peers) => self.sidecar_peers(driver, peers, Instant::now()),
                     Input::DeviceError(error) => return Err(error).context("packet device I/O"),
@@ -675,6 +679,10 @@ impl EngineActor {
         }
     }
 
+    fn sidecar_expiry(&mut self, driver: DriverKind, expiry: Option<String>) {
+        self.expiries.insert(driver, expiry);
+    }
+
     fn sidecar_online(&mut self, driver: DriverKind, online: bool, now: Instant) {
         let online = online
             && self
@@ -764,14 +772,16 @@ impl EngineActor {
                         sidecar: None,
                     });
                 }
-                components.extend(self.sidecars.iter().map(|(&driver, supervisor)| {
-                    ComponentStatus {
+                for (&driver, supervisor) in &self.sidecars {
+                    let mut snapshot = supervisor.snapshot();
+                    snapshot.key_expiry = self.expiries.get(&driver).cloned().flatten();
+                    components.push(ComponentStatus {
                         driver,
                         binary: self.binaries.get(&driver).cloned(),
                         direct_addr: None,
-                        sidecar: Some(supervisor.snapshot()),
-                    }
-                }));
+                        sidecar: Some(snapshot),
+                    });
+                }
                 let _ = reply.send(components);
             }
             Command::Ping(name, reply) => self.start_ping(name, reply, Instant::now()).await,
@@ -1020,6 +1030,9 @@ async fn poll_sidecar(
         }
         let poll = async {
             if let Ok(status) = supervisor.status().await {
+                input
+                    .send(Input::SidecarExpiry(driver, status.key_expiry.clone()))
+                    .await?;
                 input
                     .send(Input::SidecarOnline(driver, status.online))
                     .await?;

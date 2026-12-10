@@ -338,6 +338,7 @@ async fn control(
                         sidecar_data_addr: running.info.sidecar_data_addr,
                         version: VERSION.into(),
                         detail: running.detail.into(),
+                        key_expiry: None,
                     }
                 } else {
                     StatusResult {
@@ -346,6 +347,7 @@ async fn control(
                         sidecar_data_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
                         version: VERSION.into(),
                         detail: "not started".into(),
+                        key_expiry: None,
                     }
                 };
                 write_message(out, &Response::success(id, result)).await?;

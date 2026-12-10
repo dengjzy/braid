@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
@@ -103,6 +104,9 @@ func tailscaleStatus(ctx context.Context, lc *local.Client, packets []net.Packet
 
 func tailscaleSnapshot(st *ipnstate.Status, packets []net.PacketConn) snapshot {
 	s := snapshot{online: st.BackendState == ipn.Running.String(), detail: st.BackendState}
+	if st.Self != nil && !st.Self.KeyExpiry.IsZero() {
+		s.keyExpiry = st.Self.KeyExpiry.UTC().Format(time.RFC3339)
+	}
 	if s.online {
 		for _, pc := range packets {
 			ip := udpAddrPort(pc.LocalAddr()).Addr()
