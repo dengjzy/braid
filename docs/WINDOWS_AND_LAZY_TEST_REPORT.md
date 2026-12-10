@@ -270,3 +270,93 @@ Final artifact hashes matched between the Linux staging directory and DELL-VM.
   IPv4 address and default route. Ethernet retained `192.168.122.176/24`, and
   the original Windows MCP process still listened on port 8000. Upstream
   overlay service registrations were outside local cleanup.
+
+## Multi-node Clash test on `ce81ecd`
+
+This follow-up used the staged Windows build on `DELL-VM` and a fresh Linux
+Braid peer in an isolated Docker network namespace. Braid `direct` and hosts
+synchronization were disabled on both peers. Clash Verge's Mihomo core ran in
+rule mode with Meta TUN enabled. The lab controlled its selector over HTTP on
+the local Windows named pipe. It recorded the original automatic selection
+before the first change and verified each test selection with a readback.
+Tailscale was set to use DERP so a LAN shortcut could not mask exit changes.
+
+### Per-exit probes
+
+Each cell lists Windows → Linux / Linux → Windows. RTTs are means of received
+replies across eight Braid probe rounds per endpoint. Tailscale's two live
+endpoints are shown in IPv4, IPv6 order. Each reported endpoint in both
+directions replied 8/8 with 0% loss. Two additional stale Tailscale discovery
+endpoints on Linux replied 0/8 on every exit and were excluded from the live
+endpoint RTTs.
+
+| Clash exit | Tailscale DERP, relay (ms) | EasyTier lab TCP, Braid `direct` label (ms) | NetBird data path |
+| --- | --- | --- | --- |
+| Proxy A (JP) | 505.59, 505.42 / 503.75, 504.77 | 3.01 / 1.61 | Unavailable in both directions |
+| Proxy B (EU) | 555.82, 555.30 / 555.44, 555.85 | 1.14 / 1.41 | Unavailable in both directions |
+| Proxy C (US) | 310.13, 309.74 / 308.86, 309.89 | 1.11 / 1.13 | Unavailable in both directions |
+
+Mihomo's connection table associated established Windows Tailscale TCP
+sessions with each tested exit. It also showed NetBird TCP sessions and UDP
+entries for NetBird services. The Linux NetBird sidecar repeatedly timed out
+at startup, including after an isolated TLS egress and certificate trust
+retry. There was no usable NetBird path to measure or classify.
+
+EasyTier was configured to try the public relay on each exit. A Windows TCP
+connect returned through Meta TUN on all three, and the isolated Linux TCP
+attempt timed out. An end-to-end public-relay path was unverified. The measured
+EasyTier data used the lab LAN TCP fallback. Braid displays its default
+`direct` label for that driver.
+
+### Live selector changes and reconnection
+
+- In the resident A → B run, the selector readback matched B after 108 ms.
+  Existing Tailscale and NetBird TCP flows still showed A. Windows received
+  250/250 ICMP replies at a 400 ms request cadence, with a maximum 440 ms
+  interval between successful sample timestamps. EasyTier stayed primary and
+  Tailscale stayed backup throughout the sampled selector-only run. A separate
+  reconnection step closed seven lab-owned TCP flows. Replacement Tailscale
+  and NetBird TCP connections showed B.
+- In the resident B → C run, established TCP flows initially stayed on B.
+  Closing six lab-owned TCP flows brought up replacement connections on C.
+  Windows and Linux each received 195/195 ICMP replies across both steps.
+  Windows briefly reported no backup after the scoped close and showed
+  Tailscale as backup again on the next sample, 1.6 seconds later. EasyTier
+  stayed primary on both peers. The ICMP results measure continuity over the
+  lab fallback during the exit change.
+
+### Symmetric Lazy Channels
+
+Both peers used symmetric mode, `top_k: 2`, `idle_peer_k: 2`,
+`go_mem_diet: true`, and parallel probing. During C → B, the lab closed only
+the old lab-owned TCP flows and requested `braid probe --all` from Windows.
+The B relay RTT settled at about 556–559 ms. Both peers kept EasyTier and
+Tailscale, and the challenger NetBird process was reaped on both peers after
+the probe and remaining temporary holds cleared. NetBird did not produce a
+usable probe sample, so the trial measured a change in DERP latency with
+stable Top-2 membership. Windows received 313/313 ICMP replies and Linux
+received 312/312 during the switch and re-election run.
+
+All tested exits advertised UDP support. None triggered a natural channel
+failure or panic. In a separate controlled fault on Proxy B, the Linux lab
+namespace dropped only the EasyTier TCP carrier. Both routers selected
+Tailscale within 0.4 seconds of the fault marker. Windows pinned NetBird for
+replacement and Linux showed `wake:win-vm` within five seconds. The Linux
+NetBird path did not come up, and neither peer entered panic. Linux received
+170/170 ICMP replies. The first Windows asynchronous ICMP collector received
+98/170 and showed a 29.2-second gap. The repeat used source-bound Windows
+`ping.exe` and received 72/72 replies, including 33/33 completed during the
+EasyTier cut. Windows Braid diagnostics also received 8/8 on each live
+Tailscale endpoint during the cut. The initial Windows interruption did not
+reproduce with the source-bound repeat, and no Braid code change was made.
+
+### Cleanup and production check
+
+The original Clash selector choice matched the recorded value after restore,
+and its automatic leaf also matched at the restore check. The VM retained Meta
+TUN, its LAN address, the Windows MCP listener with the original PID, and the
+release artifacts. The test daemon, sidecars, temporary Windows configuration,
+keys, state and firewall rule were removed. The Linux container and temporary
+egress helpers were removed. Production `braid.service` kept the same PID and
+activation timestamp. Fused probes to `mac` and `ubuntu` each replied 5/5,
+at 1.29 ms and 1.32 ms mean RTT respectively.
