@@ -10,3 +10,6 @@
 secrets/
 .DS_Store
 /.conclave
+
+/webui/node_modules/
+/webui/dist/

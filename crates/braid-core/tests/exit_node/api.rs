@@ -1,0 +1,131 @@
+#[path = "../common/http.rs"]
+mod http;
+
+use super::start_pair;
+use braid_core::config::{BraidConfig, ExitMode};
+use braid_core::engine::{BraidEngine, EngineStatus};
+use braid_core::webui::WebUi;
+use http::{request, Response};
+use serde_json::{json, Value};
+use std::path::Path;
+
+async fn panel(engine: &BraidEngine, path: &Path) -> WebUi {
+    WebUi::start(
+        "127.0.0.1:0".parse().unwrap(),
+        engine.handle(),
+        &BraidConfig::load(path).unwrap(),
+        path.parent().unwrap(),
+        path,
+    )
+    .await
+    .unwrap()
+}
+
+async fn edit(ui: &WebUi, fields: Value) -> Response {
+    request(ui.addr(), "POST", "/api/exit-node", Some(&fields)).await
+}
+
+async fn update(ui: &WebUi, fields: Value) -> Value {
+    let result = edit(ui, fields).await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    let body = result.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["restart_required"], false);
+    assert_eq!(body["exit_node"]["os_route_active"], false);
+    assert_eq!(body["exit_node"]["os_route_error"], Value::Null);
+    body["exit_node"].clone()
+}
+
+#[tokio::test]
+async fn exit_settings_persist_and_apply_live() {
+    let pair = start_pair().await;
+    let dell = panel(&pair.dell, &pair.dell_path).await;
+    let ubuntu = panel(&pair.ubuntu, &pair.ubuntu_path).await;
+
+    let wrong_method = request(dell.addr(), "GET", "/api/exit-node", None).await;
+    assert_eq!(wrong_method.status, 405);
+    assert_eq!(wrong_method.header("allow"), Some("POST"));
+    let rejected = edit(&ubuntu, json!({"advertise": false, "use_node": "dell"})).await;
+    assert_eq!(rejected.status, 400);
+    assert_eq!(
+        rejected.json()["error"],
+        "node dell is not advertising exit node capability"
+    );
+    assert!(
+        BraidConfig::load(&pair.ubuntu_path)
+            .unwrap()
+            .exit_node
+            .advertise
+    );
+
+    let advertise = update(&dell, json!({"advertise": true})).await;
+    assert_eq!(advertise["advertise"], true);
+    let both_roles = edit(&dell, json!({"use_node": "ubuntu"})).await;
+    assert_eq!(both_roles.status, 400);
+    assert!(both_roles.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot advertise and select"));
+    let disk = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    assert!(disk.advertise);
+    assert_eq!(disk.use_node, None);
+
+    let proxy = update(
+        &dell,
+        json!({
+            "advertise": false, "use_node": "ubuntu", "mode": "proxy",
+            "allow_lan": false, "local_proxy_listen": "127.0.0.1:0"
+        }),
+    )
+    .await;
+    assert_eq!(proxy["use_node"], "ubuntu");
+    assert_eq!(proxy["mode"], "proxy");
+    assert_eq!(proxy["proxy_active"], true);
+    let disk = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    assert_eq!(disk.use_node.as_deref(), Some("ubuntu"));
+    assert_eq!(disk.mode, ExitMode::Proxy);
+    assert!(!disk.allow_lan);
+    assert!(!disk.advertise);
+
+    let (tun, port) = tokio::join!(
+        update(&dell, json!({"mode": "tun", "local_proxy_listen": null})),
+        update(&dell, json!({"exit_proxy_port": 7788})),
+    );
+    assert_eq!(tun["mode"], "tun");
+    assert_eq!(port["exit_proxy_port"], 7788);
+    for path in ["/api/config", "/api/status"] {
+        let response = request(dell.addr(), "GET", path, None).await;
+        assert_eq!(response.status, 200);
+        let view = response.json();
+        if path == "/api/config" {
+            assert_eq!(view["restart_required"], false);
+        } else {
+            serde_json::from_value::<EngineStatus>(view.clone()).expect("status round-trip");
+            assert_eq!(view["peers"]["ubuntu"]["can_exit"], true);
+            assert_eq!(view["exit_node"]["proxy_active"], false);
+        }
+        assert_eq!(view["exit_node"]["mode"], "tun");
+        assert_eq!(view["exit_node"]["exit_proxy_port"], 7788);
+        assert_eq!(view["exit_node"]["local_proxy_listen"], Value::Null);
+    }
+    let disk = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    assert_eq!(disk.local_proxy_listen, None);
+    assert_eq!(disk.mode, ExitMode::Tun);
+    assert_eq!(disk.exit_proxy_port, 7788);
+    let invalid = edit(&dell, json!({"use_node": "unknown"})).await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(BraidConfig::load(&pair.dell_path).unwrap().exit_node, disk);
+    let cleared = update(&dell, json!({"clear_use_node": true})).await;
+    assert_eq!(cleared["use_node"], Value::Null);
+    assert_eq!(
+        BraidConfig::load(&pair.dell_path)
+            .unwrap()
+            .exit_node
+            .use_node,
+        None
+    );
+
+    drop((dell, ubuntu));
+    pair.dell.shutdown().await.unwrap();
+    pair.ubuntu.shutdown().await.unwrap();
+}

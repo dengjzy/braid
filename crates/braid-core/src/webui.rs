@@ -1,20 +1,33 @@
-//! Loopback read-only web panel for a running node.
+//! Loopback web panel for a running node.
+//!
+//! Reads combine engine state and the current `braid.yaml`. Exit settings, new
+//! peers, and node metadata can be applied to the running engine.
 
-use crate::config::{BraidConfig, DriverKind, OverlayEdit};
+use crate::config::{
+    BraidConfig, DriverEdit, DriverKind, DriversConfig, EditError, ExitNodeConfig, ExitNodeEdit,
+    MeshConfig, OverlayEdit, PeerEdit, RoutingEdit,
+};
 use crate::engine::EngineHandle;
 use crate::identity::Identity;
+use crate::ticket::{self, Ticket};
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 const PAGE: &str = include_str!("webui_page.html");
-const MAX_REQUEST_BYTES: usize = 8192;
+const MAX_REQUEST_BYTES: usize = 65_536;
+const MAX_EVENTS: usize = 500;
+const DEFAULT_EVENT_LIMIT: usize = 50;
+const MAX_PING_ROUNDS: usize = 20;
+const DEFAULT_PING_ROUNDS: usize = 3;
 
 pub struct WebUi {
     task: JoinHandle<()>,
@@ -36,11 +49,18 @@ impl WebUi {
             .with_context(|| format!("bind web panel {addr}"))?;
         let addr = listener.local_addr()?;
         let panel = Panel {
-            config: serde_json::to_value(SettingsView::build(config, base)?)?,
+            startup: restart_fingerprint(&serde_json::to_value(SettingsView::build(
+                config,
+                base,
+                config_path,
+            ))?),
+            hot_added_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
+            exit_node_edits: tokio::sync::Mutex::new(()),
             base: base.to_path_buf(),
             config_path: config_path.to_path_buf(),
             managed: std::env::var_os("INVOCATION_ID").is_some()
                 || std::env::var_os("XPC_SERVICE_NAME").is_some(),
+            dirty: AtomicBool::new(false),
         };
         let task = tokio::spawn(serve(listener, engine, panel));
         Ok(Self { task, addr })
@@ -61,7 +81,16 @@ impl Drop for WebUi {
 #[derive(Serialize)]
 struct SettingsView {
     node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    meta_updated_ms: u64,
+    public_key: Option<String>,
+    direct_endpoints: Vec<String>,
     overlay: OverlayView,
+    mesh: MeshConfig,
+    exit_node: ExitNodeConfig,
     drivers: Vec<DriverView>,
     peers: Vec<PeerView>,
     routing: RoutingView,
@@ -100,6 +129,11 @@ struct PeerView {
     name: String,
     ip: String,
     public_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    meta_updated_ms: u64,
     static_direct: Vec<String>,
     underlay: Vec<UnderlayView>,
 }
@@ -134,8 +168,7 @@ struct PathsView {
 }
 
 impl SettingsView {
-    fn build(config: &BraidConfig, base: &Path) -> Result<Self> {
-        let drivers = config.drivers.sidecars();
+    fn build(config: &BraidConfig, base: &Path, config_path: &Path) -> Self {
         let mut views = vec![DriverView {
             driver: DriverKind::Direct,
             enabled: config.drivers.direct.enabled,
@@ -145,19 +178,34 @@ impl SettingsView {
             credentials: Vec::new(),
             options: Map::new(),
         }];
-        for (driver, options) in drivers {
+        // Disabled sidecars stay visible so the panel can switch them on.
+        for (driver, options) in config.drivers.all_sidecars() {
+            let public = config.drivers.public_options(driver);
             views.push(DriverView {
                 driver,
                 enabled: options.enabled,
                 listen_port: Some(options.listen_port),
                 listen: None,
                 binary: resolve_binary(base, options.binary.as_deref(), driver),
-                credentials: credentials_of(config, driver, &options.driver_config),
-                options: redact(&options.driver_config),
+                credentials: credentials_of(config, driver, &public),
+                options: redact(&public),
             });
         }
-        Ok(Self {
+        Self {
             node: config.node.clone(),
+            note: config.note.clone(),
+            tags: config.tags.clone(),
+            meta_updated_ms: config.meta_updated_ms,
+            public_key: Identity::load(config.private_key_path(base))
+                .ok()
+                .map(|identity| identity.public_key_string()),
+            direct_endpoints: ticket::local_direct_endpoints(
+                config.drivers.direct.listen,
+                config.overlay.cidr,
+            )
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
             overlay: OverlayView {
                 cidr: config.overlay.cidr.to_string(),
                 ip: config.overlay.ip.to_string(),
@@ -165,6 +213,8 @@ impl SettingsView {
                 hosts_sync: config.overlay.hosts_sync,
                 split_dns: config.overlay.split_dns,
             },
+            mesh: config.mesh.clone(),
+            exit_node: config.exit_node.clone(),
             drivers: views,
             peers: config
                 .peers
@@ -173,6 +223,9 @@ impl SettingsView {
                     name: name.clone(),
                     ip: peer.ip.to_string(),
                     public_key: format_public_key(&peer.pubkey.to_bytes()),
+                    note: peer.note.clone(),
+                    tags: peer.tags.clone(),
+                    meta_updated_ms: peer.meta_updated_ms,
                     static_direct: peer.static_direct.iter().map(ToString::to_string).collect(),
                     underlay: peer
                         .underlay
@@ -200,12 +253,12 @@ impl SettingsView {
                     .collect(),
             },
             paths: PathsView {
-                config: base.join("braid.yaml").display().to_string(),
+                config: config_path.display().to_string(),
                 identity: config.private_key_path(base).display().to_string(),
                 state: base.join("state").display().to_string(),
                 socks: base.join("sock").display().to_string(),
             },
-        })
+        }
     }
 }
 
@@ -276,11 +329,151 @@ fn format_public_key(bytes: &[u8; 32]) -> String {
 }
 
 struct Panel {
-    config: Value,
+    /// Restart-sensitive portion of the configuration as it looked at startup.
+    startup: Value,
+    /// Peers hot-added live into the engine without requiring a daemon restart.
+    hot_added_peers: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Commit exit-node YAML and the corresponding engine command in the same order.
+    exit_node_edits: tokio::sync::Mutex<()>,
     base: PathBuf,
     config_path: PathBuf,
     managed: bool,
+    /// Set by restart-requiring writes, covering changes a config diff cannot see.
+    dirty: AtomicBool,
 }
+
+impl Panel {
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn record_hot_peer(&self, name: &str) {
+        if let Ok(mut set) = self.hot_added_peers.lock() {
+            set.insert(name.to_owned());
+        }
+    }
+}
+
+/// Live exit settings and metadata do not participate in restart detection.
+fn restart_fingerprint(view: &Value) -> Value {
+    let mut copy = view.clone();
+    if let Some(root) = copy.as_object_mut() {
+        root.remove("note");
+        root.remove("tags");
+        root.remove("meta_updated_ms");
+        root.remove("exit_node");
+        if let Some(peers) = root.get_mut("peers").and_then(Value::as_array_mut) {
+            for peer in peers {
+                if let Some(obj) = peer.as_object_mut() {
+                    obj.remove("note");
+                    obj.remove("tags");
+                    obj.remove("meta_updated_ms");
+                }
+            }
+        }
+    }
+    copy
+}
+
+/// A refused request, carrying enough detail to pick the HTTP status.
+struct ApiError {
+    status: u16,
+    reason: &'static str,
+    message: String,
+    allow: Option<&'static str>,
+}
+
+impl ApiError {
+    fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            reason: "Bad Request",
+            message: message.into(),
+            allow: None,
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            reason: "Not Found",
+            message: message.into(),
+            allow: None,
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            reason: "Conflict",
+            message: message.into(),
+            allow: None,
+        }
+    }
+
+    fn method_not_allowed(allow: &'static str) -> Self {
+        Self {
+            status: 405,
+            reason: "Method Not Allowed",
+            message: "method not allowed".into(),
+            allow: Some(allow),
+        }
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: 500,
+            reason: "Internal Server Error",
+            message: error.to_string(),
+            allow: None,
+        }
+    }
+
+    fn response(&self) -> Vec<u8> {
+        let body = json!({ "error": self.message }).to_string();
+        let allow = self
+            .allow
+            .map(|allow| format!("Allow: {allow}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{allow}\r\n",
+            self.status,
+            self.reason,
+            body.len()
+        );
+        [head.as_bytes(), body.as_bytes()].concat()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(error: std::io::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::bad(format!("invalid JSON: {error}"))
+    }
+}
+
+impl From<EditError> for ApiError {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::Invalid(message) => Self::bad(message),
+            EditError::NotFound(message) => Self::not_found(message),
+            EditError::Internal(error) => Self::internal(error),
+        }
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
 
 async fn serve(listener: TcpListener, engine: EngineHandle, panel: Panel) {
     let panel = std::sync::Arc::new(panel);
@@ -300,69 +493,18 @@ async fn serve(listener: TcpListener, engine: EngineHandle, panel: Panel) {
 }
 
 async fn respond(mut stream: TcpStream, engine: EngineHandle, panel: &Panel) -> Result<()> {
-    let request = read_request(&mut stream).await?;
+    let request = match read_request(&mut stream).await {
+        Ok(request) => request,
+        Err(message) => {
+            let response = ApiError::bad(message).response();
+            return finish(&mut stream, response).await;
+        }
+    };
     let (path, query) = request
         .target
         .split_once('?')
         .unwrap_or((request.target.as_str(), ""));
-    let response = match (request.method.as_str(), path) {
-        ("GET", "/") | ("GET", "/index.html") => reply("text/html; charset=utf-8", PAGE.as_bytes()),
-        ("GET", "/api/status") => match engine.status().await {
-            Ok(status) => json_reply(&status),
-            Err(error) => json_error(&error),
-        },
-        ("GET", "/api/events") => {
-            let limit = parse_limit(query).unwrap_or(50);
-            match engine.events(limit).await {
-                Ok(events) => json_reply(&events),
-                Err(error) => json_error(&error),
-            }
-        }
-        ("GET", "/api/components") => match engine.components().await {
-            Ok(components) => json_reply(&components),
-            Err(error) => json_error(&error),
-        },
-        ("GET", "/api/config") => {
-            let mut view = panel.config.clone();
-            if let Some(object) = view.as_object_mut() {
-                object.insert("managed".into(), Value::Bool(panel.managed));
-            }
-            json_reply(&view)
-        }
-        ("GET", "/api/invite") => match invite(panel) {
-            Ok(ticket) => json_reply(&json!({ "ticket": ticket })),
-            Err(error) => json_error(&error),
-        },
-        ("POST", "/api/overlay") => match overlay(panel, &request.body) {
-            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
-            Err(error) => json_error(&error),
-        },
-        ("POST", "/api/credential") => match credential(panel, &request.body) {
-            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
-            Err(error) => json_error(&error),
-        },
-        ("POST", "/api/join") => match join(panel, &request.body) {
-            Ok(()) => json_reply(&json!({ "ok": true, "restart_required": true })),
-            Err(error) => json_error(&error),
-        },
-        ("POST", "/api/restart") => {
-            if !panel.managed {
-                return finish(
-                    &mut stream,
-                    json_error(&anyhow::anyhow!(
-                        "this node is not supervised; restart it yourself"
-                    )),
-                )
-                .await;
-            }
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
-                std::process::exit(0);
-            });
-            json_reply(&json!({ "ok": true }))
-        }
-        _ => not_found(),
-    };
+    let response = route(&request.method, path, query, &request.body, engine, panel).await;
     finish(&mut stream, response).await
 }
 
@@ -372,88 +514,205 @@ async fn finish(stream: &mut TcpStream, response: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-struct Request {
-    method: String,
-    target: String,
-    body: Vec<u8>,
+async fn route(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    engine: EngineHandle,
+    panel: &Panel,
+) -> Vec<u8> {
+    if method == "GET" && matches!(path, "/" | "/index.html") {
+        return reply("text/html; charset=utf-8", PAGE.as_bytes());
+    }
+    match api(method, path, query, body, &engine, panel).await {
+        Ok(value) => json_reply(&value),
+        Err(error) => error.response(),
+    }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        let read = stream.read(&mut chunk).await?;
-        anyhow::ensure!(read > 0, "connection closed before the request completed");
-        buffer.extend_from_slice(&chunk[..read]);
-        anyhow::ensure!(buffer.len() <= MAX_REQUEST_BYTES, "request too large");
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position + 4;
+async fn api(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    engine: &EngineHandle,
+    panel: &Panel,
+) -> ApiResult<Value> {
+    match (method, path) {
+        ("GET", "/api/status") => Ok(serde_json::to_value(engine.status().await?)?),
+        ("GET", "/api/components") => Ok(serde_json::to_value(engine.components().await?)?),
+        ("GET", "/api/events") => events(engine, query).await,
+        ("GET", "/api/config") => config_view(panel, engine).await,
+        ("GET", "/api/invite") => invite(panel),
+        ("POST", "/api/overlay") => overlay(panel, body),
+        ("POST", "/api/credential") => credential(panel, body),
+        ("POST", "/api/driver") => driver(panel, body),
+        ("POST", "/api/routing") => routing(panel, body),
+        ("POST", "/api/exit-node") => exit_node(panel, engine, body).await,
+        ("POST", "/api/join") => join(panel, engine, body).await,
+        ("POST", "/api/ticket/preview") => preview(panel, body),
+        ("POST", "/api/ping") => ping(engine, body).await,
+        ("POST", "/api/restart") => restart(panel, engine),
+        (_, _) => {
+            if let Some(name) = node_meta_name(path) {
+                return match method {
+                    "PUT" => update_node_meta(panel, engine, name, body).await,
+                    _ => Err(ApiError::method_not_allowed("PUT")),
+                };
+            }
+            if let Some(name) = peer_name(path) {
+                return match method {
+                    "PUT" => update_peer(panel, name, body),
+                    "DELETE" => delete_peer(panel, name),
+                    _ => Err(ApiError::method_not_allowed("DELETE, PUT")),
+                };
+            }
+            match allowed_methods(path) {
+                Some(allow) => Err(ApiError::method_not_allowed(allow)),
+                None => Err(ApiError::not_found("not found")),
+            }
         }
-    };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-    let mut lines = head.lines();
-    let request_line = lines.next().context("empty request")?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    anyhow::ensure!(length <= MAX_REQUEST_BYTES, "request body too large");
-    let mut body = buffer[head_end..].to_vec();
-    while body.len() < length {
-        let read = stream.read(&mut chunk).await?;
-        anyhow::ensure!(read > 0, "connection closed before the body completed");
-        body.extend_from_slice(&chunk[..read]);
     }
-    body.truncate(length);
-    Ok(Request {
-        method,
-        target,
-        body,
+}
+
+/// Which methods a known path accepts; `None` means the path does not exist.
+fn allowed_methods(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "/" | "/index.html" | "/api/status" | "/api/components" | "/api/config" | "/api/invite"
+        | "/api/events" => "GET",
+        "/api/overlay"
+        | "/api/credential"
+        | "/api/join"
+        | "/api/restart"
+        | "/api/ping"
+        | "/api/driver"
+        | "/api/routing"
+        | "/api/exit-node"
+        | "/api/ticket/preview" => "POST",
+        _ if node_meta_name(path).is_some() => "PUT",
+        _ if peer_name(path).is_some() => "DELETE, PUT",
+        _ => return None,
     })
 }
 
-fn invite(panel: &Panel) -> Result<String> {
+fn node_meta_name(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("/api/nodes/")
+        .or_else(|| path.strip_prefix("/api/peers/"))?;
+    let name = rest.strip_suffix("/meta")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+fn peer_name(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/peers/")
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+}
+
+async fn config_view(panel: &Panel, engine: &EngineHandle) -> ApiResult<Value> {
+    let config = BraidConfig::load(&panel.config_path)?;
+    let mut view = serde_json::to_value(SettingsView::build(
+        &config,
+        &panel.base,
+        &panel.config_path,
+    ))?;
+    // Ignore peers that were already hot-loaded into the live engine when checking restart_required.
+    let live_peers: std::collections::HashSet<String> = engine
+        .status()
+        .await
+        .map(|s| s.peers.into_keys().collect())
+        .unwrap_or_default();
+    let mut current_fp = restart_fingerprint(&view);
+    if let (Some(cur_peers), Some(start_peers)) = (
+        current_fp.get_mut("peers").and_then(Value::as_array_mut),
+        panel.startup.get("peers").and_then(Value::as_array),
+    ) {
+        let start_names: std::collections::HashSet<&str> = start_peers
+            .iter()
+            .filter_map(|p| p.get("name").and_then(Value::as_str))
+            .collect();
+        let hot_set = panel
+            .hot_added_peers
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        cur_peers.retain(|peer| {
+            let name = peer.get("name").and_then(Value::as_str).unwrap_or("");
+            start_names.contains(name) || !(live_peers.contains(name) || hot_set.contains(name))
+        });
+    }
+    let restart_required = panel.dirty.load(Ordering::SeqCst) || current_fp != panel.startup;
+    let object = view
+        .as_object_mut()
+        .context("settings view is not an object")?;
+    object.insert("managed".into(), Value::Bool(panel.managed));
+    object.insert("restart_required".into(), Value::Bool(restart_required));
+    Ok(view)
+}
+
+fn invite(panel: &Panel) -> ApiResult<Value> {
     let config = BraidConfig::load(&panel.config_path)?;
     let identity = Identity::load(config.private_key_path(&panel.base))?;
-    let endpoints =
-        crate::ticket::local_direct_endpoints(config.drivers.direct.listen, config.overlay.cidr);
-    Ok(crate::ticket::Ticket::of(&config, identity.public_key_string(), endpoints).encode())
+    let public_key = identity.public_key_string();
+    let direct = ticket::local_direct_endpoints(config.drivers.direct.listen, config.overlay.cidr);
+    let ticket = Ticket::of(&config, public_key.clone(), direct.clone());
+    Ok(json!({
+        "ticket": ticket.encode(),
+        "node": config.node,
+        "overlay_ip": config.overlay.ip,
+        "public_key": public_key,
+        "direct": direct.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    }))
+}
+
+async fn events(engine: &EngineHandle, query: &str) -> ApiResult<Value> {
+    let limit = match query_value(query, "limit") {
+        None => DEFAULT_EVENT_LIMIT,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=MAX_EVENTS).contains(limit))
+            .ok_or_else(|| ApiError::bad("limit must be between 1 and 500"))?,
+    };
+    let peer = query_value(query, "peer").filter(|peer| !peer.is_empty());
+    let fetch = if peer.is_some() { MAX_EVENTS } else { limit };
+    let mut events = engine.events(fetch).await?;
+    if let Some(peer) = peer {
+        // Filter before truncating so a quiet peer still fills the requested page.
+        events.retain(|event| event.peer == peer);
+        events.truncate(limit);
+    }
+    Ok(serde_json::to_value(events)?)
+}
+
+fn overlay(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+    let edit: OverlayEdit = parse_body(body)?;
+    BraidConfig::apply_overlay_edit(&panel.config_path, &edit)?;
+    panel.mark_dirty();
+    Ok(ok_json())
 }
 
 #[derive(Deserialize)]
-struct JoinRequest {
-    ticket: String,
-}
-
-fn join(panel: &Panel, body: &[u8]) -> Result<()> {
-    let request: JoinRequest = serde_json::from_slice(body).context("join body is not JSON")?;
-    let incoming = crate::ticket::Ticket::decode(&request.ticket)?;
-    let config = BraidConfig::load(&panel.config_path)?;
-    crate::ticket::check_conflict(&config, &incoming)?;
-    crate::ticket::merge_peer(&panel.config_path, &incoming)
-}
-
-fn overlay(panel: &Panel, body: &[u8]) -> Result<()> {
-    let edit: OverlayEdit = serde_json::from_slice(body).context("overlay body is not JSON")?;
-    BraidConfig::apply_overlay_edit(&panel.config_path, &edit)
-}
-
-#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CredentialRequest {
     driver: DriverKind,
     value: String,
 }
 
-fn credential(panel: &Panel, body: &[u8]) -> Result<()> {
-    let request: CredentialRequest =
-        serde_json::from_slice(body).context("credential body is not JSON")?;
+fn credential(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+    let request: CredentialRequest = parse_body(body)?;
     let value = request.value.trim();
-    anyhow::ensure!(!value.is_empty(), "credential is empty");
+    if value.is_empty() {
+        return Err(ApiError::bad("credential is empty"));
+    }
+    if DriversConfig::credential_field(request.driver).is_none() {
+        return Err(ApiError::bad(format!(
+            "{} does not take a credential",
+            request.driver
+        )));
+    }
     let config = BraidConfig::load(&panel.config_path)?;
+    let linked = config.drivers.credential_file(request.driver).is_some();
     let path = config.credential_path(&panel.base, request.driver)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -465,37 +724,317 @@ fn credential(panel: &Panel, body: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(())
+    if !linked {
+        // Without this the engine would never look at the file we just wrote.
+        let relative = format!("secrets/{}.key", request.driver);
+        BraidConfig::set_credential_file(&panel.config_path, request.driver, &relative)?;
+    }
+    panel.mark_dirty();
+    Ok(ok_json())
 }
 
-fn parse_limit(query: &str) -> Option<usize> {
-    let value = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("limit="))?;
-    value
-        .parse()
-        .ok()
-        .filter(|limit| *limit > 0 && *limit <= 500)
+fn driver(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+    let edit: DriverEdit = parse_body(body)?;
+    BraidConfig::apply_driver_edit(&panel.config_path, &edit)?;
+    panel.mark_dirty();
+    Ok(ok_json())
+}
+
+fn routing(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+    let edit: RoutingEdit = parse_body(body)?;
+    BraidConfig::apply_routing_edit(&panel.config_path, &edit)?;
+    panel.mark_dirty();
+    Ok(ok_json())
+}
+
+async fn exit_node(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
+    let edit: ExitNodeEdit = parse_body(body)?;
+    let _guard = panel.exit_node_edits.lock().await;
+    let current = BraidConfig::load(&panel.config_path)?;
+    edit.apply(&current)?;
+    if let Some(name) = &edit.use_node {
+        let status = engine.status().await?;
+        if status.peers.get(name).is_some_and(|peer| !peer.can_exit) {
+            return Err(ApiError::bad(format!(
+                "node {name} is not advertising exit node capability"
+            )));
+        }
+    }
+    let updated = BraidConfig::apply_exit_node_edit(&panel.config_path, &edit)?;
+    match engine.update_exit_node(updated.exit_node).await {
+        Ok(status) => Ok(json!({ "ok": true, "restart_required": false, "exit_node": status })),
+        Err(error) => {
+            BraidConfig::apply_exit_node_edit(&panel.config_path, &current.exit_node.into())?;
+            Err(ApiError::internal(error))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TicketRequest {
+    ticket: String,
+}
+
+async fn join(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
+    let request: TicketRequest = parse_body(body)?;
+    let incoming =
+        Ticket::decode(&request.ticket).map_err(|error| ApiError::bad(error.to_string()))?;
+    let config = BraidConfig::load(&panel.config_path)?;
+    ticket::validate_local(&config, &incoming).map_err(|error| ApiError::bad(error.to_string()))?;
+    ticket::check_conflict(&config, &incoming)
+        .map_err(|error| ApiError::conflict(error.to_string()))?;
+    ticket::merge_peer(&panel.config_path, &incoming).map_err(ApiError::internal)?;
+    let updated = BraidConfig::load(&panel.config_path)?;
+    let peer_cfg = updated
+        .peers
+        .get(&incoming.node)
+        .cloned()
+        .ok_or_else(|| ApiError::internal("merged peer missing from config"))?;
+    engine
+        .hot_add_peer(incoming.node.clone(), peer_cfg)
+        .await
+        .map_err(ApiError::internal)?;
+    panel.record_hot_peer(&incoming.node);
+    Ok(json!({
+        "ok": true,
+        "restart_required": false,
+        "hot_applied": true,
+        "synced": updated.mesh.sync_peers,
+        "peer": incoming.node,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeMetaRequest {
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn update_node_meta(
+    panel: &Panel,
+    engine: &EngineHandle,
+    raw_name: &str,
+    body: &[u8],
+) -> ApiResult<Value> {
+    let name = percent_decode(raw_name);
+    let request: NodeMetaRequest = parse_body(body)?;
+    crate::sync::normalize_meta(request.note.as_deref(), &request.tags)
+        .map_err(|error| ApiError::bad(error.to_string()))?;
+    let snapshot = engine
+        .update_node_meta(name.clone(), request.note, request.tags)
+        .await
+        .map_err(|error| {
+            let msg = error.to_string();
+            if msg.contains("unknown node") {
+                ApiError::not_found(msg)
+            } else {
+                ApiError::bad(msg)
+            }
+        })?;
+    // Ensure config_path has the persisted metadata even if engine started without config_path.
+    BraidConfig::apply_node_meta(
+        &panel.config_path,
+        &snapshot.node,
+        snapshot.note.as_deref(),
+        &snapshot.tags,
+        snapshot.meta_updated_ms,
+    )?;
+    Ok(json!({
+        "ok": true,
+        "restart_required": false,
+        "synced": true,
+        "node": snapshot.node,
+        "note": snapshot.note,
+        "tags": snapshot.tags,
+        "meta_updated_ms": snapshot.meta_updated_ms,
+    }))
+}
+
+fn preview(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+    let request: TicketRequest = parse_body(body)?;
+    let incoming =
+        Ticket::decode(&request.ticket).map_err(|error| ApiError::bad(error.to_string()))?;
+    let config = BraidConfig::load(&panel.config_path)?;
+    let preview = ticket::preview(&config, &incoming);
+    Ok(json!({
+        "ticket": incoming,
+        "already_exists": preview.already_exists,
+        "conflict": preview.conflict,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PingRequest {
+    peer: String,
+    #[serde(default)]
+    count: Option<usize>,
+}
+
+async fn ping(engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
+    let request: PingRequest = parse_body(body)?;
+    let count = request.count.unwrap_or(DEFAULT_PING_ROUNDS);
+    if !(1..=MAX_PING_ROUNDS).contains(&count) {
+        return Err(ApiError::bad("count must be between 1 and 20"));
+    }
+    let status = engine.status().await?;
+    if !status.peers.contains_key(&request.peer) {
+        return Err(ApiError::not_found(format!(
+            "unknown peer {}",
+            request.peer
+        )));
+    }
+    let mut rounds = Vec::with_capacity(count);
+    for _ in 0..count {
+        rounds.push(engine.ping(&request.peer).await?);
+    }
+    Ok(json!({ "peer": request.peer, "rounds": rounds }))
+}
+
+fn update_peer(panel: &Panel, name: &str, body: &[u8]) -> ApiResult<Value> {
+    let edit: PeerEdit = parse_body(body)?;
+    BraidConfig::apply_peer_edit(&panel.config_path, name, &edit)?;
+    panel.mark_dirty();
+    Ok(ok_json())
+}
+
+fn delete_peer(panel: &Panel, name: &str) -> ApiResult<Value> {
+    if !BraidConfig::remove_peer(&panel.config_path, name)? {
+        return Err(ApiError::not_found(format!("unknown peer {name}")));
+    }
+    panel.mark_dirty();
+    Ok(ok_json())
+}
+
+fn restart(panel: &Panel, engine: &EngineHandle) -> ApiResult<Value> {
+    if !panel.managed {
+        return Err(ApiError::conflict(
+            "this node is not supervised; restart it yourself",
+        ));
+    }
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Err(error) = engine.shutdown().await {
+            tracing::warn!(%error, "engine shutdown for supervised restart failed");
+        }
+    });
+    Ok(json!({ "ok": true }))
+}
+
+fn parse_body<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    serde_json::from_slice(body).map_err(ApiError::from)
+}
+
+fn ok_json() -> Value {
+    json!({ "ok": true, "restart_required": true })
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 3 <= bytes.len() => {
+                let decoded = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                if let Some(byte) = decoded {
+                    output.push(byte);
+                    index += 3;
+                    continue;
+                }
+                output.push(b'%');
+                index += 1;
+            }
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+struct Request {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, String> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err("connection closed before the request completed".into());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > MAX_REQUEST_BYTES {
+            return Err("request too large".into());
+        }
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+    let mut lines = head.lines();
+    let request_line = lines.next().ok_or_else(|| "empty request".to_string())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if length > MAX_REQUEST_BYTES {
+        return Err("request body too large".into());
+    }
+    let mut body = buffer[head_end..].to_vec();
+    while body.len() < length {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err("connection closed before the body completed".into());
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    Ok(Request {
+        method,
+        target,
+        body,
+    })
 }
 
 fn json_reply<T: Serialize>(value: &T) -> Vec<u8> {
     match serde_json::to_vec(value) {
         Ok(body) => reply("application/json", &body),
-        Err(error) => json_error(&anyhow::Error::from(error)),
+        Err(error) => ApiError::internal(error).response(),
     }
-}
-
-fn json_error(error: &anyhow::Error) -> Vec<u8> {
-    let body = json!({ "error": error.to_string() }).to_string();
-    let head = format!(
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    [head.as_bytes(), body.as_bytes()].concat()
-}
-
-fn not_found() -> Vec<u8> {
-    reply("text/plain; charset=utf-8", b"not found")
 }
 
 fn reply(content_type: &str, body: &[u8]) -> Vec<u8> {

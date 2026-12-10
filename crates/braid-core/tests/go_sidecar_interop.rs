@@ -285,6 +285,8 @@ fn engine_options(root: &Path, node: &str) -> EngineOptions {
             .into_iter()
             .map(|driver| (driver, mock_sidecar_options(driver, root, node, bind_addr)))
             .collect(),
+        config_path: None,
+        tun_name: None,
     }
 }
 

@@ -128,8 +128,11 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    restore_sigpipe();
     let cli = Cli::parse();
+    // The daemon writes to child command pipes and must unwind its route guards on errors.
+    if !matches!(cli.command, Command::Up { .. }) {
+        restore_sigpipe();
+    }
     match cli.command {
         Command::Keygen { out } => {
             let identity = Identity::generate();
@@ -334,7 +337,8 @@ async fn run_node(
         .context("configuration has no parent directory")?;
     let config = BraidConfig::load(&config_path)?;
     let identity = Identity::load(config.private_key_path(base))?;
-    let options = EngineOptions::from_config(&config, base)?;
+    let mut options = EngineOptions::from_config(&config, base)?;
+    options.config_path = Some(config_path.clone());
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
@@ -342,14 +346,9 @@ async fn run_node(
         let (device, channel) = ChannelPacketDevice::new(config.overlay.mtu, 16);
         (Arc::new(device), Some(channel))
     } else {
-        (
-            Arc::new(TunDevice::new(
-                config.overlay.ip,
-                config.overlay.cidr,
-                config.overlay.mtu,
-            )?),
-            None,
-        )
+        let tun = TunDevice::new(config.overlay.ip, config.overlay.cidr, config.overlay.mtu)?;
+        options.tun_name = Some(tun.name().context("resolve TUN interface name")?);
+        (Arc::new(tun), None)
     };
     let mut hosts = if !no_tun && config.overlay.hosts_sync {
         let node = std::iter::once((config.node.as_str(), config.overlay.ip));

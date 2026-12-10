@@ -73,18 +73,10 @@ impl Ticket {
 
 /// Add or replace one peer in the YAML file at `path`, keeping every other field as written.
 pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
+    let _guard = crate::config::config_edit_lock();
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config = BraidConfig::from_yaml(&text)?;
-    ensure!(
-        !config.node.eq_ignore_ascii_case(&ticket.node),
-        "ticket belongs to this node"
-    );
-    ensure!(
-        config.overlay.cidr.contains(&ticket.overlay_ip),
-        "peer address {} is outside {}",
-        ticket.overlay_ip,
-        config.overlay.cidr
-    );
+    validate_local(&config, ticket)?;
     let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
     let root = document
         .as_mapping_mut()
@@ -126,7 +118,7 @@ pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
     let rendered = serde_yaml::to_string(&document)?;
     // Write only after the result parses, so a bad ticket cannot corrupt the config.
     BraidConfig::from_yaml(&rendered).context("merged configuration is invalid")?;
-    write_private(path, &rendered)
+    crate::config::rewrite(path, &rendered).map_err(Into::into)
 }
 
 /// Write a fresh single-peer configuration, used by the first node a ticket reaches.
@@ -207,6 +199,63 @@ pub fn local_direct_endpoints(listen: SocketAddr, overlay: Ipv4Net) -> Vec<Socke
     endpoints.sort();
     endpoints.dedup();
     endpoints
+}
+
+/// A ticket as the panel wants to show it before the user commits.
+pub struct Preview {
+    pub already_exists: bool,
+    pub conflict: Option<String>,
+}
+
+/// Check a ticket against the local configuration without writing anything.
+///
+/// A conflict is reported as a message rather than an error so the panel can show
+/// the decoded ticket and an inline warning in one response.
+pub fn preview(config: &BraidConfig, ticket: &Ticket) -> Preview {
+    let already_exists = config.peers.contains_key(&ticket.node);
+    let conflict = validate_local(config, ticket)
+        .err()
+        .or_else(|| check_conflict(config, ticket).err())
+        .map(|error| error.to_string());
+    Preview {
+        already_exists,
+        conflict,
+    }
+}
+
+/// Reject a ticket that cannot describe a peer on this overlay.
+pub fn validate_local(config: &BraidConfig, ticket: &Ticket) -> Result<()> {
+    ensure!(
+        !config.node.eq_ignore_ascii_case(&ticket.node),
+        "ticket belongs to this node"
+    );
+    ensure!(
+        crate::config::valid_node_name(&ticket.node),
+        "ticket has an invalid node name {:?}",
+        ticket.node
+    );
+    ensure!(
+        config.overlay.cidr.contains(&ticket.overlay_ip),
+        "peer address {} is outside {}",
+        ticket.overlay_ip,
+        config.overlay.cidr
+    );
+    ensure!(
+        ticket.overlay_ip != config.overlay.ip,
+        "peer address {} is this node's address",
+        ticket.overlay_ip
+    );
+    if let Some((name, _)) = config
+        .peers
+        .iter()
+        .find(|(name, peer)| peer.ip == ticket.overlay_ip && name.as_str() != ticket.node)
+    {
+        bail!(
+            "peer address {} is already used by {name}",
+            ticket.overlay_ip
+        );
+    }
+    Ok(())
 }
 
 /// Reject a ticket that names a node already configured with a different key.
@@ -308,6 +357,46 @@ mod tests {
         let mut rotated = reply.clone();
         rotated.public_key = nas_key;
         assert!(check_conflict(&BraidConfig::load(&nas_path).unwrap(), &rotated).is_err());
+    }
+
+    #[test]
+    fn preview_reports_existing_and_conflicting_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let incoming = ticket();
+        bootstrap(
+            &path,
+            &incoming,
+            "laptop",
+            "10.173.0.20".parse().unwrap(),
+            "[::]:7733".parse().unwrap(),
+        )
+        .unwrap();
+        let config = BraidConfig::load(&path).unwrap();
+
+        let clean = preview(&config, &incoming);
+        assert!(clean.already_exists);
+        assert!(clean.conflict.is_none());
+
+        let mut rotated = ticket();
+        rotated.public_key = Identity::from_seed([3; 32]).public_key_string();
+        assert!(preview(&config, &rotated).conflict.is_some());
+
+        let mut self_ticket = ticket();
+        self_ticket.node = "laptop".into();
+        assert!(preview(&config, &self_ticket).conflict.is_some());
+
+        let mut outside = ticket();
+        outside.node = "phone".into();
+        outside.overlay_ip = "10.174.0.30".parse().unwrap();
+        assert!(preview(&config, &outside).conflict.is_some());
+
+        let mut duplicate = ticket();
+        duplicate.node = "phone".into();
+        assert!(
+            preview(&config, &duplicate).conflict.is_some(),
+            "an address already used by another peer conflicts"
+        );
     }
 
     #[test]

@@ -1,9 +1,18 @@
 //! Coordinates packet I/O, authenticated peer sessions, and per-link routing.
 
-use crate::config::{BraidConfig, DriverKind};
+use crate::config::{
+    valid_node_name, BraidConfig, DriverKind, ExitMode, ExitNodeConfig, PeerConfig,
+    DEFAULT_EXIT_PROXY_PORT,
+};
 use crate::crypto::{unix_time_ms, PeerCrypto};
-use crate::identity::Identity;
+use crate::exit_node::ExitRouteManager;
+use crate::exit_proxy::{ExitProxyServer, LocalExitForwarder};
+use crate::identity::{format_public_key, Identity};
 use crate::link_router::{LinkAction, LinkRouter, LinkStatus, RouterEvent};
+use crate::sync::{
+    is_meta_newer, normalize_meta, ControlMessage, SignedExitCap, SignedMeta, SignedPeer,
+    MAX_SYNCED_PEERS,
+};
 use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot, SidecarSupervisor};
 use crate::tun::{clamp_packet_mss, PacketDevice};
 use anyhow::{ensure, Context, Result};
@@ -14,8 +23,8 @@ use braid_proto::wire::{
     glare_is_local_initiator, FrameType, HandshakeInit, HandshakeResp, ProbePayload,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,13 +37,19 @@ const MAX_PATHS_PER_PEER: usize = 16;
 
 const TICK: Duration = Duration::from_millis(25);
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ADMIN_PROBE_BIT: u64 = 1 << 63;
 const QUEUE_CAPACITY: usize = 256;
 
 #[derive(Default)]
 pub struct EngineOptions {
+    /// OS interface managed by the packet device, absent for in-memory devices.
+    pub tun_name: Option<String>,
     /// Identifies a local sidecar from the configured driver name.
     pub sidecars: BTreeMap<DriverKind, SidecarOptions>,
+    /// Optional path to `braid.yaml` so synced notes/tags and peers persist automatically.
+    pub config_path: Option<PathBuf>,
 }
 
 impl EngineOptions {
@@ -67,15 +82,54 @@ impl EngineOptions {
 pub struct EngineStatus {
     pub node: String,
     pub overlay_ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub meta_updated_ms: u64,
+    #[serde(default)]
+    pub exit_node: ExitNodeStatus,
     pub peers: BTreeMap<String, PeerStatus>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ExitNodeStatus {
+    #[serde(flatten)]
+    pub config: ExitNodeConfig,
+    pub os_route_active: bool,
+    pub os_route_error: Option<String>,
+    pub proxy_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PeerStatus {
     pub ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub meta_updated_ms: u64,
+    #[serde(default)]
+    pub can_exit: bool,
+    #[serde(default = "default_exit_proxy_port")]
+    pub exit_proxy_port: u16,
+    #[serde(default)]
+    pub exit_cap_updated_ms: u64,
     /// The receiver session IDs for this node and the remote node, respectively.
     pub session_ids: Option<(u32, u32)>,
     pub links: Vec<LinkStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeMetaSnapshot {
+    pub node: String,
+    pub note: Option<String>,
+    pub tags: Vec<String>,
+    pub meta_updated_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -94,10 +148,18 @@ pub struct ComponentStatus {
 
 #[derive(Clone)]
 pub struct EngineHandle {
+    shutdown: watch::Sender<bool>,
     commands: mpsc::Sender<Command>,
 }
 
 impl EngineHandle {
+    /// Stop packet I/O and wait until the actor has torn down its routes and listeners.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown.send_replace(true);
+        self.commands.closed().await;
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<EngineStatus> {
         self.request(Command::Status).await
     }
@@ -115,6 +177,35 @@ impl EngineHandle {
             .await?
     }
 
+    pub async fn update_exit_node(&self, cfg: ExitNodeConfig) -> Result<ExitNodeStatus> {
+        self.request(|reply| Command::UpdateExitNode(cfg, reply))
+            .await?
+    }
+
+    pub async fn update_node_meta(
+        &self,
+        name: String,
+        note: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<NodeMetaSnapshot> {
+        self.request(|reply| Command::UpdateNodeMeta {
+            name,
+            note,
+            tags,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn hot_add_peer(&self, name: String, peer: PeerConfig) -> Result<()> {
+        self.request(|reply| Command::HotAddPeer {
+            name,
+            peer: Box::new(peer),
+            reply,
+        })
+        .await?
+    }
+
     async fn request<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -129,7 +220,6 @@ pub struct BraidEngine {
     handle: EngineHandle,
     direct_addr: Option<SocketAddr>,
     sidecars: BTreeMap<DriverKind, Arc<SidecarSupervisor>>,
-    shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     actor: Option<JoinHandle<Result<()>>>,
 }
@@ -187,12 +277,26 @@ impl BraidEngine {
             sidecars.insert(driver, Arc::new(supervisor));
         }
 
+        let local_exit_cap = SignedExitCap::sign(
+            &identity,
+            config.exit_node.advertise,
+            config.exit_node.exit_proxy_port,
+            unix_time_ms(),
+        )?;
         let mut actor = EngineActor {
+            exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
+            _device: device.clone(),
+            local_exit_cap,
+            exit_proxies: ExitProxies::default(),
+            underlay_ips: BTreeSet::new(),
+            direct_ips: BTreeSet::new(),
+            next_exit_check: Instant::now() + EXIT_CHECK_INTERVAL,
             router: LinkRouter::new(
                 config.routing.hysteresis,
                 config.routing.dup_rate_limit_bytes_per_sec as usize,
                 Duration::from_millis(config.routing.dup_max_rtt_diff_ms),
             ),
+            config_path: options.config_path,
             config,
             identity,
             peers: BTreeMap::new(),
@@ -203,13 +307,22 @@ impl BraidEngine {
             sidecars: sidecars.clone(),
             binaries,
             sidecar_online: BTreeMap::new(),
+            sidecar_endpoints: BTreeMap::new(),
             expiries: BTreeMap::new(),
             tun_tx,
             started: Instant::now(),
             pings: Vec::new(),
             next_ping_seq: ADMIN_PROBE_BIT,
+            meta_records: HashMap::new(),
+            meta_signers: HashMap::new(),
+            peer_announces: HashMap::new(),
+            sync_generation: 1,
+            peer_synced_gen: HashMap::new(),
+            next_sync_check: Instant::now() + SYNC_CHECK_INTERVAL,
         };
         actor.configure_peers();
+        actor.init_sync_records();
+        actor.reconcile_exit_node().await;
 
         let mut tasks = vec![
             tokio::spawn(read_device(device.clone(), input_tx.clone(), stop.clone())),
@@ -240,10 +353,10 @@ impl BraidEngine {
         Ok(Self {
             handle: EngineHandle {
                 commands: command_tx,
+                shutdown,
             },
             direct_addr,
             sidecars,
-            shutdown,
             tasks,
             actor: Some(actor),
         })
@@ -267,7 +380,7 @@ impl BraidEngine {
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
-        let _ = self.shutdown.send(true);
+        self.handle.shutdown.send_replace(true);
         let mut stopping = JoinSet::new();
         for supervisor in self.sidecars.values() {
             let supervisor = Arc::clone(supervisor);
@@ -292,7 +405,7 @@ impl BraidEngine {
 
 impl Drop for BraidEngine {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
+        self.handle.shutdown.send_replace(true);
         for task in &self.tasks {
             task.abort();
         }
@@ -304,9 +417,21 @@ impl Drop for BraidEngine {
 
 enum Command {
     Status(oneshot::Sender<EngineStatus>),
+    UpdateExitNode(ExitNodeConfig, oneshot::Sender<Result<ExitNodeStatus>>),
     Events(usize, oneshot::Sender<Vec<RouterEvent>>),
     Components(oneshot::Sender<Vec<ComponentStatus>>),
     Ping(String, oneshot::Sender<Result<PingRound>>),
+    UpdateNodeMeta {
+        name: String,
+        note: Option<String>,
+        tags: Vec<String>,
+        reply: oneshot::Sender<Result<NodeMetaSnapshot>>,
+    },
+    HotAddPeer {
+        name: String,
+        peer: Box<PeerConfig>,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 enum Input {
@@ -342,12 +467,85 @@ impl Path {
 }
 
 struct Peer {
+    // The verified record is also the source of truth for status and full sync.
+    exit_cap: Option<SignedExitCap>,
     ip: Ipv4Addr,
     crypto: PeerCrypto,
     paths: BTreeMap<String, Path>,
     next_rekey_attempt: Instant,
     primary: Option<String>,
     link_epoch: u32,
+}
+
+struct Forwarder {
+    listen: SocketAddr,
+    target: watch::Sender<Option<SocketAddr>>,
+    listener: LocalExitForwarder,
+}
+
+#[derive(Default)]
+struct ExitProxies {
+    server: Option<ExitProxyServer>,
+    forwarder: Option<Forwarder>,
+    error: Option<String>,
+}
+
+impl ExitProxies {
+    async fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.listener.shutdown().await;
+        }
+    }
+
+    async fn reconcile(
+        &mut self,
+        server_addr: Option<SocketAddr>,
+        allowed_cidr: ipnet::Ipv4Net,
+        listen: Option<SocketAddr>,
+        target: Option<SocketAddr>,
+    ) -> Result<()> {
+        if self.server.as_ref().map(ExitProxyServer::local_addr) != server_addr {
+            if let Some(server) = self.server.take() {
+                server.shutdown().await;
+            }
+        }
+        if self.forwarder.as_ref().map(|f| f.listen) != listen {
+            if let Some(forwarder) = self.forwarder.take() {
+                forwarder.listener.shutdown().await;
+            }
+        }
+        if let Some(addr) = server_addr {
+            if self.server.is_none() {
+                self.server = Some(
+                    ExitProxyServer::bind(addr, allowed_cidr)
+                        .await
+                        .with_context(|| format!("bind exit proxy at {addr}"))?,
+                );
+            }
+        }
+        if let Some(addr) = listen {
+            match &self.forwarder {
+                Some(forwarder) => {
+                    forwarder.target.send_replace(target);
+                }
+                None => {
+                    let (tx, rx) = watch::channel(target);
+                    let listener = LocalExitForwarder::bind(addr, rx)
+                        .await
+                        .with_context(|| format!("bind local exit forwarder at {addr}"))?;
+                    self.forwarder = Some(Forwarder {
+                        listen: addr,
+                        target: tx,
+                        listener,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PendingPing {
@@ -359,7 +557,16 @@ struct PendingPing {
 }
 
 struct EngineActor {
+    exit_routes: ExitRouteManager,
+    // Keep the TUN alive through route cleanup, even if the packet I/O tasks stop first.
+    _device: Arc<dyn PacketDevice>,
+    exit_proxies: ExitProxies,
+    local_exit_cap: SignedExitCap,
+    next_exit_check: Instant,
+    underlay_ips: BTreeSet<Ipv4Addr>,
+    direct_ips: BTreeSet<Ipv4Addr>,
     config: BraidConfig,
+    config_path: Option<PathBuf>,
     identity: Identity,
     router: LinkRouter,
     peers: BTreeMap<String, Peer>,
@@ -370,64 +577,216 @@ struct EngineActor {
     sidecars: BTreeMap<DriverKind, Arc<SidecarSupervisor>>,
     binaries: BTreeMap<DriverKind, PathBuf>,
     sidecar_online: BTreeMap<DriverKind, bool>,
+    sidecar_endpoints: BTreeMap<DriverKind, Vec<PeerEndpoint>>,
     expiries: BTreeMap<DriverKind, Option<String>>,
     tun_tx: mpsc::Sender<Vec<u8>>,
     started: Instant,
     pings: Vec<PendingPing>,
     next_ping_seq: u64,
+    /// Latest verified signed metadata per node Ed25519 pubkey bytes.
+    meta_records: HashMap<[u8; 32], SignedMeta>,
+    /// Signer pubkey bytes for tie-breaking equal LWW timestamps.
+    meta_signers: HashMap<[u8; 32], [u8; 32]>,
+    /// Latest verified peer announcement per peer Ed25519 pubkey bytes.
+    peer_announces: HashMap<[u8; 32], SignedPeer>,
+    sync_generation: u64,
+    peer_synced_gen: HashMap<String, u64>,
+    next_sync_check: Instant,
 }
 
 impl EngineActor {
     fn configure_peers(&mut self) {
-        for (name, peer) in &self.config.peers {
-            self.overlay_peers.insert(peer.ip, name.clone());
-            self.public_peers
-                .insert(peer.pubkey.to_bytes(), name.clone());
-            self.peers.insert(
-                name.clone(),
-                Peer {
-                    ip: peer.ip,
-                    crypto: PeerCrypto::new(peer.pubkey),
-                    paths: BTreeMap::new(),
-                    next_rekey_attempt: self.started,
-                    primary: None,
-                    link_epoch: 0,
-                },
-            );
-            if let Some(preference) = self.config.routing.prefer.get(name) {
-                self.router
-                    .set_preference(name, preference.iter().map(ToString::to_string).collect());
+        let initial: Vec<(String, PeerConfig)> = self
+            .config
+            .peers
+            .iter()
+            .map(|(name, peer)| (name.clone(), peer.clone()))
+            .collect();
+        for (name, peer) in initial {
+            self.register_peer_runtime(name, &peer, self.started);
+        }
+    }
+
+    fn register_peer_runtime(&mut self, name: String, peer: &PeerConfig, now: Instant) {
+        self.overlay_peers.insert(peer.ip, name.clone());
+        self.public_peers
+            .insert(peer.pubkey.to_bytes(), name.clone());
+        self.peers.insert(
+            name.clone(),
+            Peer {
+                exit_cap: None,
+                ip: peer.ip,
+                crypto: PeerCrypto::new(peer.pubkey),
+                paths: BTreeMap::new(),
+                next_rekey_attempt: now,
+                primary: None,
+                link_epoch: 0,
+            },
+        );
+        if let Some(preference) = self.config.routing.prefer.get(&name) {
+            self.router
+                .set_preference(&name, preference.iter().map(ToString::to_string).collect());
+        }
+        let static_direct = peer
+            .static_direct
+            .iter()
+            .map(|&addr| (DriverKind::Direct, addr));
+        let underlay = peer
+            .underlay
+            .iter()
+            .flat_map(|(&driver, addresses)| addresses.iter().map(move |&addr| (driver, addr)));
+        for (driver, addr) in static_direct.chain(underlay) {
+            self.attach_peer_endpoint(&name, driver, addr, now);
+        }
+        // Replay any already-discovered sidecar endpoints for this hostname.
+        let cached: Vec<(DriverKind, Vec<PeerEndpoint>)> = self
+            .sidecar_endpoints
+            .iter()
+            .map(|(&driver, list)| (driver, list.clone()))
+            .collect();
+        for (driver, endpoints) in cached {
+            self.apply_sidecar_endpoints_for_peer(&name, driver, &endpoints, now);
+        }
+    }
+
+    fn attach_peer_endpoint(
+        &mut self,
+        name: &str,
+        driver: DriverKind,
+        addr: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        self.remember_endpoint(Path::new(driver, addr));
+        let usable = if driver == DriverKind::Direct {
+            self.direct.is_some()
+        } else {
+            self.sidecars.contains_key(&driver)
+        };
+        if !usable {
+            return false;
+        }
+        let path = Path::new(driver, addr);
+        let link = path.id();
+        let Some(remote) = self.peers.get_mut(name) else {
+            return false;
+        };
+        if remote.paths.contains_key(&link) || remote.paths.len() >= MAX_PATHS_PER_PEER {
+            return false;
+        }
+        remote.paths.insert(link.clone(), path);
+        self.router.add_link(name, &link, false, false, now);
+        if driver != DriverKind::Direct
+            && !self.sidecar_online.get(&driver).copied().unwrap_or(false)
+        {
+            self.router.mark_offline(name, &link, now);
+        }
+        true
+    }
+
+    fn remember_endpoint(&mut self, path: Path) {
+        let ip = match path.addr.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(ip) => ip,
+                None => return,
+            },
+        };
+        self.underlay_ips.insert(ip);
+        if path.driver == DriverKind::Direct {
+            self.direct_ips.insert(ip);
+        }
+    }
+
+    fn init_sync_records(&mut self) {
+        let local_key = self.identity.public_key();
+        let local_ts = if self.config.meta_updated_ms > 0 {
+            self.config.meta_updated_ms
+        } else if self.config.note.is_some() || !self.config.tags.is_empty() {
+            1
+        } else {
+            0
+        };
+        if local_ts > 0 {
+            self.config.meta_updated_ms = local_ts;
+            if let Ok(signed) = SignedMeta::sign(
+                &self.identity,
+                local_key,
+                self.config.note.as_deref(),
+                &self.config.tags,
+                local_ts,
+            ) {
+                self.meta_records.insert(local_key.to_bytes(), signed);
+                self.meta_signers
+                    .insert(local_key.to_bytes(), local_key.to_bytes());
             }
-            let static_direct = peer
-                .static_direct
-                .iter()
-                .map(|&addr| (DriverKind::Direct, addr));
-            let underlay = peer
-                .underlay
-                .iter()
-                .flat_map(|(&driver, addresses)| addresses.iter().map(move |&addr| (driver, addr)));
-            for (driver, addr) in static_direct.chain(underlay) {
-                let usable = if driver == DriverKind::Direct {
-                    self.direct.is_some()
+        }
+        let peers: Vec<(String, PeerConfig)> = self
+            .config
+            .peers
+            .iter()
+            .map(|(n, p)| (n.clone(), p.clone()))
+            .collect();
+        for (name, peer) in peers {
+            let pbytes = peer.pubkey.to_bytes();
+            let pts = if peer.meta_updated_ms > 0 {
+                peer.meta_updated_ms
+            } else if peer.note.is_some() || !peer.tags.is_empty() {
+                1
+            } else {
+                0
+            };
+            if pts > 0 {
+                if let Some(cfg_peer) = self.config.peers.get_mut(&name) {
+                    cfg_peer.meta_updated_ms = pts;
+                }
+                if let Ok(signed) = SignedMeta::sign(
+                    &self.identity,
+                    peer.pubkey,
+                    peer.note.as_deref(),
+                    &peer.tags,
+                    pts,
+                ) {
+                    self.meta_records.insert(pbytes, signed);
+                    self.meta_signers.insert(pbytes, local_key.to_bytes());
+                }
+            }
+            if let Some(announce) = self.build_signed_peer(&name) {
+                self.peer_announces.insert(pbytes, announce);
+            }
+        }
+    }
+
+    fn build_signed_peer(&self, name: &str) -> Option<SignedPeer> {
+        let cfg = self.config.peers.get(name)?;
+        let mut static_direct = cfg.static_direct.clone();
+        let mut underlay = cfg.underlay.clone();
+        if let Some(runtime) = self.peers.get(name) {
+            for path in runtime.paths.values() {
+                if path.driver == DriverKind::Direct {
+                    if !static_direct.contains(&path.addr) {
+                        static_direct.push(path.addr);
+                    }
                 } else {
-                    self.sidecars.contains_key(&driver)
-                };
-                if usable {
-                    let path = Path::new(driver, addr);
-                    let link = path.id();
-                    self.peers
-                        .get_mut(name)
-                        .expect("configured peer")
-                        .paths
-                        .insert(link.clone(), path);
-                    self.router
-                        .add_link(name, &link, false, false, self.started);
-                    if driver != DriverKind::Direct {
-                        self.router.mark_offline(name, &link, self.started);
+                    let list = underlay.entry(path.driver).or_default();
+                    if !list.contains(&path.addr) {
+                        list.push(path.addr);
                     }
                 }
             }
         }
+        let updated_ms = cfg.meta_updated_ms.max(1);
+        SignedPeer::sign(
+            &self.identity,
+            name.to_owned(),
+            cfg.ip,
+            cfg.pubkey,
+            static_direct,
+            underlay,
+            cfg.note.as_deref(),
+            &cfg.tags,
+            updated_ms,
+        )
+        .ok()
     }
 
     async fn run(
@@ -438,9 +797,9 @@ impl EngineActor {
     ) -> Result<()> {
         let mut timer = tokio::time::interval(TICK);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
+        let result = loop {
             tokio::select! {
-                _ = stop.changed() => return Ok(()),
+                _ = stop.changed() => break Ok(()),
                 _ = timer.tick() => self.tick(Instant::now()).await,
                 Some(command) = commands.recv() => self.command(command).await,
                 Some(message) = input.recv() => match message {
@@ -449,10 +808,16 @@ impl EngineActor {
                     Input::SidecarExpiry(driver, expiry) => self.sidecar_expiry(driver, expiry),
                     Input::SidecarOnline(driver, online) => self.sidecar_online(driver, online, Instant::now()),
                     Input::SidecarPeers(driver, peers) => self.sidecar_peers(driver, peers, Instant::now()),
-                    Input::DeviceError(error) => return Err(error).context("packet device I/O"),
+                    Input::DeviceError(error) => break Err(error).context("packet device I/O"),
                 },
             }
+        };
+        self.exit_routes.disable();
+        self.exit_proxies.stop().await;
+        if let Some(error) = &self.exit_routes.os_route_error {
+            return result.and(Err(anyhow::anyhow!("exit route cleanup: {error}")));
         }
+        result
     }
 
     async fn tick(&mut self, now: Instant) {
@@ -509,6 +874,21 @@ impl EngineActor {
                 self.send(path, &frame).await;
             }
         }
+        if now >= self.next_exit_check {
+            self.next_exit_check = now + EXIT_CHECK_INTERVAL;
+            self.exit_routes.reconcile_macos_interface(
+                &self.config.exit_node,
+                self.config.overlay.cidr,
+                &self.direct_ips,
+            );
+            if self.exit_proxies.error.is_some() {
+                self.reconcile_exit_proxies().await;
+            }
+        }
+        if now >= self.next_sync_check {
+            self.next_sync_check = now + SYNC_CHECK_INTERVAL;
+            self.sync_outdated_peers().await;
+        }
     }
 
     async fn outbound(&mut self, mut packet: Vec<u8>, now: Instant) {
@@ -520,12 +900,28 @@ impl EngineActor {
         else {
             return;
         };
-        let Some(peer) = self.overlay_peers.get(&summary.dst).cloned() else {
-            return;
+        let exit = &self.config.exit_node;
+        let peer = if let Some(peer) = self.overlay_peers.get(&summary.dst) {
+            if summary.src != self.config.overlay.ip && !exit.advertise {
+                return;
+            }
+            peer.clone()
+        } else {
+            let Some(peer) = &exit.use_node else { return };
+            // Classification above verified the complete IPv4 header, including TTL.
+            if exit.advertise
+                || exit.mode != ExitMode::Tun
+                || summary.src != self.config.overlay.ip
+                || packet[8] <= 1
+                || self.config.overlay.cidr.contains(&summary.dst)
+                || !valid_exit_destination(summary.dst)
+                || (exit.allow_lan && is_private_lan(summary.dst))
+                || self.underlay_ips.contains(&summary.dst)
+            {
+                return;
+            }
+            peer.clone()
         };
-        if summary.src != self.config.overlay.ip {
-            return;
-        }
         let links = self.router.plan(&peer, class, packet.len(), now);
         if links.is_empty() {
             return;
@@ -560,6 +956,7 @@ impl EngineActor {
         if let Some(remote) = self.peers.get_mut(name) {
             remote.paths.insert(link.clone(), path);
         }
+        self.remember_endpoint(path);
         self.router.add_link(name, &link, false, false, now);
         tracing::debug!(peer = name, link = %link, "adopted an unconfigured peer address");
         true
@@ -586,15 +983,15 @@ impl EngineActor {
                 else {
                     return;
                 };
-                if !self.adopt_path(&name, &path, now) {
-                    return;
-                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if let Some(response) =
                     remote
                         .crypto
                         .receive_init(&self.identity, frame, now, now_ms)
                 {
+                    if !self.adopt_path(&name, &path, now) {
+                        return;
+                    }
                     self.path_flags(&name, &link, path, flags, now);
                     self.send(path, &response).await;
                 }
@@ -610,13 +1007,15 @@ impl EngineActor {
                 else {
                     return;
                 };
-                if !self.adopt_path(&name, &path, now) {
-                    return;
-                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
-                if remote.paths.contains_key(&link) && remote.crypto.receive_response(frame, now) {
+                if remote.crypto.receive_response(frame, now) && self.adopt_path(&name, &path, now)
+                {
                     self.path_flags(&name, &link, path, flags, now);
                     self.router.mark_established(&name, &link, now);
+                    self.peer_synced_gen.remove(&name);
+                    self.send_control_on(&name, path, &ControlMessage::SyncReq)
+                        .await;
+                    self.send_full_sync(&name, Some(path)).await;
                 }
             }
             _ => {
@@ -638,7 +1037,7 @@ impl EngineActor {
                         }
                         if classify_ipv4_packet(&payload, self.config.routing.dup_small_bytes)
                             .is_some_and(|(ip, _)| {
-                                ip.src == self.peers[&name].ip && ip.dst == self.config.overlay.ip
+                                self.accept_data(&name, ip.src, ip.dst, payload[8])
                             })
                         {
                             self.router.note_traffic(&name, now);
@@ -662,10 +1061,30 @@ impl EngineActor {
                             }
                         }
                     }
+                    FrameType::Control => {
+                        self.handle_control(&name, path, &payload, now).await;
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    fn accept_data(&self, peer: &str, src: Ipv4Addr, dst: Ipv4Addr, ttl: u8) -> bool {
+        let overlay = &self.config.overlay;
+        let exit = &self.config.exit_node;
+        if src == self.peers[peer].ip {
+            return dst == overlay.ip
+                || (exit.advertise
+                    && ttl > 1
+                    && !overlay.cidr.contains(&dst)
+                    && valid_exit_destination(dst));
+        }
+        !exit.advertise
+            && exit.mode == ExitMode::Tun
+            && exit.use_node.as_deref() == Some(peer)
+            && dst == overlay.ip
+            && !overlay.cidr.contains(&src)
     }
 
     fn encrypt(&mut self, peer: &str, kind: FrameType, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -739,34 +1158,403 @@ impl EngineActor {
     }
 
     fn sidecar_peers(&mut self, driver: DriverKind, endpoints: Vec<PeerEndpoint>, now: Instant) {
+        self.sidecar_endpoints.insert(driver, endpoints.clone());
+        let names: Vec<String> = self.peers.keys().cloned().collect();
+        for name in names {
+            self.apply_sidecar_endpoints_for_peer(&name, driver, &endpoints, now);
+        }
+    }
+
+    fn apply_sidecar_endpoints_for_peer(
+        &mut self,
+        name: &str,
+        driver: DriverKind,
+        endpoints: &[PeerEndpoint],
+        now: Instant,
+    ) {
         for endpoint in endpoints {
             let path = Path {
                 driver,
                 addr: SocketAddr::new(endpoint.underlay_ip, endpoint.port),
             };
             let link = path.id();
-            for (name, peer) in &mut self.peers {
-                let is_configured = peer.paths.contains_key(&link);
-                if !is_configured && name != &endpoint.hostname {
+            let Some(peer) = self.peers.get_mut(name) else {
+                continue;
+            };
+            let is_configured = peer.paths.contains_key(&link);
+            if !is_configured && name != endpoint.hostname {
+                continue;
+            }
+            let relay = endpoint.path == PathKind::Relay;
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                peer.paths.entry(link.clone())
+            {
+                self.router.add_link(name, &link, relay, false, now);
+                entry.insert(path);
+            }
+            if endpoint.path != PathKind::Unknown {
+                self.router.set_link_path(name, &link, relay, false, now);
+            }
+            if endpoint.online && self.sidecar_online.get(&driver).copied().unwrap_or(false) {
+                self.router.mark_online(name, &link, now);
+            } else {
+                self.router.mark_offline(name, &link, now);
+            }
+            self.remember_endpoint(path);
+        }
+    }
+
+    async fn send_control_on(&mut self, peer: &str, path: Path, msg: &ControlMessage) {
+        let Ok(payload) = msg.encode() else {
+            return;
+        };
+        if let Some(frame) = self.encrypt(peer, FrameType::Control, &payload) {
+            self.send(path, &frame).await;
+        }
+    }
+
+    fn control_path_for(&self, peer: &str) -> Option<Path> {
+        let remote = self.peers.get(peer)?;
+        if let Some(primary) = self.router.primary(peer) {
+            if let Some(&path) = remote.paths.get(primary) {
+                return Some(path);
+            }
+        }
+        remote.paths.values().next().copied()
+    }
+
+    async fn send_control(&mut self, peer: &str, msg: &ControlMessage) {
+        let Some(path) = self.control_path_for(peer) else {
+            return;
+        };
+        self.send_control_on(peer, path, msg).await;
+    }
+
+    async fn broadcast_control(&mut self, exclude: Option<&str>, msg: &ControlMessage) {
+        let targets: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(name, remote)| remote.crypto.has_session() && exclude != Some(name.as_str()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for target in targets {
+            self.send_control(&target, msg).await;
+        }
+    }
+
+    async fn send_full_sync(&mut self, peer: &str, preferred_path: Option<Path>) {
+        if !self.peers.get(peer).is_some_and(|p| p.crypto.has_session()) {
+            return;
+        }
+        let Some(path) = preferred_path.or_else(|| self.control_path_for(peer)) else {
+            return;
+        };
+        if self.config.mesh.sync_peers {
+            // Refresh announcements for our configured peers with live endpoints so newcomers connect fast.
+            let peer_names: Vec<String> = self.config.peers.keys().cloned().collect();
+            for name in peer_names {
+                if name == peer {
                     continue;
                 }
-                let relay = endpoint.path == PathKind::Relay;
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    peer.paths.entry(link.clone())
-                {
-                    self.router.add_link(name, &link, relay, false, now);
-                    entry.insert(path);
-                }
-                if endpoint.path != PathKind::Unknown {
-                    self.router.set_link_path(name, &link, relay, false, now);
-                }
-                if endpoint.online && self.sidecar_online.get(&driver).copied().unwrap_or(false) {
-                    self.router.mark_online(name, &link, now);
-                } else {
-                    self.router.mark_offline(name, &link, now);
+                if let Some(cfg) = self.config.peers.get(&name) {
+                    let key_bytes = cfg.pubkey.to_bytes();
+                    let msg = self
+                        .build_signed_peer(&name)
+                        .or_else(|| self.peer_announces.get(&key_bytes).cloned());
+                    if let Some(announce) = msg {
+                        self.send_control_on(peer, path, &ControlMessage::PeerAnnounce(announce))
+                            .await;
+                    }
                 }
             }
         }
+        if self.config.mesh.sync_metadata {
+            let metas: Vec<SignedMeta> = self.meta_records.values().cloned().collect();
+            for meta in metas {
+                self.send_control_on(peer, path, &ControlMessage::MetaUpdate(meta))
+                    .await;
+            }
+        }
+        self.send_control_on(
+            peer,
+            path,
+            &ControlMessage::ExitCap(self.local_exit_cap.clone()),
+        )
+        .await;
+        let caps: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(name, _)| name.as_str() != peer)
+            .filter_map(|(_, p)| p.exit_cap.clone())
+            .collect();
+        for cap in caps {
+            self.send_control_on(peer, path, &ControlMessage::ExitCap(cap))
+                .await;
+        }
+        self.peer_synced_gen
+            .insert(peer.to_owned(), self.sync_generation);
+    }
+
+    async fn sync_outdated_peers(&mut self) {
+        let targets: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(name, remote)| {
+                remote.crypto.has_session()
+                    && self.peer_synced_gen.get(*name) != Some(&self.sync_generation)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for peer in targets {
+            self.send_full_sync(&peer, None).await;
+        }
+    }
+
+    async fn handle_control(&mut self, sender: &str, path: Path, payload: &[u8], now: Instant) {
+        let Ok(msg) = ControlMessage::decode(payload) else {
+            tracing::debug!(peer = sender, "ignored malformed control frame");
+            return;
+        };
+        match msg {
+            ControlMessage::ExitCap(cap) => self.apply_exit_cap(sender, cap).await,
+            ControlMessage::SyncReq => {
+                self.send_full_sync(sender, Some(path)).await;
+            }
+            ControlMessage::MetaUpdate(signed) => {
+                if !self.config.mesh.sync_metadata {
+                    return;
+                }
+                self.apply_incoming_meta(sender, signed).await;
+            }
+            ControlMessage::PeerAnnounce(signed) => {
+                if !self.config.mesh.sync_peers {
+                    return;
+                }
+                self.apply_incoming_peer(sender, signed, now).await;
+            }
+        }
+    }
+
+    async fn apply_exit_cap(&mut self, sender: &str, cap: SignedExitCap) {
+        // A mesh peer may relay the record. Only the configured owner of its
+        // node_pubkey can sign it, and our own state never comes from the wire.
+        let Ok(key) = cap.verify() else { return };
+        let Some(name) = self.public_peers.get(key.as_bytes()) else {
+            return;
+        };
+        let peer = self.peers.get_mut(name).expect("configured peer");
+        if peer
+            .exit_cap
+            .as_ref()
+            .is_some_and(|old| old.updated_ms >= cap.updated_ms)
+        {
+            return;
+        }
+        peer.exit_cap = Some(cap.clone());
+        self.sync_generation += 1;
+        if self.config.exit_node.use_node.as_ref() == Some(name) {
+            self.update_proxy_target();
+        }
+        self.broadcast_control(Some(sender), &ControlMessage::ExitCap(cap))
+            .await;
+    }
+
+    async fn apply_incoming_meta(&mut self, sender: &str, signed: SignedMeta) {
+        let Ok((target_key, signer_key)) = signed.verify() else {
+            tracing::warn!(peer = sender, "rejected metadata update with bad signature");
+            return;
+        };
+        let signer_bytes = signer_key.to_bytes();
+        let local_bytes = self.identity.public_key().to_bytes();
+        if signer_bytes != local_bytes && !self.public_peers.contains_key(&signer_bytes) {
+            tracing::debug!(peer = sender, "ignored metadata signed by untrusted key");
+            return;
+        }
+        let target_bytes = target_key.to_bytes();
+        let target_name = if target_bytes == local_bytes {
+            self.config.node.clone()
+        } else if let Some(name) = self.public_peers.get(&target_bytes) {
+            name.clone()
+        } else {
+            return;
+        };
+
+        let current_ms = if target_bytes == local_bytes {
+            self.config.meta_updated_ms
+        } else {
+            self.config
+                .peers
+                .get(&target_name)
+                .map(|p| p.meta_updated_ms)
+                .unwrap_or(0)
+        };
+        let current_signer = self.meta_signers.get(&target_bytes);
+        if !is_meta_newer(signed.updated_ms, &signer_bytes, current_ms, current_signer) {
+            return;
+        }
+
+        let note = signed.note_option();
+        let tags = signed.tags.clone();
+        if target_bytes == local_bytes {
+            self.config.note = note.clone();
+            self.config.tags = tags.clone();
+            self.config.meta_updated_ms = signed.updated_ms;
+        } else if let Some(peer) = self.config.peers.get_mut(&target_name) {
+            peer.note = note.clone();
+            peer.tags = tags.clone();
+            peer.meta_updated_ms = signed.updated_ms;
+        }
+        self.meta_records.insert(target_bytes, signed.clone());
+        self.meta_signers.insert(target_bytes, signer_bytes);
+        self.sync_generation += 1;
+
+        if let Some(config_path) = &self.config_path {
+            if let Err(error) = BraidConfig::apply_node_meta(
+                config_path,
+                &target_name,
+                note.as_deref(),
+                &tags,
+                signed.updated_ms,
+            ) {
+                tracing::warn!(node = %target_name, %error, "failed to persist synced node metadata");
+            }
+        }
+        self.broadcast_control(Some(sender), &ControlMessage::MetaUpdate(signed))
+            .await;
+    }
+
+    async fn apply_incoming_peer(&mut self, sender: &str, signed: SignedPeer, now: Instant) {
+        let Ok((peer_key, signer_key)) = signed.verify() else {
+            tracing::warn!(
+                peer = sender,
+                "rejected peer announcement with bad signature"
+            );
+            return;
+        };
+        let signer_bytes = signer_key.to_bytes();
+        let local_bytes = self.identity.public_key().to_bytes();
+        // Only trust peer introductions signed by an already-authenticated peer.
+        if signer_bytes != local_bytes && !self.public_peers.contains_key(&signer_bytes) {
+            tracing::debug!(
+                peer = sender,
+                "ignored peer announcement from untrusted signer"
+            );
+            return;
+        }
+        let peer_bytes = peer_key.to_bytes();
+        if peer_bytes == local_bytes {
+            return;
+        }
+        if !valid_node_name(&signed.name)
+            || signed.name.eq_ignore_ascii_case(&self.config.node)
+            || signed.ip == self.config.overlay.ip
+            || !self.config.overlay.cidr.contains(&signed.ip)
+        {
+            return;
+        }
+
+        let mut changed = false;
+        if let Some(existing_name) = self.public_peers.get(&peer_bytes).cloned() {
+            // Known peer by pubkey: merge any newly discovered endpoints & newer metadata.
+            for &addr in &signed.static_direct {
+                if self.attach_peer_endpoint(&existing_name, DriverKind::Direct, addr, now) {
+                    changed = true;
+                }
+                if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                    if !cfg.static_direct.contains(&addr) {
+                        cfg.static_direct.push(addr);
+                    }
+                }
+            }
+            for (&driver, addrs) in &signed.underlay {
+                for &addr in addrs {
+                    if self.attach_peer_endpoint(&existing_name, driver, addr, now) {
+                        changed = true;
+                    }
+                    if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                        let list = cfg.underlay.entry(driver).or_default();
+                        if !list.contains(&addr) {
+                            list.push(addr);
+                        }
+                    }
+                }
+            }
+            if self.config.mesh.sync_metadata {
+                let current_ms = self
+                    .config
+                    .peers
+                    .get(&existing_name)
+                    .map(|p| p.meta_updated_ms)
+                    .unwrap_or(0);
+                let current_signer = self.meta_signers.get(&peer_bytes);
+                if signed.updated_ms > 0
+                    && is_meta_newer(signed.updated_ms, &signer_bytes, current_ms, current_signer)
+                    && (!signed.note.is_empty() || !signed.tags.is_empty())
+                {
+                    if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                        cfg.note = signed.note_option();
+                        cfg.tags = signed.tags.clone();
+                        cfg.meta_updated_ms = signed.updated_ms;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Some(config_path) = &self.config_path {
+                    if let Err(error) = BraidConfig::upsert_synced_peer(config_path, &signed) {
+                        tracing::warn!(peer = %existing_name, %error, "failed to persist synced peer update");
+                    }
+                }
+                self.peer_announces.insert(peer_bytes, signed.clone());
+                self.sync_generation += 1;
+                self.broadcast_control(Some(sender), &ControlMessage::PeerAnnounce(signed))
+                    .await;
+            }
+            return;
+        }
+
+        // Brand-new peer: enforce bounds and conflict checks.
+        if self.peers.len() >= MAX_SYNCED_PEERS
+            || self.peers.contains_key(&signed.name)
+            || self.overlay_peers.contains_key(&signed.ip)
+        {
+            tracing::warn!(
+                peer = sender,
+                announced = %signed.name,
+                ip = %signed.ip,
+                "rejected conflicting or excess synced peer"
+            );
+            return;
+        }
+
+        let peer_cfg = PeerConfig {
+            ip: signed.ip,
+            pubkey: peer_key,
+            static_direct: signed.static_direct.clone(),
+            underlay: signed.underlay.clone(),
+            note: signed.note_option(),
+            tags: signed.tags.clone(),
+            meta_updated_ms: signed.updated_ms,
+        };
+        if let Some(config_path) = &self.config_path {
+            if let Err(error) = BraidConfig::upsert_synced_peer(config_path, &signed) {
+                tracing::warn!(announced = %signed.name, %error, "failed to persist newly synced peer");
+            }
+        }
+        self.config
+            .peers
+            .insert(signed.name.clone(), peer_cfg.clone());
+        self.register_peer_runtime(signed.name.clone(), &peer_cfg, now);
+        self.peer_announces.insert(peer_bytes, signed.clone());
+        self.sync_generation += 1;
+        tracing::info!(
+            introducer = sender,
+            new_peer = %signed.name,
+            ip = %signed.ip,
+            "hot-added peer via encrypted mesh sync"
+        );
+        self.broadcast_control(Some(sender), &ControlMessage::PeerAnnounce(signed))
+            .await;
     }
 
     async fn command(&mut self, command: Command) {
@@ -776,10 +1564,25 @@ impl EngineActor {
                     .peers
                     .iter()
                     .map(|(name, peer)| {
+                        let cfg = self.config.peers.get(name);
                         (
                             name.clone(),
                             PeerStatus {
                                 ip: peer.ip,
+                                note: cfg.and_then(|c| c.note.clone()),
+                                tags: cfg.map(|c| c.tags.clone()).unwrap_or_default(),
+                                meta_updated_ms: cfg.map(|c| c.meta_updated_ms).unwrap_or(0),
+                                can_exit: peer.exit_cap.as_ref().is_some_and(|cap| cap.advertise),
+                                exit_proxy_port: peer
+                                    .exit_cap
+                                    .as_ref()
+                                    .map_or_else(default_exit_proxy_port, |cap| {
+                                        cap.exit_proxy_port
+                                    }),
+                                exit_cap_updated_ms: peer
+                                    .exit_cap
+                                    .as_ref()
+                                    .map_or(0, |cap| cap.updated_ms),
                                 session_ids: peer.crypto.session_ids(),
                                 links: self.router.links(name),
                             },
@@ -789,8 +1592,16 @@ impl EngineActor {
                 let _ = reply.send(EngineStatus {
                     node: self.config.node.clone(),
                     overlay_ip: self.config.overlay.ip,
+                    exit_node: self.exit_status(),
+                    note: self.config.note.clone(),
+                    tags: self.config.tags.clone(),
+                    meta_updated_ms: self.config.meta_updated_ms,
                     peers,
                 });
+            }
+            Command::UpdateExitNode(cfg, reply) => {
+                let result = self.update_exit_node(cfg).await;
+                let _ = reply.send(result);
             }
             Command::Events(limit, reply) => {
                 let _ = reply.send(self.router.events(limit));
@@ -818,7 +1629,230 @@ impl EngineActor {
                 let _ = reply.send(components);
             }
             Command::Ping(name, reply) => self.start_ping(name, reply, Instant::now()).await,
+            Command::UpdateNodeMeta {
+                name,
+                note,
+                tags,
+                reply,
+            } => {
+                let result = self.handle_local_meta_update(name, note, tags).await;
+                let _ = reply.send(result);
+            }
+            Command::HotAddPeer { name, peer, reply } => {
+                let result = self
+                    .handle_local_hot_add_peer(name, *peer, Instant::now())
+                    .await;
+                let _ = reply.send(result);
+            }
         }
+    }
+
+    fn exit_status(&self) -> ExitNodeStatus {
+        ExitNodeStatus {
+            config: self.config.exit_node.clone(),
+            os_route_active: self.exit_routes.os_route_active,
+            os_route_error: self.exit_routes.os_route_error.clone(),
+            proxy_active: self.exit_proxies.server.is_some()
+                || self
+                    .exit_proxies
+                    .forwarder
+                    .as_ref()
+                    .is_some_and(|f| f.target.borrow().is_some()),
+            proxy_error: self.exit_proxies.error.clone(),
+        }
+    }
+
+    fn exit_proxy_target(&self) -> Option<SocketAddr> {
+        let peer = self.peers.get(self.config.exit_node.use_node.as_ref()?)?;
+        let cap = peer.exit_cap.as_ref()?;
+        cap.advertise
+            .then(|| SocketAddr::from((peer.ip, cap.exit_proxy_port)))
+    }
+
+    fn update_proxy_target(&self) {
+        if let Some(forwarder) = &self.exit_proxies.forwarder {
+            forwarder.target.send_replace(self.exit_proxy_target());
+        }
+    }
+
+    async fn reconcile_exit_proxies(&mut self) {
+        let cfg = &self.config.exit_node;
+        let server = cfg
+            .advertise
+            .then(|| SocketAddr::from((self.config.overlay.ip, cfg.exit_proxy_port)));
+        let listen = cfg.use_node.as_ref().and(cfg.local_proxy_listen);
+        let target = self.exit_proxy_target();
+        let result = self
+            .exit_proxies
+            .reconcile(server, self.config.overlay.cidr, listen, target)
+            .await;
+        let error = result.err().map(|e| format!("{e:#}"));
+        if error != self.exit_proxies.error {
+            if let Some(message) = error.as_deref() {
+                tracing::warn!(%message, "exit proxy unavailable");
+            }
+            self.exit_proxies.error = error;
+        }
+    }
+
+    async fn reconcile_exit_node(&mut self) {
+        self.exit_routes.reconcile(
+            &self.config.exit_node,
+            self.config.overlay.cidr,
+            &self.direct_ips,
+        );
+        self.reconcile_exit_proxies().await;
+    }
+
+    async fn update_exit_node(&mut self, cfg: ExitNodeConfig) -> Result<ExitNodeStatus> {
+        cfg.validate(&self.config)?;
+        let changed = cfg.advertise != self.local_exit_cap.advertise
+            || cfg.exit_proxy_port != self.local_exit_cap.exit_proxy_port;
+        if changed {
+            self.local_exit_cap = SignedExitCap::sign(
+                &self.identity,
+                cfg.advertise,
+                cfg.exit_proxy_port,
+                unix_time_ms().max(self.local_exit_cap.updated_ms.saturating_add(1)),
+            )?;
+        }
+        self.config.exit_node = cfg;
+        self.reconcile_exit_node().await;
+        if changed {
+            self.sync_generation += 1;
+            self.broadcast_control(None, &ControlMessage::ExitCap(self.local_exit_cap.clone()))
+                .await;
+        }
+        Ok(self.exit_status())
+    }
+
+    async fn handle_local_meta_update(
+        &mut self,
+        name: String,
+        note: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<NodeMetaSnapshot> {
+        let (clean_note, clean_tags) = normalize_meta(note.as_deref(), &tags)?;
+        let (target_key, prev_ms) = if name == self.config.node {
+            (self.identity.public_key(), self.config.meta_updated_ms)
+        } else {
+            let peer = self
+                .config
+                .peers
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("unknown node {name}"))?;
+            (peer.pubkey, peer.meta_updated_ms)
+        };
+        let updated_ms = unix_time_ms().max(prev_ms.saturating_add(1));
+        let signed = SignedMeta::sign(
+            &self.identity,
+            target_key,
+            clean_note.as_deref(),
+            &clean_tags,
+            updated_ms,
+        )?;
+        if let Some(config_path) = &self.config_path {
+            BraidConfig::apply_node_meta(
+                config_path,
+                &name,
+                clean_note.as_deref(),
+                &clean_tags,
+                updated_ms,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        if name == self.config.node {
+            self.config.note = clean_note.clone();
+            self.config.tags = clean_tags.clone();
+            self.config.meta_updated_ms = updated_ms;
+        } else if let Some(peer) = self.config.peers.get_mut(&name) {
+            peer.note = clean_note.clone();
+            peer.tags = clean_tags.clone();
+            peer.meta_updated_ms = updated_ms;
+        }
+        let target_bytes = target_key.to_bytes();
+        self.meta_records.insert(target_bytes, signed.clone());
+        self.meta_signers
+            .insert(target_bytes, self.identity.public_key().to_bytes());
+        self.sync_generation += 1;
+
+        if self.config.mesh.sync_metadata {
+            self.broadcast_control(None, &ControlMessage::MetaUpdate(signed))
+                .await;
+        }
+        let _ = format_public_key(&target_key);
+        Ok(NodeMetaSnapshot {
+            node: name,
+            note: clean_note,
+            tags: clean_tags,
+            meta_updated_ms: updated_ms,
+        })
+    }
+
+    async fn handle_local_hot_add_peer(
+        &mut self,
+        name: String,
+        peer: PeerConfig,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(
+            valid_node_name(&name) && !name.eq_ignore_ascii_case(&self.config.node),
+            "invalid node name {name:?}"
+        );
+        ensure!(
+            self.config.overlay.cidr.contains(&peer.ip) && peer.ip != self.config.overlay.ip,
+            "peer overlay IP {} is invalid for {}",
+            peer.ip,
+            self.config.overlay.cidr
+        );
+        ensure!(
+            peer.pubkey != self.identity.public_key(),
+            "peer shares the local node's public key"
+        );
+        let pbytes = peer.pubkey.to_bytes();
+        if let Some(existing_name) = self.public_peers.get(&pbytes).cloned() {
+            // Already known: merge any newly added static endpoints.
+            for &addr in &peer.static_direct {
+                self.attach_peer_endpoint(&existing_name, DriverKind::Direct, addr, now);
+                if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                    if !cfg.static_direct.contains(&addr) {
+                        cfg.static_direct.push(addr);
+                    }
+                }
+            }
+            for (&driver, addrs) in &peer.underlay {
+                for &addr in addrs {
+                    self.attach_peer_endpoint(&existing_name, driver, addr, now);
+                    if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                        let list = cfg.underlay.entry(driver).or_default();
+                        if !list.contains(&addr) {
+                            list.push(addr);
+                        }
+                    }
+                }
+            }
+        } else {
+            ensure!(
+                !self.peers.contains_key(&name),
+                "a different node named {name:?} already exists"
+            );
+            ensure!(
+                !self.overlay_peers.contains_key(&peer.ip),
+                "overlay IP {} is already assigned",
+                peer.ip
+            );
+            self.config.peers.insert(name.clone(), peer.clone());
+            self.register_peer_runtime(name.clone(), &peer, now);
+        }
+        if let Some(announce) = self.build_signed_peer(&name) {
+            self.peer_announces.insert(pbytes, announce.clone());
+            self.sync_generation += 1;
+            if self.config.mesh.sync_peers {
+                self.broadcast_control(Some(&name), &ControlMessage::PeerAnnounce(announce))
+                    .await;
+            }
+        }
+        Ok(())
     }
 
     async fn start_ping(
@@ -916,6 +1950,23 @@ impl EngineActor {
             }
         }
     }
+}
+
+fn default_exit_proxy_port() -> u16 {
+    DEFAULT_EXIT_PROXY_PORT
+}
+
+fn is_private_lan(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || (a == 100 && (64..=127).contains(&b))
+}
+
+fn valid_exit_destination(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_link_local()
 }
 
 fn remote_path(peers: &BTreeMap<String, Peer>, peer: &str, link: &str) -> Path {

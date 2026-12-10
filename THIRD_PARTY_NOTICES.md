@@ -92,3 +92,14 @@ Anything reported as `UNKNOWN` needs a manual look before a public binary releas
 
 Using Braid privately imposes nothing: no distribution means no notice obligations. These
 terms matter when you hand someone a binary or a bundle from `bundle/build.sh`.
+
+## Embedded WebUI
+
+| Component | Pinned version | License |
+| --- | --- | --- |
+| `@ui-sdk/react`, `@ui-sdk/core` | `0.1.0-beta.24` | [Apache-2.0](webui/licenses/ui-sdk.txt) |
+| React, React DOM | `19.1.0` | [MIT](webui/licenses/react.txt) |
+
+The WebUI bundles these libraries into the HTML embedded in `braid`. The
+upstream library sources are used unmodified. Include the linked license texts
+with binary redistributions.
