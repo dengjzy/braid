@@ -7,7 +7,7 @@ use crate::config::{
     BraidConfig, DriverEdit, DriverKind, DriversConfig, EditError, ExitNodeConfig, ExitNodeEdit,
     LazyConfig, MeshConfig, OverlayEdit, PeerEdit, RoutingEdit,
 };
-use crate::engine::EngineHandle;
+use crate::engine::{ComponentStatus, EngineHandle};
 use crate::identity::Identity;
 use crate::ticket::{self, Ticket};
 use anyhow::{Context, Result};
@@ -96,6 +96,13 @@ struct SettingsView {
     routing: RoutingView,
     lazy: LazyConfig,
     paths: PathsView,
+}
+
+#[derive(Serialize)]
+struct ComponentView<'a> {
+    #[serde(flatten)]
+    status: &'a ComponentStatus,
+    residency: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -542,8 +549,31 @@ async fn api(
     panel: &Panel,
 ) -> ApiResult<Value> {
     match (method, path) {
-        ("GET", "/api/status") => Ok(serde_json::to_value(engine.status().await?)?),
-        ("GET", "/api/components") => Ok(serde_json::to_value(engine.components().await?)?),
+        ("GET", "/api/status") => {
+            let mut status = serde_json::to_value(engine.status().await?)?;
+            if let Some(peers) = status["peers"].as_object_mut() {
+                let links = peers
+                    .values_mut()
+                    .filter_map(|peer| peer["links"].as_array_mut());
+                for link in links.flatten() {
+                    if link["state"] == "sleeping" {
+                        link["state"] = json!("asleep");
+                    }
+                }
+            }
+            Ok(status)
+        }
+        ("GET", "/api/components") => {
+            let components = engine.components().await?;
+            let views: Vec<_> = components
+                .iter()
+                .map(|status| ComponentView {
+                    status,
+                    residency: &status.pinned_by,
+                })
+                .collect();
+            Ok(serde_json::to_value(views)?)
+        }
         ("GET", "/api/events") => events(engine, query).await,
         ("GET", "/api/config") => config_view(panel, engine).await,
         ("GET", "/api/invite") => invite(panel),

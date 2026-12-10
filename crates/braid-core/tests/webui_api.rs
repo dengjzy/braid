@@ -37,6 +37,10 @@ impl Panel {
 }
 
 async fn start_panel() -> Panel {
+    start_panel_with_lazy(false).await
+}
+
+async fn start_panel_with_lazy(lazy_enabled: bool) -> Panel {
     // The panel treats a service manager's environment as "supervised"; keep tests unmanaged.
     std::env::remove_var("INVOCATION_ID");
     std::env::remove_var("XPC_SERVICE_NAME");
@@ -46,6 +50,16 @@ async fn start_panel() -> Panel {
     identity.write(base.path().join("identity.key")).unwrap();
     let peer = Identity::from_seed([7; 32]);
     let config_path = base.path().join("braid.yaml");
+    let lazy = if lazy_enabled {
+        "lazy: {mode: asymmetric, idle_peer_k: 0, probe_strategy: off, go_mem_diet: true}\n"
+    } else {
+        ""
+    };
+    let underlay = if lazy_enabled {
+        "    underlay:\n      tailscale: [\"127.0.0.1:7733\"]\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &config_path,
         format!(
@@ -58,16 +72,16 @@ drivers:
     enabled: true
     listen: "127.0.0.1:0"
   tailscale:
-    enabled: false
+    enabled: {lazy_enabled}
     listen_port: 7733
   zerotier:
     enabled: false
-peers:
+{lazy}peers:
   nas:
     ip: 10.173.0.10
     pubkey: "{}"
     static_direct: ["127.0.0.1:9"]
-"#,
+{underlay}"#,
             peer.public_key_string()
         ),
     )
@@ -75,10 +89,8 @@ peers:
 
     let config = BraidConfig::load(&config_path).unwrap();
     let (device, port) = ChannelPacketDevice::new(config.overlay.mtu, 16);
-    let options = EngineOptions {
-        config_path: Some(config_path.clone()),
-        ..Default::default()
-    };
+    let mut options = EngineOptions::from_config(&config, base.path()).unwrap();
+    options.config_path = Some(config_path.clone());
     let engine = BraidEngine::start(config.clone(), identity, Arc::new(device), options)
         .await
         .unwrap();
@@ -731,4 +743,35 @@ async fn status_and_components_still_answer() {
     let components = components.json();
     assert_eq!(components.as_array().unwrap().len(), 1);
     assert_eq!(components[0]["driver"], "direct");
+}
+
+#[tokio::test]
+async fn lazy_channels_report_asleep_links_and_component_residency() {
+    let panel = start_panel_with_lazy(true).await;
+
+    let status = get(&panel, "/api/status").await.json();
+    assert_eq!(status["lazy"]["mode"], "asymmetric");
+    let links = status["peers"]["nas"]["links"].as_array().unwrap();
+    let tailscale_link = links
+        .iter()
+        .find(|link| link["id"] == "tailscale/127.0.0.1:7733")
+        .unwrap();
+    assert_eq!(tailscale_link["state"], "asleep");
+
+    let components = get(&panel, "/api/components").await.json();
+    let tailscale = components
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|component| component["driver"] == "tailscale")
+        .unwrap();
+    assert_eq!(tailscale["state"], "sleeping");
+    assert_eq!(tailscale["residency"], json!([]));
+    assert!(tailscale["rss_bytes"].is_null());
+
+    let config = get(&panel, "/api/config").await.json();
+    assert_eq!(config["lazy"]["mode"], "asymmetric");
+    assert_eq!(config["lazy"]["top_k"], 2);
+    assert_eq!(config["lazy"]["idle_peer_k"], 0);
+    assert_eq!(config["lazy"]["go_mem_diet"], true);
 }

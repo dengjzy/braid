@@ -2,14 +2,19 @@
 //! and record each successful mutation so a partial setup can also be undone.
 use crate::config::{ExitMode, ExitNodeConfig};
 use crate::transport::DirectTransport;
-use anyhow::{ensure, Context, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{ensure, Result};
 use ipnet::Ipv4Net;
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::Write;
 use std::net::Ipv4Addr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const LAN_NETS: [&str; 4] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -39,6 +44,7 @@ pub struct ExitRouteManager {
     #[cfg(target_os = "macos")]
     direct: Option<Arc<DirectTransport>>,
     installed: Option<Routes>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     undo: Vec<Undo>,
     pub os_route_active: bool,
     pub os_route_error: Option<String>,
@@ -51,6 +57,7 @@ impl ExitRouteManager {
             #[cfg(target_os = "macos")]
             direct: _direct,
             installed: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             undo: Vec::new(),
             os_route_active: false,
             os_route_error: None,
@@ -134,9 +141,12 @@ impl ExitRouteManager {
         self.installed = None;
         self.os_route_active = false;
         self.os_route_error = None;
-        self.rollback_to(0)
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.rollback_to(0)?;
+        Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn rollback_to(&mut self, checkpoint: usize) -> Result<()> {
         let mut pending = Vec::new();
         let mut errors = Vec::new();
@@ -157,6 +167,7 @@ impl ExitRouteManager {
         anyhow::bail!("exit routing is unsupported on this platform");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_and_undo(&mut self, program: &'static str, args: &[&str], undo: &[&str]) -> Result<()> {
         run(program, args, None)?;
         self.undo.push(Undo::command(program, undo));
@@ -189,6 +200,7 @@ fn valid_interface(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum Undo {
     Command(&'static str, Vec<String>),
     #[cfg(target_os = "linux")]
@@ -197,6 +209,7 @@ enum Undo {
     Unbind(Arc<DirectTransport>),
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Undo {
     fn command(program: &'static str, args: &[&str]) -> Self {
         Self::Command(program, args.iter().map(|s| s.to_string()).collect())
@@ -222,6 +235,7 @@ impl Undo {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, thiserror::Error)]
 #[error("{program} {args} failed ({status}): {output}")]
 struct CommandFailure {
@@ -231,6 +245,7 @@ struct CommandFailure {
     output: String,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn already_absent(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CommandFailure>().is_some_and(|f| {
         matches!(f.program.as_str(), "ip" | "nft" | "route")
@@ -245,6 +260,7 @@ fn already_absent(error: &anyhow::Error) -> bool {
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(program: &str, args: &[&str], input: Option<&str>) -> Result<String> {
     let mut child = Command::new(program)
         .args(args)
@@ -718,8 +734,25 @@ mod tests {
             manager.reconcile_macos_interface(&config, overlay, &peers);
             assert!(!manager.os_route_active);
             assert!(manager.os_route_error.is_none());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(manager.undo.is_empty());
         }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn tun_exit_routes_report_unsupported_platform() {
+        let mut manager = ExitRouteManager::new(Some("braid0".into()), None);
+        let config = ExitNodeConfig {
+            use_node: Some("ubuntu".into()),
+            ..Default::default()
+        };
+        manager.reconcile(&config, "10.173.0.0/24".parse().unwrap(), &BTreeSet::new());
+        assert!(!manager.os_route_active);
+        assert_eq!(
+            manager.os_route_error.as_deref(),
+            Some("exit routing is unsupported on this platform")
+        );
     }
 
     #[test]
