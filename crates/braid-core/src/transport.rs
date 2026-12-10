@@ -133,9 +133,10 @@ mod sidecar {
         Request, Response, StartParams, StartResult, StatusResult, StopResult,
     };
     use rand::{rngs::OsRng, RngCore};
-    use serde::{de::DeserializeOwned, Serialize};
+    use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -157,6 +158,7 @@ mod sidecar {
     const MIN_RESTART_DELAY: Duration = Duration::from_secs(1);
     const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
 
+    #[derive(Clone)]
     pub struct SidecarOptions {
         pub binary: PathBuf,
         pub sha256: Option<String>,
@@ -165,9 +167,10 @@ mod sidecar {
         pub state_dir: PathBuf,
         pub listen_port: u16,
         pub driver_config: Map<String, Value>,
+        pub env: BTreeMap<String, String>,
     }
 
-    #[derive(Clone, Debug, Default, Serialize)]
+    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
     pub struct SidecarSnapshot {
         pub pid: Option<u32>,
         pub start: Option<StartResult>,
@@ -396,13 +399,8 @@ mod sidecar {
                     state: &self.state,
                     notices: &self.notices,
                 };
-                let launched = tokio::select! {
-                    biased;
-                    _ = self.stop.changed() => break,
-                    result = launch.run() => result,
-                };
-                let error = match launched {
-                    Ok((mut child, mut control)) => {
+                let error = match launch.run(&mut self.stop).await {
+                    Ok(Some((mut child, mut control))) => {
                         let running_since = Instant::now();
                         match self.serve(&mut child, &mut control).await {
                             Ok(()) => {
@@ -421,6 +419,7 @@ mod sidecar {
                             }
                         }
                     }
+                    Ok(None) => break,
                     Err(err) => err,
                 };
                 let message = format!("{error:#}");
@@ -507,17 +506,28 @@ mod sidecar {
     }
 
     impl Launch<'_> {
-        async fn run(self) -> Result<(Child, ControlConnection)> {
-            let binary = if let Some(expected) = &self.options.sha256 {
+        async fn binary(&self) -> Result<PathBuf> {
+            if let Some(expected) = &self.options.sha256 {
                 let binary = tokio::fs::canonicalize(&self.options.binary)
                     .await
                     .with_context(|| {
                         format!("resolving sidecar {}", self.options.binary.display())
                     })?;
                 verify_sha256(&binary, expected).await?;
-                binary
+                Ok(binary)
             } else {
-                self.options.binary.clone()
+                Ok(self.options.binary.clone())
+            }
+        }
+
+        async fn run(
+            self,
+            stop: &mut watch::Receiver<bool>,
+        ) -> Result<Option<(Child, ControlConnection)>> {
+            let binary = tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(None),
+                binary = self.binary() => binary?,
             };
             // Discard connections queued by a previous child before accepting a new one.
             loop {
@@ -529,13 +539,36 @@ mod sidecar {
             }
             let mut child = Command::new(&binary)
                 .arg("--control-sock")
-                .arg(self.control_path)
+                .arg(&self.control_path)
+                .envs(&self.options.env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
                 .with_context(|| format!("launching sidecar {}", binary.display()))?;
             self.state.send_modify(|state| state.info.pid = child.id());
+            let control = tokio::select! {
+                biased;
+                _ = stop.changed() => None,
+                result = self.start(&mut child) => Some(result),
+            };
+            match control {
+                Some(Ok(control)) => Ok(Some((child, control))),
+                Some(Err(error)) => {
+                    let _ = child.kill().await;
+                    Err(error)
+                }
+                None => {
+                    child
+                        .kill()
+                        .await
+                        .context("stopping sidecar during startup")?;
+                    Ok(None)
+                }
+            }
+        }
+
+        async fn start(&self, child: &mut Child) -> Result<ControlConnection> {
             let stream = tokio::select! {
                 result = timeout(CONNECT_TIMEOUT, self.listener.accept()) => {
                     result.context("sidecar did not connect to the control socket")??.0
@@ -576,7 +609,7 @@ mod sidecar {
                 state.info.last_error = None;
                 state.info.key_expiry = None;
             });
-            Ok((child, control))
+            Ok(control)
         }
     }
 

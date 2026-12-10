@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use braid_core::admin::{self, AdminServer, PingResult};
 use braid_core::config::BraidConfig;
-use braid_core::engine::{BraidEngine, EngineOptions, EngineStatus, PingRound};
+use braid_core::engine::{BraidEngine, ComponentStatus, EngineOptions, EngineStatus, PingRound};
 use braid_core::hosts::HostsSync;
 use braid_core::identity::Identity;
-use braid_core::link_router::RouterEvent;
+use braid_core::lazy::DriverLifecycle;
+use braid_core::link_router::{LinkState, RouterEvent};
 use braid_core::ticket::{self, Ticket};
 use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
 use braid_core::webui::WebUi;
@@ -80,6 +81,26 @@ enum Command {
         #[arg(long)]
         admin_sock: Option<PathBuf>,
     },
+    /// Re-elect the resident sidecar drivers.
+    Probe {
+        /// Probe all configured sidecars (the default).
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Wake a sidecar and hold it awake.
+    Wake {
+        driver: String,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Release a manual wake hold and request that a sidecar sleep.
+    Sleep {
+        driver: String,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
     /// Show recent routing events.
     Events {
         #[arg(long, default_value_t = 50)]
@@ -91,6 +112,8 @@ enum Command {
     Components {
         #[arg(long)]
         admin_sock: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Print a ticket another node consumes to add this node.
     Invite {
@@ -187,6 +210,21 @@ async fn main() -> Result<()> {
                 admin::call(&path, "ping", json!({ "peer": peer, "count": count })).await?;
             print_ping(&result.peer, &result.rounds);
         }
+        Command::Probe { admin_sock, .. } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "probe_all", json!({})).await?;
+            println!("Requested sidecar re-election.");
+        }
+        Command::Wake { driver, admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "wake", json!({ "driver": driver })).await?;
+            println!("Wake requested for {driver}.");
+        }
+        Command::Sleep { driver, admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "sleep", json!({ "driver": driver })).await?;
+            println!("Sleep requested for {driver}.");
+        }
         Command::Events { limit, admin_sock } => {
             let path = admin_sock.unwrap_or_else(admin::default_socket_path);
             let events: Vec<RouterEvent> =
@@ -238,10 +276,14 @@ async fn main() -> Result<()> {
             service::uninstall()?;
             println!("Service removed. Configuration, state and keys are untouched.");
         }
-        Command::Components { admin_sock } => {
+        Command::Components { admin_sock, json } => {
             let path = admin_sock.unwrap_or_else(admin::default_socket_path);
             let components: Value = admin::call(&path, "components", json!({})).await?;
-            println!("{}", serde_json::to_string_pretty(&components)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&components)?);
+            } else {
+                print_components(&serde_json::from_value::<Vec<ComponentStatus>>(components)?);
+            }
         }
     }
     Ok(())
@@ -423,7 +465,10 @@ fn print_status(status: &EngineStatus) {
             println!("{name:<18} —");
         }
         for link in &peer.links {
-            let state = format!("{:?}", link.state);
+            let state = match link.state {
+                LinkState::Sleeping => "asleep".into(),
+                state => format!("{state:?}"),
+            };
             let route = if link.primary {
                 "primary"
             } else if link.backup {
@@ -446,6 +491,47 @@ fn print_status(status: &EngineStatus) {
                 link.id,
                 link.loss_rate * 100.0
             );
+        }
+    }
+}
+
+fn print_components(components: &[ComponentStatus]) {
+    println!(
+        "{:<12} {:<10} {:>7} {:>12}  Residency",
+        "Driver", "State", "PID", "RSS"
+    );
+    for component in components {
+        let state = match component.state {
+            DriverLifecycle::Disabled => "disabled",
+            DriverLifecycle::Sleeping => "asleep",
+            DriverLifecycle::Starting => "starting",
+            DriverLifecycle::Running => "running",
+            DriverLifecycle::Stopping => "stopping",
+        };
+        let pid = component
+            .sidecar
+            .as_ref()
+            .and_then(|sidecar| sidecar.pid)
+            .map_or_else(|| "—".into(), |pid| pid.to_string());
+        let rss = component.rss_bytes.map_or_else(
+            || "—".into(),
+            |bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+        );
+        let reasons = if component.pinned_by.is_empty() {
+            "—".into()
+        } else {
+            component.pinned_by.join(", ")
+        };
+        println!(
+            "{:<12} {state:<10} {pid:>7} {rss:>12}  {reasons}",
+            component.driver.as_str()
+        );
+        if let Some(error) = component
+            .sidecar
+            .as_ref()
+            .and_then(|sidecar| sidecar.last_error.as_deref())
+        {
+            println!("  {error}");
         }
     }
 }

@@ -176,10 +176,7 @@ async fn multi_hop_encrypted_metadata_syncs_and_persists_across_all_nodes() {
         node_b.config().peers["alpha"].note.as_deref(),
         Some("办公室主力机")
     );
-    assert_eq!(
-        node_c.config().peers["alpha"].tags,
-        vec!["工作", "主力"]
-    );
+    assert_eq!(node_c.config().peers["alpha"].tags, vec!["工作", "主力"]);
     assert_eq!(node_c.config().note.as_deref(), Some("客厅小主机"));
 
     node_a.engine.shutdown().await.unwrap();
@@ -278,12 +275,18 @@ async fn joining_new_node_propagates_to_existing_mesh_and_establishes_direct_tun
     // Verify persisted to both mac's and nas's braid.yaml!
     let cfg_b = node_b.config();
     assert!(cfg_b.peers.contains_key("nas"));
-    assert_eq!(cfg_b.peers["nas"].ip, "10.173.0.40".parse::<Ipv4Addr>().unwrap());
+    assert_eq!(
+        cfg_b.peers["nas"].ip,
+        "10.173.0.40".parse::<Ipv4Addr>().unwrap()
+    );
     assert_eq!(cfg_b.peers["nas"].note.as_deref(), Some("群晖 NAS"));
 
     let cfg_c = node_c.config();
     assert!(cfg_c.peers.contains_key("mac"));
-    assert_eq!(cfg_c.peers["mac"].ip, "10.173.0.10".parse::<Ipv4Addr>().unwrap());
+    assert_eq!(
+        cfg_c.peers["mac"].ip,
+        "10.173.0.10".parse::<Ipv4Addr>().unwrap()
+    );
     assert_eq!(cfg_c.peers["mac"].note.as_deref(), Some("随身 MacBook"));
 
     node_a.engine.shutdown().await.unwrap();

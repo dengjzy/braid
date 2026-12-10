@@ -1,5 +1,6 @@
 //! Local JSON-RPC administration over a Unix domain socket.
 
+use crate::config::DriverKind;
 use crate::engine::{EngineHandle, PingRound};
 use crate::transport::read_ndjson_line;
 use anyhow::{bail, ensure, Context, Result};
@@ -202,6 +203,26 @@ async fn dispatch(engine: &EngineHandle, request: AdminRequest) -> Response {
     let result = match request.method.as_str() {
         "status" => engine.status().await.and_then(encode_value),
         "components" => engine.components().await.and_then(encode_value),
+        "probe_all" => {
+            if parameters::<EmptyParams>(params).is_err() {
+                return rpc_error(id, -32602, "expected no probe parameters");
+            }
+            engine
+                .trigger_probe_all()
+                .await
+                .map(|()| json!({ "ok": true }))
+        }
+        "wake" | "sleep" => {
+            let Ok(params) = parameters::<DriverParams>(params) else {
+                return rpc_error(id, -32602, "expected a driver name");
+            };
+            let result = if request.method == "wake" {
+                engine.wake_driver(params.driver).await
+            } else {
+                engine.sleep_driver(params.driver).await
+            };
+            result.map(|()| json!({ "ok": true }))
+        }
         "events" => {
             let Ok(params) = parameters::<EventsParams>(params) else {
                 return rpc_error(id, -32602, "invalid events parameters");
@@ -241,6 +262,16 @@ async fn dispatch(engine: &EngineHandle, request: AdminRequest) -> Response {
         Ok(value) => Response::success(id, value),
         Err(error) => rpc_error(id, -32000, error.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriverParams {
+    driver: DriverKind,
 }
 
 #[derive(Deserialize)]

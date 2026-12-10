@@ -1,14 +1,17 @@
 //! Coordinates packet I/O, authenticated peer sessions, and per-link routing.
 
 use crate::config::{
-    valid_node_name, BraidConfig, DriverKind, ExitMode, ExitNodeConfig, PeerConfig,
+    valid_node_name, BraidConfig, DriverKind, ExitMode, ExitNodeConfig, LazyMode, PeerConfig,
     DEFAULT_EXIT_PROXY_PORT,
 };
 use crate::crypto::{unix_time_ms, PeerCrypto};
 use crate::exit_node::ExitRouteManager;
 use crate::exit_proxy::{ExitProxyServer, LocalExitForwarder};
 use crate::identity::{format_public_key, Identity};
-use crate::link_router::{LinkAction, LinkRouter, LinkStatus, RouterEvent};
+use crate::lazy::{
+    wake_window, DriverInput, DriverLifecycle, LazyController, LazySnapshot, PeerInput,
+};
+use crate::link_router::{LinkAction, LinkRouter, LinkState, LinkStatus, RouterEvent};
 use crate::sync::{
     is_meta_newer, normalize_meta, ControlMessage, SignedExitCap, SignedMeta, SignedPeer,
     MAX_SYNCED_PEERS,
@@ -16,11 +19,13 @@ use crate::sync::{
 use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot, SidecarSupervisor};
 use crate::tun::{clamp_packet_mss, PacketDevice};
 use anyhow::{ensure, Context, Result};
+use braid_proto::control::{ControlMessage as LazyControlMessage, CONTROL_VERSION};
 use braid_proto::ipc::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK};
 use braid_proto::packet::{classify_ipv4_packet, PacketClass};
 use braid_proto::rpc::{EventKind, NotificationMethod, PathKind, PeerEndpoint};
 use braid_proto::wire::{
-    glare_is_local_initiator, FrameType, HandshakeInit, HandshakeResp, ProbePayload,
+    glare_is_local_initiator, EncryptedHeader, FrameType, HandshakeInit, HandshakeResp,
+    ProbePayload, ENCRYPTED_HEADER_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,7 +34,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 /// A peer that roams (or whose kernel picks a different source address) may appear on
 /// addresses we never configured; keep the list bounded.
@@ -71,6 +76,7 @@ impl EngineOptions {
                     state_dir: base.join("state").join(driver.as_str()),
                     listen_port: sidecar.listen_port,
                     driver_config: config.drivers.driver_options(driver, base)?,
+                    env: config.lazy.sidecar_env(driver),
                 },
             );
         }
@@ -91,6 +97,8 @@ pub struct EngineStatus {
     #[serde(default)]
     pub exit_node: ExitNodeStatus,
     pub peers: BTreeMap<String, PeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<LazySnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -138,12 +146,22 @@ pub struct PingRound {
     pub fused_ms: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ComponentStatus {
     pub driver: DriverKind,
     pub binary: Option<PathBuf>,
     pub direct_addr: Option<SocketAddr>,
     pub sidecar: Option<SidecarSnapshot>,
+    #[serde(default = "running_state")]
+    pub state: DriverLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_by: Vec<String>,
+}
+
+fn running_state() -> DriverLifecycle {
+    DriverLifecycle::Running
 }
 
 #[derive(Clone)]
@@ -206,6 +224,18 @@ impl EngineHandle {
         .await?
     }
 
+    pub async fn trigger_probe_all(&self) -> Result<()> {
+        self.request(Command::ProbeAll).await?
+    }
+
+    pub async fn wake_driver(&self, driver: DriverKind) -> Result<()> {
+        self.request(|reply| Command::Wake(driver, reply)).await?
+    }
+
+    pub async fn sleep_driver(&self, driver: DriverKind) -> Result<()> {
+        self.request(|reply| Command::Sleep(driver, reply)).await?
+    }
+
     async fn request<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -219,7 +249,6 @@ impl EngineHandle {
 pub struct BraidEngine {
     handle: EngineHandle,
     direct_addr: Option<SocketAddr>,
-    sidecars: BTreeMap<DriverKind, Arc<SidecarSupervisor>>,
     tasks: Vec<JoinHandle<()>>,
     actor: Option<JoinHandle<Result<()>>>,
 }
@@ -229,7 +258,7 @@ impl BraidEngine {
         config: BraidConfig,
         identity: Identity,
         device: Arc<dyn PacketDevice>,
-        options: EngineOptions,
+        mut options: EngineOptions,
     ) -> Result<Self> {
         config.validate()?;
         ensure!(
@@ -263,18 +292,12 @@ impl BraidEngine {
             .map(|transport| transport.local_addr())
             .transpose()?;
 
-        let mut sidecars = BTreeMap::new();
-        let mut binaries = BTreeMap::new();
-        for (driver, sidecar_options) in options.sidecars {
+        for (&driver, sidecar_options) in &mut options.sidecars {
             ensure!(
                 driver != DriverKind::Direct,
                 "Direct uses its own UDP transport"
             );
-            binaries.insert(driver, sidecar_options.binary.clone());
-            let supervisor = SidecarSupervisor::spawn(sidecar_options)
-                .await
-                .with_context(|| format!("set up {driver} supervisor"))?;
-            sidecars.insert(driver, Arc::new(supervisor));
+            sidecar_options.env.extend(config.lazy.sidecar_env(driver));
         }
 
         let local_exit_cap = SignedExitCap::sign(
@@ -283,6 +306,13 @@ impl BraidEngine {
             config.exit_node.exit_proxy_port,
             unix_time_ms(),
         )?;
+        let started = Instant::now();
+        let lazy = LazyController::new(
+            config.lazy.clone(),
+            options.sidecars.keys().copied().collect(),
+            Vec::new(),
+            started,
+        );
         let mut actor = EngineActor {
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
             _device: device.clone(),
@@ -304,13 +334,20 @@ impl BraidEngine {
             public_peers: HashMap::new(),
             direct,
             direct_addr,
-            sidecars: sidecars.clone(),
-            binaries,
+            sidecar_options: options.sidecars,
+            sidecars: BTreeMap::new(),
+            next_generation: 0,
+            start_retry: BTreeMap::new(),
             sidecar_online: BTreeMap::new(),
             sidecar_endpoints: BTreeMap::new(),
             expiries: BTreeMap::new(),
+            lazy,
+            pinned_by: BTreeMap::new(),
+            probe_active: BTreeSet::new(),
+            wake_acks: BTreeMap::new(),
+            input_tx: input_tx.clone(),
             tun_tx,
-            started: Instant::now(),
+            started,
             pings: Vec::new(),
             next_ping_seq: ADMIN_PROBE_BIT,
             meta_records: HashMap::new(),
@@ -322,6 +359,15 @@ impl BraidEngine {
         };
         actor.configure_peers();
         actor.init_sync_records();
+        if actor.config.lazy.mode == LazyMode::Off {
+            let drivers: Vec<_> = actor.sidecar_options.keys().copied().collect();
+            for driver in drivers {
+                if let Err(error) = actor.start_sidecar(driver, started).await {
+                    let _ = actor.stop_sidecars().await;
+                    return Err(error);
+                }
+            }
+        }
         actor.reconcile_exit_node().await;
 
         let mut tasks = vec![
@@ -335,20 +381,6 @@ impl BraidEngine {
                 stop.clone(),
             )));
         }
-        for (&driver, supervisor) in &sidecars {
-            tasks.push(tokio::spawn(read_sidecar(
-                driver,
-                supervisor.clone(),
-                input_tx.clone(),
-                stop.clone(),
-            )));
-            tasks.push(tokio::spawn(poll_sidecar(
-                driver,
-                supervisor.clone(),
-                input_tx.clone(),
-                stop.clone(),
-            )));
-        }
         let actor = tokio::spawn(actor.run(input, commands, stop));
         Ok(Self {
             handle: EngineHandle {
@@ -356,7 +388,6 @@ impl BraidEngine {
                 shutdown,
             },
             direct_addr,
-            sidecars,
             tasks,
             actor: Some(actor),
         })
@@ -381,25 +412,11 @@ impl BraidEngine {
 
     pub async fn shutdown(mut self) -> Result<()> {
         self.handle.shutdown.send_replace(true);
-        let mut stopping = JoinSet::new();
-        for supervisor in self.sidecars.values() {
-            let supervisor = Arc::clone(supervisor);
-            stopping.spawn(async move { supervisor.stop().await });
-        }
-        let mut outcome = Ok(());
-        while let Some(result) = stopping.join_next().await {
-            if let Err(error) = result
-                .context("sidecar stop task failed")
-                .and_then(|result| result)
-            {
-                outcome = Err(error);
-            }
-        }
         let actor = self.wait().await;
         for task in &mut self.tasks {
             let _ = task.await;
         }
-        actor.and(outcome)
+        actor
     }
 }
 
@@ -432,15 +449,23 @@ enum Command {
         peer: Box<PeerConfig>,
         reply: oneshot::Sender<Result<()>>,
     },
+    ProbeAll(oneshot::Sender<Result<()>>),
+    Wake(DriverKind, oneshot::Sender<Result<()>>),
+    Sleep(DriverKind, oneshot::Sender<Result<()>>),
 }
 
 enum Input {
     Packet(Vec<u8>),
     Underlay(Path, u8, Vec<u8>),
-    SidecarOnline(DriverKind, bool),
-    SidecarExpiry(DriverKind, Option<String>),
-    SidecarPeers(DriverKind, Vec<PeerEndpoint>),
+    Sidecar(DriverKind, u64, SidecarInput),
     DeviceError(std::io::Error),
+}
+
+enum SidecarInput {
+    Underlay(SocketAddr, u8, Vec<u8>),
+    Online(bool),
+    Expiry(Option<String>),
+    Peers(Vec<PeerEndpoint>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -473,6 +498,7 @@ struct Peer {
     crypto: PeerCrypto,
     paths: BTreeMap<String, Path>,
     next_rekey_attempt: Instant,
+    control_session: Option<u32>,
     primary: Option<String>,
     link_epoch: u32,
 }
@@ -556,6 +582,41 @@ struct PendingPing {
     reply: oneshot::Sender<Result<PingRound>>,
 }
 
+struct RunningSidecar {
+    generation: u64,
+    supervisor: Arc<SidecarSupervisor>,
+    stop: watch::Sender<bool>,
+    tasks: [JoinHandle<()>; 2],
+    stopping: Option<JoinHandle<Result<()>>>,
+}
+
+impl RunningSidecar {
+    fn stop(&mut self) {
+        self.stop.send_replace(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+        if self.stopping.is_none() {
+            let supervisor = Arc::clone(&self.supervisor);
+            self.stopping = Some(tokio::spawn(async move { supervisor.stop().await }));
+        }
+    }
+}
+
+impl Drop for RunningSidecar {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+struct PendingWakeAck {
+    nonce: u64,
+    expires: Instant,
+}
+
 struct EngineActor {
     exit_routes: ExitRouteManager,
     // Keep the TUN alive through route cleanup, even if the packet I/O tasks stop first.
@@ -574,11 +635,18 @@ struct EngineActor {
     public_peers: HashMap<[u8; 32], String>,
     direct: Option<Arc<DirectTransport>>,
     direct_addr: Option<SocketAddr>,
-    sidecars: BTreeMap<DriverKind, Arc<SidecarSupervisor>>,
-    binaries: BTreeMap<DriverKind, PathBuf>,
+    sidecar_options: BTreeMap<DriverKind, SidecarOptions>,
+    sidecars: BTreeMap<DriverKind, RunningSidecar>,
+    next_generation: u64,
+    start_retry: BTreeMap<DriverKind, Instant>,
     sidecar_online: BTreeMap<DriverKind, bool>,
     sidecar_endpoints: BTreeMap<DriverKind, Vec<PeerEndpoint>>,
     expiries: BTreeMap<DriverKind, Option<String>>,
+    lazy: LazyController,
+    pinned_by: BTreeMap<DriverKind, Vec<String>>,
+    probe_active: BTreeSet<DriverKind>,
+    wake_acks: BTreeMap<(String, DriverKind), PendingWakeAck>,
+    input_tx: mpsc::Sender<Input>,
     tun_tx: mpsc::Sender<Vec<u8>>,
     started: Instant,
     pings: Vec<PendingPing>,
@@ -608,6 +676,9 @@ impl EngineActor {
     }
 
     fn register_peer_runtime(&mut self, name: String, peer: &PeerConfig, now: Instant) {
+        if self.config.lazy.mode != LazyMode::Off {
+            self.router.add_peer(&name, now);
+        }
         self.overlay_peers.insert(peer.ip, name.clone());
         self.public_peers
             .insert(peer.pubkey.to_bytes(), name.clone());
@@ -619,6 +690,7 @@ impl EngineActor {
                 crypto: PeerCrypto::new(peer.pubkey),
                 paths: BTreeMap::new(),
                 next_rekey_attempt: now,
+                control_session: None,
                 primary: None,
                 link_epoch: 0,
             },
@@ -660,7 +732,7 @@ impl EngineActor {
         let usable = if driver == DriverKind::Direct {
             self.direct.is_some()
         } else {
-            self.sidecars.contains_key(&driver)
+            self.sidecar_options.contains_key(&driver)
         };
         if !usable {
             return false;
@@ -675,10 +747,11 @@ impl EngineActor {
         }
         remote.paths.insert(link.clone(), path);
         self.router.add_link(name, &link, false, false, now);
-        if driver != DriverKind::Direct
-            && !self.sidecar_online.get(&driver).copied().unwrap_or(false)
-        {
-            self.router.mark_offline(name, &link, now);
+        if driver != DriverKind::Direct {
+            self.update_sidecar_link(name, &link, driver, true, now);
+        }
+        if self.probe_active.contains(&driver) {
+            self.router.set_probe_active(name, &link, true, now);
         }
         true
     }
@@ -789,6 +862,88 @@ impl EngineActor {
         .ok()
     }
 
+    async fn start_sidecar(&mut self, driver: DriverKind, now: Instant) -> Result<()> {
+        let supervisor = Arc::new(
+            SidecarSupervisor::spawn(self.sidecar_options[&driver].clone())
+                .await
+                .with_context(|| format!("set up {driver} supervisor"))?,
+        );
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        let (stop, stopped) = watch::channel(false);
+        let endpoint = SidecarEvents {
+            driver,
+            generation,
+            input: self.input_tx.clone(),
+        };
+        let tasks = [
+            tokio::spawn(read_sidecar(
+                supervisor.clone(),
+                endpoint.clone(),
+                stopped.clone(),
+            )),
+            tokio::spawn(poll_sidecar(supervisor.clone(), endpoint, stopped)),
+        ];
+        self.sidecars.insert(
+            driver,
+            RunningSidecar {
+                generation,
+                supervisor,
+                stop,
+                tasks,
+                stopping: None,
+            },
+        );
+        for (name, peer) in &self.peers {
+            for (link, path) in &peer.paths {
+                if path.driver == driver {
+                    self.router.mark_waking(name, link, now);
+                    if self.probe_active.contains(&driver) {
+                        self.router.set_probe_active(name, link, true, now);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_sleep(&mut self, driver: DriverKind, now: Instant) {
+        self.sidecars
+            .get_mut(&driver)
+            .expect("running driver")
+            .stop();
+        self.sidecar_online.remove(&driver);
+        self.expiries.remove(&driver);
+        for (name, peer) in &self.peers {
+            for (link, path) in &peer.paths {
+                if path.driver == driver {
+                    self.router.mark_sleeping(name, link, now);
+                }
+            }
+        }
+    }
+
+    async fn stop_sidecars(&mut self) -> Result<()> {
+        let tasks: Vec<_> = std::mem::take(&mut self.sidecars)
+            .into_values()
+            .map(|mut sidecar| {
+                sidecar.stop();
+                sidecar.stopping.take().expect("stop task started")
+            })
+            .collect();
+        let mut outcome = Ok(());
+        for task in tasks {
+            if let Err(error) = task
+                .await
+                .context("sidecar stop task failed")
+                .and_then(|result| result)
+            {
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
+
     async fn run(
         mut self,
         mut input: mpsc::Receiver<Input>,
@@ -805,15 +960,28 @@ impl EngineActor {
                 Some(message) = input.recv() => match message {
                     Input::Packet(packet) => self.outbound(packet, Instant::now()).await,
                     Input::Underlay(path, flags, bytes) => self.inbound(path, flags, &bytes, Instant::now()).await,
-                    Input::SidecarExpiry(driver, expiry) => self.sidecar_expiry(driver, expiry),
-                    Input::SidecarOnline(driver, online) => self.sidecar_online(driver, online, Instant::now()),
-                    Input::SidecarPeers(driver, peers) => self.sidecar_peers(driver, peers, Instant::now()),
+                    Input::Sidecar(driver, generation, message) => {
+                        if self.sidecars.get(&driver).is_some_and(|sidecar| {
+                            sidecar.generation == generation && sidecar.stopping.is_none()
+                        }) {
+                            let now = Instant::now();
+                            match message {
+                                SidecarInput::Underlay(addr, flags, bytes) => {
+                                    self.inbound(Path::new(driver, addr), flags, &bytes, now).await;
+                                }
+                                SidecarInput::Online(online) => self.sidecar_online(driver, online, now),
+                                SidecarInput::Expiry(expiry) => { self.expiries.insert(driver, expiry); }
+                                SidecarInput::Peers(peers) => self.sidecar_peers(driver, peers, now),
+                            }
+                        }
+                    }
                     Input::DeviceError(error) => break Err(error).context("packet device I/O"),
                 },
             }
         };
         self.exit_routes.disable();
         self.exit_proxies.stop().await;
+        let result = result.and(self.stop_sidecars().await);
         if let Some(error) = &self.exit_routes.os_route_error {
             return result.and(Err(anyhow::anyhow!("exit route cleanup: {error}")));
         }
@@ -889,6 +1057,232 @@ impl EngineActor {
             self.next_sync_check = now + SYNC_CHECK_INTERVAL;
             self.sync_outdated_peers().await;
         }
+        if self.config.lazy.mode != LazyMode::Off {
+            self.tick_lazy(now).await;
+        }
+    }
+
+    fn lazy_peer(&self, name: &str, now: Instant) -> PeerInput {
+        let mut links: BTreeMap<DriverKind, DriverInput> = BTreeMap::new();
+        let remote = &self.peers[name];
+        for status in self.router.links(name) {
+            let driver = remote.paths[&status.id].driver;
+            let entry = links.entry(driver).or_insert(DriverInput {
+                up: false,
+                cost: None,
+            });
+            entry.up |= status.state.is_up();
+            if let Some(cost) = self.router.link_cost(name, &status.id) {
+                entry.cost = Some(entry.cost.map_or(cost, |previous| previous.min(cost)));
+            }
+        }
+        PeerInput {
+            name: name.to_owned(),
+            active: self.router.peer_is_active(name, now),
+            local_is_leader: glare_is_local_initiator(
+                &self.identity.public_key().to_bytes(),
+                &self.config.peers[name].pubkey.to_bytes(),
+            ),
+            reachable: links.values().any(|link| link.up),
+            preference: self
+                .config
+                .routing
+                .prefer
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+            links,
+        }
+    }
+
+    async fn tick_lazy(&mut self, now: Instant) {
+        let stopped: Vec<_> = self
+            .sidecars
+            .iter()
+            .filter(|(_, sidecar)| {
+                sidecar
+                    .stopping
+                    .as_ref()
+                    .is_some_and(JoinHandle::is_finished)
+            })
+            .map(|(&driver, _)| driver)
+            .collect();
+        for driver in stopped {
+            let stopping = self
+                .sidecars
+                .remove(&driver)
+                .and_then(|mut sidecar| sidecar.stopping.take());
+            if let Some(task) = stopping {
+                if let Err(error) = task
+                    .await
+                    .context("sidecar stop task failed")
+                    .and_then(|result| result)
+                {
+                    tracing::warn!(%driver, %error, "stopping lazy sidecar");
+                }
+            }
+        }
+
+        let peers: Vec<_> = self
+            .peers
+            .keys()
+            .map(|name| self.lazy_peer(name, now))
+            .collect();
+        let running = self.sidecars.keys().copied().collect();
+        let plan = self.lazy.tick(&peers, &running, now, unix_time_ms() / 1000);
+        self.pinned_by = plan.desired;
+        for (name, peer) in &self.peers {
+            for (link, path) in &peer.paths {
+                let active = plan.probe_active.contains(&path.driver);
+                if active != self.probe_active.contains(&path.driver) {
+                    self.router.set_probe_active(name, link, active, now);
+                }
+                if plan.reset_metrics.contains(&path.driver) {
+                    self.router.reset_metrics_for_probe(name, link, now);
+                }
+            }
+        }
+        self.probe_active = plan.probe_active;
+
+        for driver in running {
+            if !self.pinned_by.contains_key(&driver) && self.sidecars[&driver].stopping.is_none() {
+                self.begin_sleep(driver, now);
+            }
+        }
+        let starting: Vec<_> = self
+            .pinned_by
+            .keys()
+            .copied()
+            .filter(|driver| {
+                !self.sidecars.contains_key(driver)
+                    && self
+                        .start_retry
+                        .get(driver)
+                        .is_none_or(|&retry| now >= retry)
+            })
+            .collect();
+        for driver in starting {
+            if let Err(error) = self.start_sidecar(driver, now).await {
+                tracing::warn!(%driver, %error, "starting lazy sidecar");
+                self.start_retry
+                    .insert(driver, now + Duration::from_secs(1));
+            } else {
+                self.start_retry.remove(&driver);
+            }
+        }
+        for (peer, message) in plan.messages {
+            self.send_lazy_control(&peer, &message).await;
+        }
+        self.flush_wake_acks(now).await;
+    }
+
+    async fn send_lazy_control(&mut self, peer: &str, message: &LazyControlMessage) -> bool {
+        let paths: Vec<_> = self
+            .router
+            .links(peer)
+            .into_iter()
+            .filter(|link| link.state.is_up())
+            .map(|link| remote_path(&self.peers, peer, &link.id))
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(frame) = message
+            .encode()
+            .ok()
+            .and_then(|bytes| self.encrypt(peer, FrameType::Control, &bytes))
+        else {
+            return false;
+        };
+        for path in paths {
+            self.send(path, &frame).await;
+        }
+        true
+    }
+
+    async fn flush_wake_acks(&mut self, now: Instant) {
+        for ((peer, driver), ack) in std::mem::take(&mut self.wake_acks) {
+            if now >= ack.expires {
+                continue;
+            }
+            if let Some(addr) = self.ready_sidecar_addr(driver) {
+                let message = LazyControlMessage::WakeAck {
+                    nonce: ack.nonce,
+                    driver: driver.into(),
+                    addrs: vec![addr],
+                };
+                if self.send_lazy_control(&peer, &message).await {
+                    continue;
+                }
+            }
+            self.wake_acks.insert((peer, driver), ack);
+        }
+    }
+
+    fn ready_sidecar_addr(&self, driver: DriverKind) -> Option<SocketAddr> {
+        let sidecar = self.sidecars.get(&driver)?;
+        if sidecar.stopping.is_some()
+            || !self
+                .sidecar_online
+                .get(&driver)
+                .copied()
+                .unwrap_or_default()
+        {
+            return None;
+        }
+        let start = sidecar.supervisor.snapshot().start?;
+        (!start.self_underlay_ip.is_unspecified() && start.listen_port != 0)
+            .then(|| SocketAddr::new(start.self_underlay_ip, start.listen_port))
+    }
+
+    fn receive_lazy_control(&mut self, name: &str, session: u32, payload: &[u8], now: Instant) {
+        if self.config.lazy.mode != LazyMode::Symmetric {
+            return;
+        }
+        let Ok(Some(message)) = LazyControlMessage::decode(payload) else {
+            return;
+        };
+        let remote = self.peers.get_mut(name).expect("authenticated peer");
+        if !remote
+            .crypto
+            .session_ids()
+            .is_some_and(|(current, _)| session == current)
+        {
+            return;
+        }
+        if remote.control_session.replace(session) != Some(session) {
+            self.lazy.reset_remote_epoch(name);
+        }
+        let peer = self.lazy_peer(name, now);
+        if !self.lazy.receive(&peer, &message, now) {
+            return;
+        }
+        match message {
+            LazyControlMessage::Wake { nonce, drivers, .. }
+            | LazyControlMessage::ProbeSync { nonce, drivers, .. } => {
+                let hold = wake_window(&self.config.lazy);
+                for driver in drivers.into_iter().map(DriverKind::from) {
+                    if self.sidecar_options.contains_key(&driver) {
+                        self.wake_acks.insert(
+                            (name.to_owned(), driver),
+                            PendingWakeAck {
+                                nonce,
+                                expires: now + hold,
+                            },
+                        );
+                    }
+                }
+            }
+            LazyControlMessage::WakeAck { driver, addrs, .. } => {
+                let driver = DriverKind::from(driver);
+                for addr in addrs {
+                    if !addr.ip().is_unspecified() && addr.port() != 0 {
+                        self.adopt_path(name, &Path::new(driver, addr), now);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn outbound(&mut self, mut packet: Vec<u8>, now: Instant) {
@@ -958,6 +1352,25 @@ impl EngineActor {
         }
         self.remember_endpoint(path);
         self.router.add_link(name, &link, false, false, now);
+        if path.driver != DriverKind::Direct && self.config.lazy.mode != LazyMode::Off {
+            if self
+                .sidecars
+                .get(&path.driver)
+                .is_none_or(|sidecar| sidecar.stopping.is_some())
+            {
+                self.router.mark_sleeping(name, &link, now);
+            } else if !self
+                .sidecar_online
+                .get(&path.driver)
+                .copied()
+                .unwrap_or_default()
+            {
+                self.router.mark_offline(name, &link, now);
+            }
+        }
+        if self.probe_active.contains(&path.driver) {
+            self.router.set_probe_active(name, &link, true, now);
+        }
         tracing::debug!(peer = name, link = %link, "adopted an unconfigured peer address");
         true
     }
@@ -1019,16 +1432,35 @@ impl EngineActor {
                 }
             }
             _ => {
+                // A peer whose sidecar has no discovery API learns the waker's address
+                // from its first authenticated probe on the newly announced path.
+                let discover = self.config.lazy.mode == LazyMode::Symmetric
+                    && kind == FrameType::ProbeReq
+                    && path.driver != DriverKind::Direct;
+                let discovery_session = if discover {
+                    bytes
+                        .get(..ENCRYPTED_HEADER_LEN)
+                        .and_then(|bytes| EncryptedHeader::decode(bytes).ok())
+                        .map(|header| header.session_id)
+                } else {
+                    None
+                };
                 let frame = self.peers.iter_mut().find_map(|(name, remote)| {
-                    if !remote.paths.contains_key(&link) {
+                    if !remote.paths.contains_key(&link)
+                        && !discovery_session
+                            .is_some_and(|id| remote.crypto.accepts_session(id, now))
+                    {
                         return None;
                     }
-                    let (_, payload) = remote.crypto.decrypt(bytes, now).ok()?;
-                    Some((name.clone(), payload))
+                    let (header, payload) = remote.crypto.decrypt(bytes, now).ok()?;
+                    Some((name.clone(), header, payload))
                 });
-                let Some((name, mut payload)) = frame else {
+                let Some((name, header, mut payload)) = frame else {
                     return;
                 };
+                if !self.adopt_path(&name, &path, now) {
+                    return;
+                }
                 self.path_flags(&name, &link, path, flags, now);
                 match kind {
                     FrameType::Data => {
@@ -1061,9 +1493,13 @@ impl EngineActor {
                             }
                         }
                     }
-                    FrameType::Control => {
-                        self.handle_control(&name, path, &payload, now).await;
-                    }
+                    FrameType::Control => match payload.first() {
+                        Some(b'{') => self.handle_control(&name, path, &payload, now).await,
+                        Some(&CONTROL_VERSION) => {
+                            self.receive_lazy_control(&name, header.session_id, &payload, now);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -1108,8 +1544,10 @@ impl EngineActor {
             }
         } else {
             match self.sidecars.get(&path.driver) {
-                Some(supervisor) => supervisor.send_to(bytes, path.addr, 0).await,
-                None => return,
+                Some(sidecar) if sidecar.stopping.is_none() => {
+                    sidecar.supervisor.send_to(bytes, path.addr, 0).await
+                }
+                _ => return,
             }
         };
         if let Err(error) = result {
@@ -1131,16 +1569,12 @@ impl EngineActor {
         }
     }
 
-    fn sidecar_expiry(&mut self, driver: DriverKind, expiry: Option<String>) {
-        self.expiries.insert(driver, expiry);
-    }
-
     fn sidecar_online(&mut self, driver: DriverKind, online: bool, now: Instant) {
         let online = online
             && self
                 .sidecars
                 .get(&driver)
-                .is_some_and(|supervisor| supervisor.snapshot().start.is_some());
+                .is_some_and(|sidecar| sidecar.supervisor.snapshot().start.is_some());
         if self.sidecar_online.insert(driver, online) == Some(online) {
             return;
         }
@@ -1190,17 +1624,38 @@ impl EngineActor {
                 peer.paths.entry(link.clone())
             {
                 self.router.add_link(name, &link, relay, false, now);
+                if self.probe_active.contains(&driver) {
+                    self.router.set_probe_active(name, &link, true, now);
+                }
                 entry.insert(path);
             }
             if endpoint.path != PathKind::Unknown {
                 self.router.set_link_path(name, &link, relay, false, now);
             }
-            if endpoint.online && self.sidecar_online.get(&driver).copied().unwrap_or(false) {
-                self.router.mark_online(name, &link, now);
-            } else {
-                self.router.mark_offline(name, &link, now);
-            }
+            self.update_sidecar_link(name, &link, driver, endpoint.online, now);
             self.remember_endpoint(path);
+        }
+    }
+
+    fn update_sidecar_link(
+        &mut self,
+        peer: &str,
+        link: &str,
+        driver: DriverKind,
+        endpoint_online: bool,
+        now: Instant,
+    ) {
+        if self.config.lazy.mode != LazyMode::Off
+            && self
+                .sidecars
+                .get(&driver)
+                .is_none_or(|sidecar| sidecar.stopping.is_some())
+        {
+            self.router.mark_sleeping(peer, link, now);
+        } else if endpoint_online && self.sidecar_online.get(&driver).copied().unwrap_or(false) {
+            self.router.mark_online(peer, link, now);
+        } else {
+            self.router.mark_offline(peer, link, now);
         }
     }
 
@@ -1220,7 +1675,15 @@ impl EngineActor {
                 return Some(path);
             }
         }
-        remote.paths.values().next().copied()
+        if self.config.lazy.mode == LazyMode::Off {
+            remote.paths.values().next().copied()
+        } else {
+            self.router
+                .links(peer)
+                .into_iter()
+                .find(|link| link.state.is_up())
+                .and_then(|link| remote.paths.get(&link.id).copied())
+        }
     }
 
     async fn send_control(&mut self, peer: &str, msg: &ControlMessage) {
@@ -1597,6 +2060,7 @@ impl EngineActor {
                     tags: self.config.tags.clone(),
                     meta_updated_ms: self.config.meta_updated_ms,
                     peers,
+                    lazy: (self.config.lazy.mode != LazyMode::Off).then(|| self.lazy.snapshot()),
                 });
             }
             Command::UpdateExitNode(cfg, reply) => {
@@ -1614,16 +2078,36 @@ impl EngineActor {
                         binary: None,
                         direct_addr: self.direct_addr,
                         sidecar: None,
+                        state: DriverLifecycle::Running,
+                        rss_bytes: None,
+                        pinned_by: Vec::new(),
                     });
                 }
-                for (&driver, supervisor) in &self.sidecars {
-                    let mut snapshot = supervisor.snapshot();
-                    snapshot.key_expiry = self.expiries.get(&driver).cloned().flatten();
+                for (&driver, options) in &self.sidecar_options {
+                    let mut state = DriverLifecycle::Sleeping;
+                    let sidecar = self.sidecars.get(&driver).map(|sidecar| {
+                        let mut snapshot = sidecar.supervisor.snapshot();
+                        snapshot.key_expiry = self.expiries.get(&driver).cloned().flatten();
+                        state = if sidecar.stopping.is_some() {
+                            DriverLifecycle::Stopping
+                        } else if snapshot.start.is_some() {
+                            DriverLifecycle::Running
+                        } else {
+                            DriverLifecycle::Starting
+                        };
+                        snapshot
+                    });
                     components.push(ComponentStatus {
                         driver,
-                        binary: self.binaries.get(&driver).cloned(),
+                        binary: Some(options.binary.clone()),
                         direct_addr: None,
-                        sidecar: Some(snapshot),
+                        rss_bytes: sidecar
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.pid)
+                            .and_then(process_rss),
+                        sidecar,
+                        state,
+                        pinned_by: self.pinned_by.get(&driver).cloned().unwrap_or_default(),
                     });
                 }
                 let _ = reply.send(components);
@@ -1643,6 +2127,15 @@ impl EngineActor {
                     .handle_local_hot_add_peer(name, *peer, Instant::now())
                     .await;
                 let _ = reply.send(result);
+            }
+            Command::ProbeAll(reply) => {
+                let _ = reply.send(self.lazy.trigger_probe_all());
+            }
+            Command::Wake(driver, reply) => {
+                let _ = reply.send(self.lazy.wake_driver(driver));
+            }
+            Command::Sleep(driver, reply) => {
+                let _ = reply.send(self.lazy.sleep_driver(driver));
             }
         }
     }
@@ -1866,6 +2359,13 @@ impl EngineActor {
             return;
         };
         let paths = peer.paths.clone();
+        let sleeping: BTreeSet<_> = self
+            .router
+            .links(&name)
+            .into_iter()
+            .filter(|link| link.state == LinkState::Sleeping)
+            .map(|link| link.id)
+            .collect();
         let mut pending = PendingPing {
             peer: name.clone(),
             started: now,
@@ -1877,6 +2377,9 @@ impl EngineActor {
             reply,
         };
         for (link, path) in &paths {
+            if sleeping.contains(link) {
+                continue;
+            }
             if let Some((sequence, frame)) = self.admin_probe(&name, now) {
                 pending.awaiting.insert(sequence, Some(link.clone()));
                 self.send(*path, &frame).await;
@@ -1969,6 +2472,22 @@ fn valid_exit_destination(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
 }
 
+#[cfg(target_os = "linux")]
+fn process_rss(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut fields = value.split_whitespace();
+    let kib: u64 = fields.next()?.parse().ok()?;
+    (fields.next()? == "kB").then(|| kib.saturating_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_rss(_: u32) -> Option<u64> {
+    None
+}
+
 fn remote_path(peers: &BTreeMap<String, Peer>, peer: &str, link: &str) -> Path {
     peers[peer].paths[link]
 }
@@ -2051,17 +2570,32 @@ async fn read_direct(
     }
 }
 
-async fn read_sidecar(
+#[derive(Clone)]
+struct SidecarEvents {
     driver: DriverKind,
-    supervisor: Arc<SidecarSupervisor>,
+    generation: u64,
     input: mpsc::Sender<Input>,
+}
+
+impl SidecarEvents {
+    async fn send(&self, message: SidecarInput) -> Result<(), mpsc::error::SendError<Input>> {
+        self.input
+            .send(Input::Sidecar(self.driver, self.generation, message))
+            .await
+    }
+}
+
+async fn read_sidecar(
+    supervisor: Arc<SidecarSupervisor>,
+    events: SidecarEvents,
     mut stop: watch::Receiver<bool>,
 ) {
+    let driver = events.driver;
     loop {
         let message = tokio::select! {
             _ = stop.changed() => return,
             result = supervisor.recv() => match result {
-                Ok(packet) => Some(Input::Underlay(Path { driver, addr: packet.peer_addr }, packet.flags, packet.payload)),
+                Ok(packet) => Some(SidecarInput::Underlay(packet.peer_addr, packet.flags, packet.payload)),
                 Err(error) => {
                     tracing::debug!(%driver, %error, "sidecar receive failed");
                     tokio::time::sleep(TICK).await;
@@ -2078,11 +2612,11 @@ async fn read_sidecar(
                             _ => None,
                         };
                         if let Some(online) = online {
-                            if input.send(Input::SidecarOnline(driver, online)).await.is_err() {
+                            if events.send(SidecarInput::Online(online)).await.is_err() {
                                 return;
                             }
                         }
-                        Some(Input::SidecarPeers(driver, event.peers))
+                        Some(SidecarInput::Peers(event.peers))
                     }
                     NotificationMethod::Log(log) => {
                         tracing::debug!(%driver, level = log.level, "{}", log.message);
@@ -2092,7 +2626,7 @@ async fn read_sidecar(
             }
         };
         if let Some(message) = message {
-            if input.send(message).await.is_err() {
+            if events.send(message).await.is_err() {
                 return;
             }
         }
@@ -2100,9 +2634,8 @@ async fn read_sidecar(
 }
 
 async fn poll_sidecar(
-    driver: DriverKind,
     supervisor: Arc<SidecarSupervisor>,
-    input: mpsc::Sender<Input>,
+    events: SidecarEvents,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -2114,15 +2647,11 @@ async fn poll_sidecar(
         }
         let poll = async {
             if let Ok(status) = supervisor.status().await {
-                input
-                    .send(Input::SidecarExpiry(driver, status.key_expiry.clone()))
-                    .await?;
-                input
-                    .send(Input::SidecarOnline(driver, status.online))
-                    .await?;
+                events.send(SidecarInput::Expiry(status.key_expiry)).await?;
+                events.send(SidecarInput::Online(status.online)).await?;
                 if status.online {
                     if let Ok(peers) = supervisor.peers().await {
-                        input.send(Input::SidecarPeers(driver, peers.peers)).await?;
+                        events.send(SidecarInput::Peers(peers.peers)).await?;
                     }
                 }
             }

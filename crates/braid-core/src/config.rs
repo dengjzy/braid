@@ -6,8 +6,10 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use braid_proto::control::DriverId;
 use ed25519_dalek::VerifyingKey;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -47,6 +49,8 @@ pub struct BraidConfig {
     pub mesh: MeshConfig,
     #[serde(default)]
     pub exit_node: ExitNodeConfig,
+    #[serde(default)]
+    pub lazy: LazyConfig,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
 }
@@ -160,6 +164,7 @@ impl BraidConfig {
             (0.0..=1.0).contains(&self.routing.hysteresis),
             "routing hysteresis must be between 0 and 1"
         );
+        self.lazy.validate()?;
 
         let mut ips = HashSet::from([self.overlay.ip]);
         let mut keys = HashSet::new();
@@ -263,6 +268,180 @@ impl DriverKind {
 impl fmt::Display for DriverKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+impl From<DriverId> for DriverKind {
+    fn from(driver: DriverId) -> Self {
+        match driver {
+            DriverId::Direct => Self::Direct,
+            DriverId::Tailscale => Self::Tailscale,
+            DriverId::Netbird => Self::Netbird,
+            DriverId::Easytier => Self::Easytier,
+            DriverId::Vnt => Self::Vnt,
+            DriverId::Zerotier => Self::Zerotier,
+        }
+    }
+}
+
+impl From<DriverKind> for DriverId {
+    fn from(driver: DriverKind) -> Self {
+        match driver {
+            DriverKind::Direct => Self::Direct,
+            DriverKind::Tailscale => Self::Tailscale,
+            DriverKind::Netbird => Self::Netbird,
+            DriverKind::Easytier => Self::Easytier,
+            DriverKind::Vnt => Self::Vnt,
+            DriverKind::Zerotier => Self::Zerotier,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LazyMode {
+    #[default]
+    Off,
+    Asymmetric,
+    Symmetric,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeStrategy {
+    #[default]
+    Staggered,
+    Parallel,
+    Off,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LazyConfig {
+    pub mode: LazyMode,
+    pub top_k: usize,
+    pub idle_peer_k: usize,
+    pub always_on: Vec<DriverKind>,
+    pub running_bonus_ms: f64,
+    pub probe_strategy: ProbeStrategy,
+    #[serde(with = "duration_seconds")]
+    pub probe_interval: Duration,
+    #[serde(with = "duration_seconds")]
+    pub warmup: Duration,
+    #[serde(with = "duration_seconds")]
+    pub measure: Duration,
+    #[serde(with = "duration_seconds")]
+    pub sleep_grace: Duration,
+    #[serde(with = "duration_seconds")]
+    pub replace_after: Duration,
+    #[serde(with = "duration_seconds")]
+    pub panic_after: Duration,
+    #[serde(with = "duration_seconds")]
+    pub panic_duration: Duration,
+    #[serde(with = "duration_seconds")]
+    pub panic_cooldown: Duration,
+    #[serde(with = "duration_seconds")]
+    pub rendezvous_interval: Duration,
+    #[serde(with = "duration_seconds")]
+    pub rendezvous_window: Duration,
+    pub go_mem_diet: bool,
+    pub go_gc: Option<u32>,
+    pub go_mem_limit_mb: Option<u32>,
+}
+
+impl Default for LazyConfig {
+    fn default() -> Self {
+        Self {
+            mode: LazyMode::Off,
+            top_k: 2,
+            idle_peer_k: 1,
+            always_on: Vec::new(),
+            running_bonus_ms: 10.0,
+            probe_strategy: ProbeStrategy::Staggered,
+            probe_interval: Duration::from_secs(7200),
+            warmup: Duration::from_secs(20),
+            measure: Duration::from_secs(30),
+            sleep_grace: Duration::from_secs(60),
+            replace_after: Duration::from_secs(3),
+            panic_after: Duration::from_secs(8),
+            panic_duration: Duration::from_secs(90),
+            panic_cooldown: Duration::from_secs(300),
+            rendezvous_interval: Duration::from_secs(1800),
+            rendezvous_window: Duration::from_secs(60),
+            go_mem_diet: false,
+            go_gc: None,
+            go_mem_limit_mb: None,
+        }
+    }
+}
+
+impl LazyConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=5).contains(&self.top_k),
+            "lazy.top_k must be between 1 and 5"
+        );
+        ensure!(
+            self.idle_peer_k <= 5,
+            "lazy.idle_peer_k must be between 0 and 5"
+        );
+        ensure!(
+            self.running_bonus_ms.is_finite() && self.running_bonus_ms >= 0.0,
+            "lazy.running_bonus_ms must be finite and nonnegative"
+        );
+        let probe_window = self.warmup.saturating_add(self.measure);
+        ensure!(
+            !probe_window.is_zero() && probe_window <= Duration::from_secs(u64::from(u32::MAX)),
+            "lazy.warmup plus lazy.measure must be between 1 and {} seconds",
+            u32::MAX
+        );
+        ensure!(
+            self.probe_strategy == ProbeStrategy::Off || !self.probe_interval.is_zero(),
+            "lazy.probe_interval must be positive when periodic probing is enabled"
+        );
+        ensure!(
+            !self.panic_duration.is_zero(),
+            "lazy.panic_duration must be positive"
+        );
+        ensure!(
+            self.rendezvous_interval.is_zero()
+                || self.rendezvous_window <= self.rendezvous_interval,
+            "lazy.rendezvous_window must not exceed lazy.rendezvous_interval"
+        );
+        Ok(())
+    }
+
+    pub fn sidecar_env(&self, driver: DriverKind) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        if matches!(driver, DriverKind::Tailscale | DriverKind::Netbird) {
+            if let Some(gc) = self.go_gc.or(self.go_mem_diet.then_some(25)) {
+                env.insert("GOGC".into(), gc.to_string());
+            }
+            if let Some(limit) = self.go_mem_limit_mb.or(self.go_mem_diet.then_some(32)) {
+                env.insert("GOMEMLIMIT".into(), format!("{limit}MiB"));
+            }
+        }
+        env
+    }
+}
+
+mod duration_seconds {
+    use super::{parse_quantity, Deserializer, Duration};
+    use serde::Serializer;
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        let seconds = parse_quantity(deserializer, &[("s", 1), ("m", 60), ("h", 3600), ("", 1)])?;
+        let seconds = u32::try_from(seconds).map_err(serde::de::Error::custom)?;
+        Ok(Duration::from_secs(u64::from(seconds)))
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(duration.as_secs())
     }
 }
 
@@ -832,6 +1011,132 @@ mod tests {
         let malformed =
             format!("{OVERLAY}peers:\n  nas:\n    ip: 10.173.0.10\n    pubkey: ed25519:bad\n");
         assert!(BraidConfig::from_yaml(&malformed).is_err());
+    }
+
+    #[test]
+    fn lazy_is_opt_in_with_documented_defaults() {
+        let config = BraidConfig::from_yaml(OVERLAY).unwrap();
+        let lazy = config.lazy;
+        assert_eq!(lazy.mode, LazyMode::Off);
+        assert_eq!(lazy.probe_strategy, ProbeStrategy::Staggered);
+        assert_eq!((lazy.top_k, lazy.idle_peer_k), (2, 1));
+        assert!(lazy.always_on.is_empty());
+        assert_eq!(lazy.running_bonus_ms, 10.0);
+        assert_eq!(lazy.probe_interval, Duration::from_secs(7200));
+        assert_eq!(lazy.warmup, Duration::from_secs(20));
+        assert_eq!(lazy.measure, Duration::from_secs(30));
+        assert_eq!(lazy.sleep_grace, Duration::from_secs(60));
+        assert_eq!(lazy.replace_after, Duration::from_secs(3));
+        assert_eq!(lazy.panic_after, Duration::from_secs(8));
+        assert_eq!(lazy.panic_duration, Duration::from_secs(90));
+        assert_eq!(lazy.panic_cooldown, Duration::from_secs(300));
+        assert_eq!(lazy.rendezvous_interval, Duration::from_secs(1800));
+        assert_eq!(lazy.rendezvous_window, Duration::from_secs(60));
+        assert!(lazy.sidecar_env(DriverKind::Netbird).is_empty());
+        assert_eq!(
+            lazy,
+            BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{}}\n"))
+                .unwrap()
+                .lazy
+        );
+    }
+
+    #[test]
+    fn lazy_config_accepts_all_documented_duration_units_and_modes() {
+        let config = BraidConfig::from_yaml(&format!(
+            "{OVERLAY}lazy:\n  mode: symmetric\n  always_on: [easytier, direct]\n  idle_peer_k: 0\n  probe_strategy: parallel\n  probe_interval: 3h\n  warmup: 1m\n  measure: 8s\n  sleep_grace: 3\n  panic_cooldown: '10'\n  rendezvous_interval: 0\n"
+        )).unwrap();
+        let lazy = config.lazy;
+        assert_eq!(lazy.mode, LazyMode::Symmetric);
+        assert_eq!(lazy.always_on, [DriverKind::Easytier, DriverKind::Direct]);
+        assert_eq!(lazy.idle_peer_k, 0);
+        assert_eq!(lazy.probe_strategy, ProbeStrategy::Parallel);
+        assert_eq!(lazy.probe_interval, Duration::from_secs(10800));
+        assert_eq!(lazy.warmup, Duration::from_secs(60));
+        assert_eq!(lazy.measure, Duration::from_secs(8));
+        assert_eq!(lazy.sleep_grace, Duration::from_secs(3));
+        assert_eq!(lazy.panic_cooldown, Duration::from_secs(10));
+        assert!(lazy.rendezvous_interval.is_zero());
+        assert_eq!(
+            lazy,
+            serde_yaml::from_str(&serde_yaml::to_string(&lazy).unwrap()).unwrap()
+        );
+
+        let config = BraidConfig::from_yaml(&format!(
+            "{OVERLAY}lazy: {{mode: asymmetric, probe_strategy: off, probe_interval: 0}}\n"
+        ))
+        .unwrap();
+        assert_eq!(config.lazy.mode, LazyMode::Asymmetric);
+        assert_eq!(config.lazy.probe_strategy, ProbeStrategy::Off);
+    }
+
+    #[test]
+    fn rejects_invalid_lazy_configuration() {
+        for invalid in [
+            "mode: enabled",
+            "probe_strategy: unknown",
+            "top_k: 0",
+            "top_k: 6",
+            "idle_peer_k: 6",
+            "always_on: [unknown]",
+            "running_bonus_ms: -0.1",
+            "running_bonus_ms: .inf",
+            "running_bonus_ms: .nan",
+            "warmup: 0, measure: 0",
+            "warmup: -1",
+            "warmup: 100ms",
+            "warmup: 4294967295, measure: 1",
+            "probe_interval: 0",
+            "panic_duration: 0",
+            "rendezvous_interval: 59s",
+            "sleep_grace: 18446744073709551615h",
+            "probe_stratgey: off",
+        ] {
+            assert!(
+                BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{{invalid}}}\n")).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_diet_is_independent_of_mode_and_applies_only_to_go_drivers() {
+        let config =
+            BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_mem_diet: true}}\n")).unwrap();
+        assert_eq!(config.lazy.mode, LazyMode::Off);
+        for driver in [DriverKind::Tailscale, DriverKind::Netbird] {
+            let env = config.lazy.sidecar_env(driver);
+            assert_eq!(env["GOGC"], "25");
+            assert_eq!(env["GOMEMLIMIT"], "32MiB");
+        }
+        for driver in [
+            DriverKind::Direct,
+            DriverKind::Easytier,
+            DriverKind::Vnt,
+            DriverKind::Zerotier,
+        ] {
+            assert!(config.lazy.sidecar_env(driver).is_empty());
+        }
+
+        let config = BraidConfig::from_yaml(&format!(
+            "{OVERLAY}lazy: {{go_mem_diet: true, go_gc: 37, go_mem_limit_mb: 48}}\n"
+        ))
+        .unwrap();
+        let env = config.lazy.sidecar_env(DriverKind::Netbird);
+        assert_eq!(env["GOGC"], "37");
+        assert_eq!(env["GOMEMLIMIT"], "48MiB");
+
+        let config = BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_gc: 42}}\n")).unwrap();
+        assert_eq!(
+            config.lazy.sidecar_env(DriverKind::Tailscale),
+            BTreeMap::from([("GOGC".into(), "42".into())])
+        );
+        let config =
+            BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_mem_limit_mb: 48}}\n")).unwrap();
+        assert_eq!(
+            config.lazy.sidecar_env(DriverKind::Tailscale),
+            BTreeMap::from([("GOMEMLIMIT".into(), "48MiB".into())])
+        );
     }
 }
 

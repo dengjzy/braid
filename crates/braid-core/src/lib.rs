@@ -8,6 +8,7 @@ pub mod exit_node;
 pub mod exit_proxy;
 pub mod hosts;
 pub mod identity;
+pub mod lazy;
 pub mod link_router;
 pub mod sync;
 pub mod ticket;

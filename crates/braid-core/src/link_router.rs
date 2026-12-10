@@ -33,10 +33,11 @@ pub enum LinkState {
     Up { mode: ProbeMode },
     Suspect,
     Down,
+    Sleeping,
 }
 
 impl LinkState {
-    fn is_up(self) -> bool {
+    pub fn is_up(self) -> bool {
         matches!(self, Self::Up { .. })
     }
 }
@@ -63,6 +64,7 @@ pub enum SwitchReason {
     BetterCost,
     ProbeTimeout,
     SidecarOffline,
+    SidecarSleeping,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,6 +109,12 @@ impl LinkRouter {
             dup_rate_limit,
             dup_max_rtt_diff_ms: milliseconds(dup_max_rtt_diff),
         }
+    }
+
+    pub(crate) fn add_peer(&mut self, peer: &str, now: Instant) {
+        self.peers
+            .entry(peer.to_owned())
+            .or_insert_with(|| PeerRoutes::new(self.dup_rate_limit, now));
     }
 
     pub fn add_link(&mut self, peer: &str, link: &str, relay: bool, tcp: bool, now: Instant) {
@@ -161,7 +169,7 @@ impl LinkRouter {
             )
         {
             link.pending.clear();
-            link.become_up(mode, now);
+            link.become_up(link.probe_mode(mode), now);
         }
         let event = routes.ensure_primary(peer, SwitchReason::LinkAvailable, Duration::ZERO);
         self.record(event);
@@ -174,6 +182,9 @@ impl LinkRouter {
         let Some(link) = routes.links.get_mut(link) else {
             return;
         };
+        if link.state == LinkState::Sleeping {
+            return;
+        }
         link.offline = true;
         if link.state != LinkState::Down {
             link.become_down(now);
@@ -184,7 +195,35 @@ impl LinkRouter {
 
     pub fn mark_online(&mut self, peer: &str, link: &str, _now: Instant) {
         if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
-            link.offline = false;
+            if link.state != LinkState::Sleeping {
+                link.offline = false;
+            }
+        }
+    }
+
+    pub fn mark_sleeping(&mut self, peer: &str, link: &str, now: Instant) {
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let Some(link) = routes.links.get_mut(link) else {
+            return;
+        };
+        link.state = LinkState::Sleeping;
+        link.offline = true;
+        link.active_probe = false;
+        link.reset_measurements(now);
+        let event = routes.ensure_primary(peer, SwitchReason::SidecarSleeping, Duration::ZERO);
+        self.record(event);
+    }
+
+    /// Reset handshake backoff. The link can send when the sidecar reports online.
+    pub fn mark_waking(&mut self, peer: &str, link: &str, now: Instant) {
+        if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
+            if link.state == LinkState::Sleeping {
+                link.state = LinkState::Idle;
+                link.backoff = MIN_BACKOFF;
+                link.retry_at = now;
+            }
         }
     }
 
@@ -205,7 +244,7 @@ impl LinkRouter {
         let Some(link) = routes.links.get_mut(link) else {
             return;
         };
-        if link.acknowledge(sequence, mode, now) {
+        if link.acknowledge(sequence, link.probe_mode(mode), now) {
             let event = routes.ensure_primary(peer, SwitchReason::LinkAvailable, Duration::ZERO);
             self.record(event);
         }
@@ -218,7 +257,7 @@ impl LinkRouter {
             let mode = routes.probe_mode(now);
             let mut detection = None;
             for (id, link) in &mut routes.links {
-                let detected = link.poll(peer, id, mode, now, &mut actions);
+                let detected = link.poll(peer, id, link.probe_mode(mode), now, &mut actions);
                 if routes.primary.as_ref() == Some(id) {
                     detection = detected;
                 }
@@ -293,6 +332,47 @@ impl LinkRouter {
 
     pub fn primary(&self, peer: &str) -> Option<&str> {
         self.peers.get(peer)?.primary.as_deref()
+    }
+
+    pub fn peer_is_active(&self, peer: &str, now: Instant) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|routes| routes.probe_mode(now) == ProbeMode::ActiveProbe)
+    }
+
+    pub fn up_link_count(&self, peer: &str) -> usize {
+        self.peers.get(peer).map_or(0, |routes| {
+            routes
+                .links
+                .values()
+                .filter(|link| link.state.is_up())
+                .count()
+        })
+    }
+
+    /// A comparable cost requires at least one successful probe in this measurement window.
+    pub fn link_cost(&self, peer: &str, link: &str) -> Option<f64> {
+        let link = self.peers.get(peer)?.links.get(link)?;
+        (link.state.is_up() && link.metrics.rtt_ms.is_some()).then(|| link.cost())
+    }
+
+    /// Discard warmup samples and prevent late warmup responses from affecting the score.
+    pub fn reset_metrics_for_probe(&mut self, peer: &str, link: &str, now: Instant) {
+        if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
+            link.reset_measurements(now);
+        }
+    }
+
+    /// Use active probe cadence during re-election without counting probes as user traffic.
+    pub fn set_probe_active(&mut self, peer: &str, link: &str, active: bool, now: Instant) {
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let mode = routes.probe_mode(now);
+        if let Some(link) = routes.links.get_mut(link) {
+            link.active_probe = active;
+            link.set_probe_mode(link.probe_mode(mode), now);
+        }
     }
 
     pub fn links(&self, peer: &str) -> Vec<LinkStatus> {
@@ -487,6 +567,7 @@ impl PeerRoutes {
 struct Link {
     state: LinkState,
     offline: bool,
+    active_probe: bool,
     relay: bool,
     tcp: bool,
     metrics: ProbeMetrics,
@@ -508,6 +589,7 @@ impl Link {
         Self {
             state: LinkState::Idle,
             offline: false,
+            active_probe: false,
             relay,
             tcp,
             metrics: ProbeMetrics::default(),
@@ -545,6 +627,22 @@ impl Link {
         self.successes = 0;
         self.failures = 0;
         self.first_missed_probe = None;
+    }
+
+    fn reset_measurements(&mut self, now: Instant) {
+        self.metrics = ProbeMetrics::default();
+        self.pending.clear();
+        self.reset_streaks();
+        self.watchdog_anchor = now;
+        self.next_probe = now;
+    }
+
+    fn probe_mode(&self, peer_mode: ProbeMode) -> ProbeMode {
+        if self.active_probe {
+            ProbeMode::ActiveProbe
+        } else {
+            peer_mode
+        }
     }
 
     fn set_probe_mode(&mut self, mode: ProbeMode, now: Instant) {
@@ -669,7 +767,7 @@ impl Link {
                 self.maybe_probe(peer, id, probe_interval(mode), now, actions);
             }
             LinkState::Suspect => self.maybe_probe(peer, id, ACTIVE_PROBE_INTERVAL, now, actions),
-            LinkState::Down => {}
+            LinkState::Down | LinkState::Sleeping => {}
         }
         detection
     }
@@ -855,6 +953,7 @@ mod tests {
     use super::*;
 
     const PEER: &str = "nas";
+    const LINK: &str = "tailscale/127.0.0.1:7733";
 
     fn router(limit: usize) -> LinkRouter {
         LinkRouter::new(0.15, limit, Duration::from_millis(150))
@@ -870,6 +969,88 @@ mod tests {
             panic!("expected probe");
         };
         router.probe_ack(&peer, &link, sequence, sent + Duration::from_millis(rtt_ms));
+    }
+
+    #[test]
+    fn sleeping_link_is_unroutable_and_silent_until_explicitly_woken() {
+        let mut router = router(4096);
+        let now = Instant::now();
+        router.add_link(PEER, LINK, false, false, now);
+        router.mark_established(PEER, LINK, now);
+        assert_eq!(router.primary(PEER), Some(LINK));
+        assert_eq!(router.up_link_count(PEER), 1);
+
+        router.mark_sleeping(PEER, LINK, now);
+        assert_eq!(router.events(1)[0].reason, SwitchReason::SidecarSleeping);
+        assert_eq!(router.primary(PEER), None);
+        assert_eq!(router.up_link_count(PEER), 0);
+        assert!(router.plan(PEER, PacketClass::Icmp, 0, now).is_empty());
+        assert_eq!(
+            serde_json::to_value(LinkState::Sleeping).unwrap(),
+            serde_json::json!({"state": "sleeping"})
+        );
+
+        let later = now + Duration::from_secs(120);
+        router.mark_online(PEER, LINK, later);
+        router.mark_offline(PEER, LINK, later);
+        router.mark_established(PEER, LINK, later);
+        assert_eq!(router.links(PEER)[0].state, LinkState::Sleeping);
+        assert!(router.tick(later).is_empty());
+
+        router.mark_waking(PEER, LINK, later);
+        assert_eq!(router.links(PEER)[0].state, LinkState::Idle);
+        assert!(router.tick(later).is_empty());
+        router.mark_online(PEER, LINK, later);
+        assert!(matches!(
+            router.tick(later).as_slice(),
+            [LinkAction::Handshake { .. }]
+        ));
+    }
+
+    #[test]
+    fn probe_round_forces_cadence_and_starts_with_fresh_metrics() {
+        let mut router = router(4096);
+        let now = Instant::now();
+        router.add_link(PEER, LINK, false, false, now);
+        router.mark_established(PEER, LINK, now);
+        let sample = router.tick(now).pop().unwrap();
+        accept_probe(&mut router, sample, now, 100);
+        assert_eq!(router.link_cost(PEER, LINK), Some(100.0));
+        assert!(!router.peer_is_active(PEER, now));
+
+        let warmup = now + Duration::from_secs(1);
+        router.set_probe_active(PEER, LINK, true, warmup);
+        let outstanding = router.tick(warmup).pop().unwrap();
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::ActiveProbe
+            }
+        );
+        assert!(!router.peer_is_active(PEER, warmup));
+
+        let measure = warmup + Duration::from_millis(10);
+        router.reset_metrics_for_probe(PEER, LINK, measure);
+        accept_probe(&mut router, outstanding, warmup, 15);
+        assert_eq!(router.link_cost(PEER, LINK), None);
+        let sample = router
+            .tick(measure + Duration::from_millis(15))
+            .pop()
+            .unwrap();
+        accept_probe(&mut router, sample, measure + Duration::from_millis(15), 20);
+        assert_eq!(router.link_cost(PEER, LINK), Some(20.0));
+
+        let done = measure + Duration::from_millis(100);
+        router.set_probe_active(PEER, LINK, false, done);
+        assert_eq!(
+            router.links(PEER)[0].state,
+            LinkState::Up {
+                mode: ProbeMode::IdleProbe
+            }
+        );
+        router.note_traffic(PEER, done);
+        assert!(router.peer_is_active(PEER, done + ACTIVE_WINDOW - Duration::from_secs(1)));
+        assert!(!router.peer_is_active(PEER, done + ACTIVE_WINDOW));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use crate::config::{
     BraidConfig, DriverEdit, DriverKind, DriversConfig, EditError, ExitNodeConfig, ExitNodeEdit,
-    MeshConfig, OverlayEdit, PeerEdit, RoutingEdit,
+    LazyConfig, MeshConfig, OverlayEdit, PeerEdit, RoutingEdit,
 };
 use crate::engine::EngineHandle;
 use crate::identity::Identity;
@@ -94,6 +94,7 @@ struct SettingsView {
     drivers: Vec<DriverView>,
     peers: Vec<PeerView>,
     routing: RoutingView,
+    lazy: LazyConfig,
     paths: PathsView,
 }
 
@@ -252,6 +253,7 @@ impl SettingsView {
                     })
                     .collect(),
             },
+            lazy: config.lazy.clone(),
             paths: PathsView {
                 config: config_path.display().to_string(),
                 identity: config.private_key_path(base).display().to_string(),

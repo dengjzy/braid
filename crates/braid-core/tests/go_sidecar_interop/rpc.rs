@@ -56,6 +56,7 @@ pub(super) fn mock_sidecar_options(
         ]
         .into_iter()
         .collect(),
+        env: Default::default(),
     }
 }
 

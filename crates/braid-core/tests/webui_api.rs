@@ -79,14 +79,9 @@ peers:
         config_path: Some(config_path.clone()),
         ..Default::default()
     };
-    let engine = BraidEngine::start(
-        config.clone(),
-        identity,
-        Arc::new(device),
-        options,
-    )
-    .await
-    .unwrap();
+    let engine = BraidEngine::start(config.clone(), identity, Arc::new(device), options)
+        .await
+        .unwrap();
     let ui = WebUi::start(
         "127.0.0.1:0".parse().unwrap(),
         engine.handle(),
@@ -584,11 +579,17 @@ async fn invite_preview_join_update_and_remove_round_trip() {
     assert_eq!(live_after["note"], "主力笔记本");
     assert_eq!(live_after["tags"], json!(["工作", "主力"]));
     assert_eq!(live_after["peers"]["desktop"]["note"], "客厅小主机");
-    assert_eq!(live_after["peers"]["desktop"]["tags"], json!(["家用", "NAS"]));
+    assert_eq!(
+        live_after["peers"]["desktop"]["tags"],
+        json!(["家用", "NAS"])
+    );
     let cfg_after = get(&panel, "/api/config").await.json();
     assert_eq!(cfg_after["restart_required"], false);
     assert_eq!(cfg_after["note"], "主力笔记本");
-    assert_eq!(panel.config().peers["desktop"].note.as_deref(), Some("客厅小主机"));
+    assert_eq!(
+        panel.config().peers["desktop"].note.as_deref(),
+        Some("客厅小主机")
+    );
 
     let bad_ticket = post(&panel, "/api/join", json!({ "ticket": "braid1:nope" })).await;
     assert_eq!(bad_ticket.status, 400);
