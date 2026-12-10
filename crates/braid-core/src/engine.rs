@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+/// A peer that roams (or whose kernel picks a different source address) may appear on
+/// addresses we never configured; keep the list bounded.
+const MAX_PATHS_PER_PEER: usize = 16;
+
 const TICK: Duration = Duration::from_millis(25);
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
 const ADMIN_PROBE_BIT: u64 = 1 << 63;
@@ -535,6 +539,32 @@ impl EngineActor {
         }
     }
 
+    /// Adopt an address a configured peer is speaking from but we never listed.
+    ///
+    /// A host with two interfaces on one subnet sends from whichever the kernel prefers,
+    /// which is often not the address the peer configured, and that link would otherwise
+    /// stay down forever. The handshake still has to verify the peer's long-term key, so
+    /// only an authenticated peer can extend its own path list.
+    fn adopt_path(&mut self, name: &str, path: &Path, now: Instant) -> bool {
+        let link = path.id();
+        let Some(remote) = self.peers.get(name) else {
+            return false;
+        };
+        if remote.paths.contains_key(&link) {
+            return true;
+        }
+        if remote.paths.len() >= MAX_PATHS_PER_PEER {
+            return false;
+        }
+        let path = *path;
+        if let Some(remote) = self.peers.get_mut(name) {
+            remote.paths.insert(link.clone(), path);
+        }
+        self.router.add_link(name, &link, false, false, now);
+        tracing::debug!(peer = name, link = %link, "adopted an unconfigured peer address");
+        true
+    }
+
     async fn inbound(&mut self, path: Path, flags: u8, bytes: &[u8], now: Instant) {
         let Some(kind) = bytes
             .first()
@@ -556,10 +586,10 @@ impl EngineActor {
                 else {
                     return;
                 };
-                let remote = self.peers.get_mut(&name).expect("configured peer");
-                if !remote.paths.contains_key(&link) {
+                if !self.adopt_path(&name, &path, now) {
                     return;
                 }
+                let remote = self.peers.get_mut(&name).expect("configured peer");
                 if let Some(response) =
                     remote
                         .crypto
@@ -580,6 +610,9 @@ impl EngineActor {
                 else {
                     return;
                 };
+                if !self.adopt_path(&name, &path, now) {
+                    return;
+                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if remote.paths.contains_key(&link) && remote.crypto.receive_response(frame, now) {
                     self.path_flags(&name, &link, path, flags, now);
