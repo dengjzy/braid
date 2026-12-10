@@ -1,5 +1,14 @@
 # Lazy channels
 
+> **Status: not scheduled.** If a node's bootstrap paths all fail at once there is nothing left
+> to carry a wake, which is worse than the memory the lazy design saves. Running every channel
+> stays the default until there is an out-of-band bootstrap.
+
+> **Status: not scheduled.** If a node's bootstrap paths all fail at the same time, nothing can
+> be woken — which is the failure the operator actually cares about. Until there is an
+> out-of-band bootstrap, running every channel is the safer default. The design below is kept
+> for when that changes.
+
 Every channel today runs from boot to shutdown: five sidecars, roughly 136 MB RSS on an
 idle node. This note records how to turn them on only when they are needed, and why a lazy
 channel cannot be woken by a link that is itself asleep.
