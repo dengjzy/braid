@@ -360,3 +360,50 @@ keys, state and firewall rule were removed. The Linux container and temporary
 egress helpers were removed. Production `braid.service` kept the same PID and
 activation timestamp. Fused probes to `mac` and `ubuntu` each replied 5/5,
 at 1.29 ms and 1.32 ms mean RTT respectively.
+
+## Post-rebase verification on `5ea272f`
+
+The rebased Linux release ran in an isolated Docker namespace. The Windows
+GNU release ran natively on DELL-VM with Clash `Meta` TUN active. Braid
+`direct` was disabled on both lab peers. Embedded EasyTier used its lab TCP
+transport. The native Tailscale and NetBird sidecars used their built-in
+loopback modes over lab-only TCP relays for controlled channel cuts.
+
+- **Builds and checks.** Linux and Windows GNU release builds, Rust formatting,
+  all 124 workspace tests, Linux and Windows Clippy, and the Windows workspace
+  check passed without warnings. All 55 native Windows core unit tests passed
+  on DELL-VM. The staged Windows executable matched the cross-build by SHA-256.
+  The React source and embedded bundle matched `5ea272f`.
+- **Resident Windows.** `braid0` and `Meta` were up together. Named-pipe
+  `status` and `components` and the React panel's `/api/status`,
+  `/api/components`, and `/api/config` responded. Source-bound ICMP and fused
+  Braid probes passed 5/5 in each direction, and TCP responses crossed the
+  overlay both ways. Signed node notes and tags propagated in both directions
+  on the same peer session.
+- **Asymmetric Lazy Channels.** With `top_k: 2` and `go_mem_diet: true`,
+  `probe --all` started the third process and then reaped EasyTier. Manual
+  `wake` and `sleep` started and reaped a new EasyTier PID. The named-pipe
+  CLI showed `asleep` and the WebUI exposed the asleep link, component
+  lifecycle, residency, RSS and Lazy settings.
+- **Symmetric Lease and proactive replacement.** Windows led the Lease for
+  Tailscale and NetBird. Linux reported the matching Lease pins and EasyTier
+  slept on both peers. A scoped Tailscale cut left NetBird available. Linux
+  showed the remote Wake pin for EasyTier, which came up on both peers.
+  Continuous ICMP passed 32/32 on Windows and 44/44 on Linux. A fresh Windows
+  note and tags reached Linux on the same encrypted session after replacement.
+  The workspace regression also verifies mesh metadata and Lazy Wake
+  concurrently on an established session using their respective `0x7b`
+  and `0x01` prefixes on `FrameType::Control`.
+- **Symmetric Panic Window.** A single fault cut both leased carriers.
+  The lab used a one-second Windows silence threshold and a five-second
+  Linux threshold so each peer's panic entry could be sampled. Both peers
+  reported panic and started EasyTier with no usable signaling link. Traffic
+  resumed over EasyTier about seven seconds after the cut while both original
+  carriers were still blocked. ICMP received 25/30 replies on Windows and
+  39/52 on Linux, with losses during the cut. Fresh signed notes and tags
+  crossed both ways on the original session after recovery.
+- **Cleanup.** The Docker namespace, transfer server, test state, temporary keys
+  and Windows firewall rules were removed. DELL-VM retained its staged release
+  binary, active Meta TUN and the original Windows MCP listener. Production
+  `braid.service` matched its baseline PID and activation timestamp. Final
+  fused probes returned 5/5 for both `mac` and `ubuntu`.
