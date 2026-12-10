@@ -8,7 +8,7 @@
    - Allow any client node (`mac` on macOS, `dell` on Linux) to route all outbound internet traffic through a chosen advertising Exit Node (`exit_node.use_node = Some("ubuntu")`), with **live runtime toggling (no daemon restart)** via `POST /api/exit-node`.
    - Support **two complementary client modes** (`exit_node.mode = "tun" | "proxy"`):
      - **`tun` (L3 Full-Tunnel)**: Transparent OS-level full-tunnel through `braid0` / `utun`, with **multi-layer loop-free guarantees** on both **macOS** and **Linux**.
-     - **`proxy` (Built-in Encrypted SOCKS5 + HTTP CONNECT)**: Zero-OS-route-mutation mode where the Exit Node runs an overlay-only proxy listener (`<overlay_ip>:7736`) and the client runs a local forwarder (`127.0.0.1:7736`) forwarding all requests over Braid's encrypted multi-channel mesh to the active Exit Node. (Also stays usable alongside `tun` whenever `proxy_listen` is configured.)
+     - **`proxy` (Built-in Encrypted SOCKS5 + HTTP CONNECT)**: The client forwards application proxy requests from its loopback listener over Braid's encrypted mesh to the exit node's overlay listener. The exit node's overlay port defaults to 7736. The client listener is also available in `tun` mode when `local_proxy_listen` is configured.
 2. **Infinite Canvas Topology (`webui/src/Topology.tsx`)**:
    - Upgrade the V2+V3 fusion topology canvas into a true **infinite interactive SVG canvas** (pan, cursor-centered zoom `0.35x`–`2.5x`, free node dragging with `localStorage` persistence, multi-node smart layout with tag clustering for `> 4` nodes, minimap, fullscreen mode, fit/reset/auto-layout controls) while staying 100% offline in `crates/braid-core/src/webui_page.html`.
    - Display Exit Node badges (`EXIT`), active Exit Node flow path (`dell ══▶ ubuntu ══▶ Internet`), and 1-click Exit Node switching in both the Overview and Settings UI, preserving natural zero-AI-flavor Chinese/English terminology (zero "对端"!).
@@ -42,7 +42,7 @@ pub struct ExitNodeConfig {
     pub allow_lan: bool,
     /// Port on the overlay IP for the Exit Node's built-in SOCKS5/HTTP proxy server (default 7736).
     pub exit_proxy_port: u16,
-    /// Local loopback listen address on client when proxy mode is enabled (default 127.0.0.1:7736).
+    /// Preferred local loopback listen address (default 127.0.0.1:7736).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_proxy_listen: Option<SocketAddr>,
 }
@@ -152,7 +152,7 @@ pub struct SignedExitCap {
     - Rejects connections whose peer IP is not inside `overlay.cidr` (defense-in-depth).
     - Prevents SSRF/loop: refuses connecting back to `overlay.cidr` if undesired or loops to itself.
   - **Client Local Forwarder (runs on client when `use_node.is_some()` and `local_proxy_listen.is_some()`)**:
-    - Binds `127.0.0.1:7736` (loopback only!).
+    - Tries the configured loopback address (default `127.0.0.1:7736`). If the port is in use, the OS assigns a free port on the same address. The forwarder keeps that port for the lifetime of the listener.
     - Transparently pipes every accepted TCP connection to `<active_exit_node_overlay_ip>:<exit_node_proxy_port>` over Braid's encrypted 5-channel mesh!
     - Switching `use_node` live immediately switches new proxy connections to the newly chosen Exit Node with zero restart!
 
@@ -175,6 +175,7 @@ pub struct SignedExitCap {
        "allow_lan": true,
        "exit_proxy_port": 7736,
        "local_proxy_listen": "127.0.0.1:7736",
+       "local_proxy_bound": "127.0.0.1:50123",
        "os_route_active": true,
        "os_route_error": null,
        "proxy_active": true
@@ -193,6 +194,7 @@ pub struct SignedExitCap {
      }
    }
    ```
+   Applications can read `exit_node.local_proxy_bound` for the actual loopback address while the client forwarder is listening. `local_proxy_listen` holds the configured preference.
 2. **`GET /api/config`** adds:
    - `exit_node: { advertise, use_node, mode, allow_lan, exit_proxy_port, local_proxy_listen }`
    - Live exit-node switches do NOT flag `restart_required: true`!
@@ -251,9 +253,9 @@ Keep the exact **V2 Dark Matte Instrument × V3 Warm Stone Paper Instrument** ae
   - Clean **出口节点（Exit Node）** section:
     - Toggle: **`开放本机作为出口节点`** (`advertise`, disabled if `use_node` is active, with clear explanation).
     - Select: **`出口节点`** (`不使用` + all peers advertising `can_exit`).
-    - Segmented control: **`出口模式`** (`L3 全局接管` / `仅本地代理 127.0.0.1:7736`).
+    - Segmented control: **`出口模式`** (`L3 全局` / `仅本地代理`).
     - Toggle: **`允许局域网直连`** (`allow_lan`).
-    - Readout of local proxy address `127.0.0.1:7736` with click-to-copy (for Clash / Surge / browser / `HTTP_PROXY`).
+    - Display and copy the bound local proxy address for Clash, Surge, browsers or `HTTP_PROXY`. Show the configured address when the listener is stopped or using a daemon that predates `local_proxy_bound`.
 
 ---
 

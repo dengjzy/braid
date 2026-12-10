@@ -160,6 +160,10 @@ it('switches modes live, limits LAN controls to global mode and displays proxy r
     expect(section.queryByRole('switch', { name: '允许局域网直连' })).toBeNull();
     expect(section.getByText('运行中')).toBeVisible();
     expect(section.getByText('127.0.0.1:8899')).toBeVisible();
+    update({ use_node: 'nas', mode: 'proxy', local_proxy_listen: '127.0.0.1:8899', local_proxy_bound: '127.0.0.1:50123', proxy_active: true });
+    expect(section.getByText('127.0.0.1:50123')).toBeVisible();
+    fireEvent.click(section.getByRole('button', { name: '复制本地代理地址' }));
+    expect(writeText).toHaveBeenLastCalledWith('127.0.0.1:50123');
     fireEvent.click(section.getByRole('radio', { name: 'L3 全局' }));
     await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ mode: 'tun' }));
     update({ use_node: 'nas', local_proxy_listen: null, os_route_error: 'route failed', proxy_error: 'port busy' });

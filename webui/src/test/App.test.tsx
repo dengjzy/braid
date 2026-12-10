@@ -201,6 +201,15 @@ it('renders V2+V3 fusion overview, filters Links & Events, and displays all driv
   expect(screen.getByRole('heading', { name: 'Agent Bridge 与 WebMCP' })).toBeVisible();
 });
 
+it('shows the bound proxy port in the overview and topology when the preferred port is busy', async () => {
+  fixture({ use_node: 'nas', mode: 'proxy', proxy_active: true, local_proxy_bound: '127.0.0.1:50123' });
+  render(<App />);
+  const strip = within(await screen.findByRole('region', { name: '当前出口' }));
+  expect(strip.getByText('代理 127.0.0.1:50123')).toBeVisible();
+  const topology = within(screen.getByRole('region', { name: '网络拓扑' }));
+  expect(topology.getByText('代理 50123')).toBeVisible();
+});
+
 it('selects an exit from its card, switches modes and disconnects from the overview', async () => {
   const { fetcher } = fixture({});
   render(<App />);

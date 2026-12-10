@@ -63,6 +63,7 @@ export interface ExitNodeConfig {
 }
 
 export interface ExitNodeStatus extends ExitNodeConfig {
+  local_proxy_bound?: string | null;
   os_route_active: boolean;
   os_route_error?: string | null;
   proxy_active: boolean;
@@ -79,8 +80,10 @@ export interface ExitNodeEdit {
   local_proxy_listen?: string | null;
 }
 
-export function localProxyAddress(config: ExitNodeConfig): string | null {
-  return config.local_proxy_listen === undefined ? '127.0.0.1:7736' : config.local_proxy_listen;
+export function localProxyAddress({
+  local_proxy_bound, local_proxy_listen = '127.0.0.1:7736',
+}: Pick<ExitNodeStatus, 'local_proxy_bound' | 'local_proxy_listen'>): string | null {
+  return local_proxy_bound ?? local_proxy_listen;
 }
 
 export interface Status {
