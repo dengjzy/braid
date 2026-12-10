@@ -419,7 +419,8 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request> {
 fn invite(panel: &Panel) -> Result<String> {
     let config = BraidConfig::load(&panel.config_path)?;
     let identity = Identity::load(config.private_key_path(&panel.base))?;
-    let endpoints = crate::ticket::local_direct_endpoints(config.drivers.direct.listen);
+    let endpoints =
+        crate::ticket::local_direct_endpoints(config.drivers.direct.listen, config.overlay.cidr);
     Ok(crate::ticket::Ticket::of(&config, identity.public_key_string(), endpoints).encode())
 }
 

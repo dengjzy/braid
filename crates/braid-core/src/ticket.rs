@@ -10,6 +10,7 @@ use crate::identity::parse_public_key;
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -183,8 +184,9 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Addresses a peer can dial directly: the configured port on every usable local IPv4.
-pub fn local_direct_endpoints(listen: SocketAddr) -> Vec<SocketAddr> {
+/// Addresses a peer can dial directly: the configured port on every usable local IPv4,
+/// excluding the overlay itself, which a peer cannot reach before the tunnel exists.
+pub fn local_direct_endpoints(listen: SocketAddr, overlay: Ipv4Net) -> Vec<SocketAddr> {
     let port = listen.port();
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -192,7 +194,11 @@ pub fn local_direct_endpoints(listen: SocketAddr) -> Vec<SocketAddr> {
     let mut endpoints: Vec<SocketAddr> = interfaces
         .into_iter()
         .filter_map(|interface| match interface.addr {
-            if_addrs::IfAddr::V4(addr) if !addr.ip.is_loopback() && !addr.ip.is_link_local() => {
+            if_addrs::IfAddr::V4(addr)
+                if !addr.ip.is_loopback()
+                    && !addr.ip.is_link_local()
+                    && !overlay.contains(&addr.ip) =>
+            {
                 Some(SocketAddr::from((addr.ip, port)))
             }
             _ => None,

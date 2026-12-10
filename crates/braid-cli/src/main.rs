@@ -244,7 +244,7 @@ fn invite(config_path: &Path, endpoints: Vec<std::net::SocketAddr>) -> Result<Ti
         .context("configuration has no parent directory")?;
     let identity = Identity::load(config.private_key_path(base))?;
     let direct = if endpoints.is_empty() {
-        ticket::local_direct_endpoints(config.drivers.direct.listen)
+        ticket::local_direct_endpoints(config.drivers.direct.listen, config.overlay.cidr)
     } else {
         endpoints
     };
@@ -279,7 +279,28 @@ fn join(
             "[::]:7733".parse().context("listen address")?,
         )?;
     }
+    ensure_identity(config_path)?;
     invite(config_path, Vec::new())
+}
+
+/// A node cannot answer a ticket without a key, so create one when the config has none.
+fn ensure_identity(config_path: &Path) -> Result<()> {
+    let config = BraidConfig::load(config_path)?;
+    let base = config_path
+        .parent()
+        .context("configuration has no parent directory")?;
+    let path = config.private_key_path(base);
+    if path.exists() {
+        return Ok(());
+    }
+    let identity = Identity::generate();
+    identity.write(&path)?;
+    eprintln!(
+        "Generated {} for {}",
+        identity.public_key_string(),
+        path.display()
+    );
+    Ok(())
 }
 
 fn hostname_from_uname() -> Option<String> {
