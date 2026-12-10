@@ -224,13 +224,13 @@ mod tests {
     fn point_to_point_zero_netmask_is_not_a_subnet() {
         assert_eq!(
             host_ipv4_subnet(
-                "10.160.196.36".parse().unwrap(),
+                "192.0.2.36".parse().unwrap(),
                 "255.255.254.0".parse().unwrap()
             ),
-            Some("10.160.196.0/23".parse().unwrap())
+            Some("192.0.2.0/23".parse().unwrap())
         );
         assert_eq!(
-            host_ipv4_subnet("100.65.245.117".parse().unwrap(), Ipv4Addr::UNSPECIFIED),
+            host_ipv4_subnet("198.51.100.117".parse().unwrap(), Ipv4Addr::UNSPECIFIED),
             None
         );
     }
@@ -238,10 +238,7 @@ mod tests {
     #[test]
     fn overlap_detection_ignores_distant_subnets() {
         let overlay: Ipv4Net = "10.173.0.0/16".parse().unwrap();
-        assert!(!subnets_overlap(
-            overlay,
-            "10.160.196.0/23".parse().unwrap()
-        ));
+        assert!(!subnets_overlap(overlay, "192.0.2.0/23".parse().unwrap()));
         assert!(subnets_overlap(overlay, "10.173.4.0/24".parse().unwrap()));
     }
 }
