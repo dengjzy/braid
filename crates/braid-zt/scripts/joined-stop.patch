@@ -1,0 +1,191 @@
+--- a/include/ZeroTierSockets.h
++++ b/include/ZeroTierSockets.h
+@@ -1737,6 +1737,10 @@
+  */
+ ZTS_API int ZTCALL zts_node_stop();
+ 
++// Braid adapter for a707ea6. Caller holds the exclusive libzt lease.
++ZTS_API int ZTCALL zts_braid_node_join();
++ZTS_API int ZTCALL zts_braid_ssize_size();
++
+ /**
+  * @brief Stop all background threads, bring down all transport services, free all
+  *     resources. After calling this function an application restart will be
+--- a/src/Controls.cpp
++++ b/src/Controls.cpp
+@@ -559,9 +559,54 @@
+     return NULL;
+ }
+ 
++// Braid serializes init/start/stop/join and does not install a callback.
++// terminate() clears _run before the service thread destroys zts_service.
++// Keep the handle so a fresh node cannot race that asynchronous destruction.
++#if defined(__WINDOWS__)
++static HANDLE braid_service_thread;
++#else
++static pthread_t braid_service_thread;
++#endif
++static bool braid_join_pending = false;
++
++int zts_braid_ssize_size()
++{
++    return (int)sizeof(ssize_t);
++}
++
++int zts_braid_node_join()
++{
++    if (! braid_join_pending) {
++        return ZTS_ERR_SERVICE;
++    }
++    // _runNodeService takes service_m during teardown. Never hold it here.
++#if defined(__WINDOWS__)
++    if (WaitForSingleObject(braid_service_thread, INFINITE) != WAIT_OBJECT_0 ||
++        ! CloseHandle(braid_service_thread)) {
++        return ZTS_ERR_SERVICE;
++    }
++#else
++    if (pthread_join(braid_service_thread, NULL) != 0) {
++        return ZTS_ERR_SERVICE;
++    }
++#endif
++    if (zts_service) {
++        return ZTS_ERR_SERVICE;
++    }
++#if defined(__WINDOWS__)
++    // Keep Winsock available to the service until it releases its sockets.
++    WSACleanup();
++#endif
++    braid_join_pending = false;
++    return ZTS_ERR_OK;
++}
++
+ int zts_node_start()
+ {
+     ACQUIRE_SERVICE_OFFLINE();
++    if (braid_join_pending) {
++        return ZTS_ERR_SERVICE;
++    }
+     // Start TCP/IP stack
+     zts_lwip_driver_init();
+     // Start callback thread
+@@ -585,18 +630,16 @@
+     }
+     // Start ZeroTier service
+ #if defined(__WINDOWS__)
+-    HANDLE serviceThread = CreateThread(NULL, 0, _runNodeService, (void*)NULL, 0, NULL);
+-    // TODO: Check success
++    braid_service_thread = CreateThread(NULL, 0, _runNodeService, (void*)NULL, 0, NULL);
++    if (! braid_service_thread) {
++        return ZTS_ERR_SERVICE;
++    }
+ #else
+-    pthread_t service_thread;
+-    if ((res = pthread_create(&service_thread, NULL, _runNodeService, (void*)NULL)) != 0) {}
+-#endif
+-#if defined(__linux__)
+-    // pthread_setname_np(service_thread, ZTS_SERVICE_THREAD_NAME);
+-#endif
+-    if (res != ZTS_ERR_OK) {
+-        zts_events->clrState(ZTS_STATE_NODE_RUNNING);
++    if (pthread_create(&braid_service_thread, NULL, _runNodeService, (void*)NULL) != 0) {
++        return ZTS_ERR_SERVICE;
+     }
++#endif
++    braid_join_pending = true;
+     zts_events->setState(ZTS_STATE_NODE_RUNNING);
+     return ZTS_ERR_OK;
+ }
+@@ -624,9 +667,6 @@
+     ACQUIRE_SERVICE(ZTS_ERR_SERVICE);
+     zts_events->clrState(ZTS_STATE_NODE_RUNNING);
+     zts_service->terminate();
+-#if defined(__WINDOWS__)
+-    WSACleanup();
+-#endif
+     return ZTS_ERR_OK;
+ }
+ 
+--- a/src/NodeService.hpp
++++ b/src/NodeService.hpp
+@@ -30,6 +30,7 @@
+ #include "ZeroTierSockets.h"
+ #include "version.h"
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -239,7 +240,7 @@
+     /** Lock to control access to service run state */
+     Mutex _run_m;
+     // Set to false to force service to stop
+-    volatile bool _run;
++    std::atomic<bool> _run;
+     /** Lock to control access to termination reason */
+     Mutex _termReason_m;
+     // Termination status information
+@@ -267,7 +268,7 @@
+     int _rootsDataLen = 0;
+ 
+     /** Whether the node has successfully come online */
+-    bool _nodeIsOnline;
++    std::atomic<bool> _nodeIsOnline;
+ 
+     /** Whether we allow the NodeService to generate events for the user */
+     bool _eventsEnabled;
+--- a/src/NodeService.cpp
++++ b/src/NodeService.cpp
+@@ -204,6 +204,12 @@
+ 
+ NodeService::~NodeService()
+ {
++    // Controls.cpp destroys the service under service_m after run() exits,
++    // including failed trial binds. No startup code or API call can race us.
++    delete _node;
++    _node = (Node*)0;
++    memset(_publicIdStr, 0, ZT_IDENTITY_STRING_BUFFER_LENGTH);
++    memset(_secretIdStr, 0, ZT_IDENTITY_STRING_BUFFER_LENGTH);
+     _binder.closeAll(_phy);
+ #ifdef ZT_USE_MINIUPNPC
+     delete _portMapper;
+@@ -250,7 +256,10 @@
+             cb.eventCallback = SnodeEventCallback;
+             cb.pathCheckFunction = SnodePathCheckFunction;
+             cb.pathLookupFunction = SnodePathLookupFunction;
+-            _node = new Node(this, (void*)0, &cb, OSUtils::now());
++            Node* node = new Node(this, (void*)0, &cb, OSUtils::now());
++            // Publish under the same lock that getNodeId() takes.
++            Mutex::Lock publish(_run_m);
++            _node = node;
+         }
+ 
+         unsigned int minPort = (_randomPortRangeStart ? _randomPortRangeStart : 20000);
+@@ -530,8 +539,6 @@
+         default:
+             break;
+     }
+-    delete _node;
+-    _node = (Node*)0;
+     return _termReason;
+ }
+ 
+@@ -552,17 +559,8 @@
+     _run_m.lock();
+     _run = false;
+     _run_m.unlock();
+-    _nodeId = 0x0;
+-    _primaryPort = 0;
+-    _homePath.clear();
+-    _allowNetworkCaching = true;
+-    _allowPeerCaching = true;
+-    _allowIdentityCaching = true;
+-    _allowRootSetCaching = true;
+-    memset(_publicIdStr, 0, ZT_IDENTITY_STRING_BUFFER_LENGTH);
+-    memset(_secretIdStr, 0, ZT_IDENTITY_STRING_BUFFER_LENGTH);
+-    _interfacePrefixBlacklist.clear();
+-    _events->disable();
++    // Only request termination. The service may still be initializing its
++    // identity, binding a port or accessing storage on its own thread.
+     _phy.whack();
+ }
+ 

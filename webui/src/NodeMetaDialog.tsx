@@ -95,13 +95,13 @@ function NodeMetaDialogInner({
     setPending(true);
     setError('');
     try {
-      await put<NodeMetaResponse>(`/api/nodes/${encodeURIComponent(target.name)}/meta`, {
+      const { synced } = await put<NodeMetaResponse>(`/api/nodes/${encodeURIComponent(target.name)}/meta`, {
         note: note.trim() || null,
         tags: nextTags,
       });
       await refresh();
       toaster.success(`已保存 ${target.name} 的备注与标签`, {
-        description: '已写入本地配置并加密同步给所有在线节点。',
+        description: `本机配置已生效，备注同步${synced ? '已开启' : '未开启'}。`,
       });
       onClose();
     } catch (cause) {
@@ -123,7 +123,7 @@ function NodeMetaDialogInner({
         <div className="meta-dialog-head">
           <div>
             <DialogTitle className="mono">{target.name}{target.isSelf ? '（本机）' : ''} · 备注与标签</DialogTitle>
-            <DialogDescription>保存到 braid.yaml 并通过加密控制帧同步至全网节点，无需重启。</DialogDescription>
+            <DialogDescription>保存到 braid.yaml 后立即生效。开启备注同步时会向其他在线节点发送这些信息。</DialogDescription>
           </div>
           <DialogClose aria-label="关闭备注与标签窗口">关闭</DialogClose>
         </div>
@@ -198,11 +198,11 @@ function NodeMetaDialogInner({
               type="submit"
               className="primary"
               aria-label={`保存 ${target.name} 备注与标签`}
-              data-agent-confirm={`更新节点 ${target.name} 的备注与标签并同步至全网`}
+              data-agent-confirm={`更新节点 ${target.name} 的备注与标签，开启备注同步时会向其他在线节点发送这些信息`}
               disabled={pending}
               aria-busy={pending}
             >
-              {pending ? '正在同步…' : '保存并同步'}
+              {pending ? '正在保存…' : '保存'}
             </Button>
           </div>
         </form>

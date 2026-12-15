@@ -18,6 +18,8 @@ const SAMPLE_COUNT: usize = 30;
 const EVENT_CAPACITY: usize = 256;
 const EWMA_WEIGHT: f64 = 0.2;
 const BETTER_COST_ROUNDS: u8 = 3;
+const EXPLANATION_PACKET_BYTES: usize = 96;
+const MAX_BACKUP_LOSS_RATE: f64 = 0.2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,42 @@ pub struct LinkStatus {
     pub tcp: bool,
     pub primary: bool,
     pub backup: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteReason {
+    NoPath,
+    NoBackup,
+    MissingRtt,
+    RttDiffTooHigh,
+    BackupLossTooHigh,
+    RateLimitReached,
+    Duplicate,
+}
+
+/// Prediction for the next IPv4 packet, assuming it is already classified as SmallInteractive.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RouteExplanation {
+    pub online_paths: usize,
+    pub primary: Option<String>,
+    /// Best other online path. Only used for this packet when `duplicate` is true.
+    pub backup: Option<String>,
+    pub packet_bytes: usize,
+    pub duplicate: bool,
+    /// First blocking condition in the planner (path availability, egress, RTT, then loss).
+    pub reason: RouteReason,
+    pub primary_rtt_ms: Option<f64>,
+    pub backup_rtt_ms: Option<f64>,
+    /// Backup minus primary, including negative differences.
+    pub rtt_diff_ms: Option<f64>,
+    pub max_rtt_diff_ms: f64,
+    pub backup_loss_rate: Option<f64>,
+    pub max_backup_loss_rate: f64,
+    /// Last second of peer egress across all classes, including the proposed packet once.
+    /// None if there is no primary or the total is at least `rate_limit_bytes_per_sec`.
+    pub projected_egress_bytes: Option<usize>,
+    pub rate_limit_bytes_per_sec: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -194,9 +232,25 @@ impl LinkRouter {
         self.record(event);
     }
 
-    pub fn mark_online(&mut self, peer: &str, link: &str, _now: Instant) {
+    /// A verified peer has replaced a temporary endpoint. Transfer the
+    /// primary first so routing can never hold the ID of a missing link.
+    pub(crate) fn forget_link(&mut self, peer: &str, link: &str, now: Instant) {
+        self.mark_offline(peer, link, now);
+        if let Some(routes) = self.peers.get_mut(peer) {
+            routes.links.remove(link);
+            if routes.candidate.as_ref().is_some_and(|(id, _)| id == link) {
+                routes.candidate = None;
+            }
+        }
+    }
+
+    pub fn mark_online(&mut self, peer: &str, link: &str, now: Instant) {
         if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
-            if link.state != LinkState::Sleeping {
+            if link.offline && link.state != LinkState::Sleeping {
+                // A fresh transport should probe immediately. Repeated online
+                // reports must not reset the backoff of an unreachable peer.
+                link.backoff = MIN_BACKOFF;
+                link.retry_at = now;
                 link.offline = false;
             }
         }
@@ -217,7 +271,7 @@ impl LinkRouter {
         self.record(event);
     }
 
-    /// Reset handshake backoff. The link can send when the sidecar reports online.
+    /// Reset handshake backoff. The link can send when the channel reports online.
     pub fn mark_waking(&mut self, peer: &str, link: &str, now: Instant) {
         if let Some(link) = self.peers.get_mut(peer).and_then(|p| p.links.get_mut(link)) {
             if link.state == LinkState::Sleeping {
@@ -310,24 +364,50 @@ impl LinkRouter {
                 }
             }
             PacketClass::SmallInteractive => {
-                let backup = routes.best_up(Some(&primary));
+                let route = routes.interactive_route();
                 let mut plan = vec![primary];
-                if let Some((id, link)) = backup {
-                    let primary_rtt = routes.links[&plan[0]].metrics.rtt_ms;
-                    let eligible_rtt = link.metrics.rtt_ms.zip(primary_rtt).is_some_and(
-                        |(backup_rtt, primary_rtt)| {
-                            backup_rtt - primary_rtt < self.dup_max_rtt_diff_ms
-                        },
-                    );
-                    if routes.egress.total < self.dup_rate_limit
-                        && eligible_rtt
-                        && link.metrics.loss() < 0.2
-                    {
-                        plan.push(id.to_owned());
-                    }
+                let reason = route.reason(
+                    routes.egress.total,
+                    self.dup_rate_limit,
+                    self.dup_max_rtt_diff_ms,
+                );
+                if let (RouteReason::Duplicate, Some((id, _))) = (reason, route.backup) {
+                    plan.push(id.to_owned());
                 }
                 plan
             }
+        }
+    }
+
+    /// Simulate the next 96-byte interactive packet without recording traffic or waking links.
+    pub fn explain(&self, peer: &str, now: Instant) -> RouteExplanation {
+        let routes = self.peers.get(peer);
+        let route = routes
+            .map(PeerRoutes::interactive_route)
+            .unwrap_or_default();
+        let projected = routes.map_or(0, |routes| {
+            routes.egress.projected_total(EXPLANATION_PACKET_BYTES, now)
+        });
+        let reason = route.reason(projected, self.dup_rate_limit, self.dup_max_rtt_diff_ms);
+        RouteExplanation {
+            online_paths: self.up_link_count(peer),
+            primary: route.primary.map(|(id, _)| id.to_owned()),
+            backup: route.backup.map(|(id, _)| id.to_owned()),
+            packet_bytes: EXPLANATION_PACKET_BYTES,
+            duplicate: reason == RouteReason::Duplicate,
+            reason,
+            primary_rtt_ms: route.primary.and_then(|(_, link)| link.metrics.rtt_ms),
+            backup_rtt_ms: route.backup.and_then(|(_, link)| link.metrics.rtt_ms),
+            rtt_diff_ms: route.rtt_diff_ms(),
+            max_rtt_diff_ms: self.dup_max_rtt_diff_ms,
+            backup_loss_rate: route
+                .backup
+                .filter(|(_, link)| !link.metrics.samples.is_empty())
+                .map(|(_, link)| link.metrics.loss()),
+            max_backup_loss_rate: MAX_BACKUP_LOSS_RATE,
+            projected_egress_bytes: (route.primary.is_some() && projected < self.dup_rate_limit)
+                .then_some(projected),
+            rate_limit_bytes_per_sec: self.dup_rate_limit,
         }
     }
 
@@ -414,6 +494,42 @@ impl LinkRouter {
     }
 }
 
+/// Borrow the elected primary and its best alternative without cloning path IDs on the data plane.
+#[derive(Default)]
+struct InteractiveRoute<'a> {
+    primary: Option<(&'a str, &'a Link)>,
+    backup: Option<(&'a str, &'a Link)>,
+}
+
+impl InteractiveRoute<'_> {
+    fn rtt_diff_ms(&self) -> Option<f64> {
+        Some(self.backup?.1.metrics.rtt_ms? - self.primary?.1.metrics.rtt_ms?)
+    }
+
+    fn reason(&self, egress: usize, rate_limit: usize, max_rtt_diff_ms: f64) -> RouteReason {
+        if self.primary.is_none() {
+            return RouteReason::NoPath;
+        }
+        let Some((_, backup)) = self.backup else {
+            return RouteReason::NoBackup;
+        };
+        if egress >= rate_limit {
+            return RouteReason::RateLimitReached;
+        }
+        match self.rtt_diff_ms() {
+            None => RouteReason::MissingRtt,
+            Some(diff) if diff < max_rtt_diff_ms => {
+                if backup.metrics.loss() < MAX_BACKUP_LOSS_RATE {
+                    RouteReason::Duplicate
+                } else {
+                    RouteReason::BackupLossTooHigh
+                }
+            }
+            Some(_) => RouteReason::RttDiffTooHigh,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PeerRoutes {
     links: BTreeMap<String, Link>,
@@ -471,6 +587,16 @@ impl PeerRoutes {
                     .then_with(|| left_id.cmp(right_id))
             })
             .map(|(id, link)| (id.as_str(), link))
+    }
+
+    fn interactive_route(&self) -> InteractiveRoute<'_> {
+        let Some(primary) = self.primary.as_deref() else {
+            return InteractiveRoute::default();
+        };
+        InteractiveRoute {
+            primary: Some((primary, &self.links[primary])),
+            backup: self.best_up(Some(primary)),
+        }
     }
 
     fn top_two(&self) -> Vec<String> {
@@ -872,11 +998,27 @@ impl EgressRate {
         }
     }
 
+    fn expired(sent: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(sent) >= Duration::from_secs(1)
+    }
+
+    /// Mirror record's expiry without evicting samples. Only totals below the limit are exact.
+    fn projected_total(&self, bytes: usize, now: Instant) -> usize {
+        let mut total = self.total;
+        for &(sent, size) in &self.samples {
+            if !Self::expired(sent, now) {
+                break;
+            }
+            total -= size;
+        }
+        total.saturating_add(bytes)
+    }
+
     fn record(&mut self, bytes: usize, now: Instant) {
         while self
             .samples
             .front()
-            .is_some_and(|(sent, _)| now.saturating_duration_since(*sent) >= Duration::from_secs(1))
+            .is_some_and(|(sent, _)| Self::expired(*sent, now))
         {
             if let Some((_, expired)) = self.samples.pop_front() {
                 self.total -= expired;
@@ -972,6 +1114,152 @@ mod tests {
             panic!("expected probe");
         };
         router.probe_ack(&peer, &link, sequence, sent + Duration::from_millis(rtt_ms));
+    }
+
+    fn measured_router(limit: usize, now: Instant, primary_ms: f64, backup_ms: f64) -> LinkRouter {
+        let mut router = router(limit);
+        for (id, ms) in [("primary", primary_ms), ("backup", backup_ms)] {
+            router.add_link(PEER, id, false, false, now);
+            router.mark_established(PEER, id, now);
+            let routes = router.peers.get_mut(PEER).unwrap();
+            routes.links.get_mut(id).unwrap().metrics.record(Some(ms));
+        }
+        router
+    }
+
+    #[test]
+    fn explanation_distinguishes_missing_paths_and_missing_measurements() {
+        let now = Instant::now();
+        let mut router = router(4096);
+        let empty = router.explain(PEER, now);
+        assert_eq!(empty.reason, RouteReason::NoPath);
+        assert_eq!(empty.online_paths, 0);
+        assert_eq!(empty.primary, None);
+        assert_eq!(empty.projected_egress_bytes, None);
+        assert!(!router.peers.contains_key(PEER));
+
+        router.add_link(PEER, LINK, false, false, now);
+        assert_eq!(router.explain(PEER, now), empty);
+        router.mark_established(PEER, LINK, now);
+        let single = router.explain(PEER, now);
+        assert_eq!(single.reason, RouteReason::NoBackup);
+        assert_eq!(single.primary.as_deref(), Some(LINK));
+        assert_eq!(single.backup, None);
+        assert!(!single.duplicate);
+
+        router.add_link(PEER, "backup", false, false, now);
+        router.mark_established(PEER, "backup", now);
+        let missing = router.explain(PEER, now);
+        assert_eq!(missing.reason, RouteReason::MissingRtt);
+        assert_eq!(missing.rtt_diff_ms, None);
+        assert_eq!(missing.backup_loss_rate, None);
+        assert_eq!(missing.backup.as_deref(), Some("backup"));
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 96, now),
+            [LINK]
+        );
+        router.mark_sleeping(PEER, "backup", now);
+        assert_eq!(router.explain(PEER, now).reason, RouteReason::NoBackup);
+    }
+
+    #[test]
+    fn explanation_uses_elected_primary_signed_rtt_and_strict_limits() {
+        let now = Instant::now();
+        // A much faster backup has not yet won the primary election.
+        let mut router = measured_router(4096, now, 220.0, 20.0);
+        let before = router.links(PEER);
+        let events = router.events(EVENT_CAPACITY);
+        let route = router.explain(PEER, now);
+        assert_eq!(route.online_paths, 2);
+        assert_eq!(route.primary.as_deref(), Some("primary"));
+        assert_eq!(route.backup.as_deref(), Some("backup"));
+        assert_eq!(route.rtt_diff_ms, Some(-200.0));
+        assert_eq!(route.packet_bytes, 96);
+        assert_eq!(route.projected_egress_bytes, Some(96));
+        assert_eq!(route.reason, RouteReason::Duplicate);
+        assert!(route.duplicate);
+        assert_eq!(router.explain(PEER, now), route);
+        assert!(!router.peer_is_active(PEER, now));
+        assert_eq!(router.links(PEER), before);
+        assert_eq!(router.events(EVENT_CAPACITY), events);
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 96, now),
+            ["primary", "backup"]
+        );
+        assert_eq!(router.explain(PEER, now).projected_egress_bytes, Some(192));
+
+        let mut slow = measured_router(4096, now, 20.0, 170.0);
+        let route = slow.explain(PEER, now);
+        assert_eq!(route.rtt_diff_ms, Some(route.max_rtt_diff_ms));
+        assert_eq!(route.reason, RouteReason::RttDiffTooHigh);
+        assert_eq!(
+            slow.plan(PEER, PacketClass::SmallInteractive, 96, now),
+            ["primary"]
+        );
+        let json = serde_json::to_value(&route).unwrap();
+        assert_eq!(json["reason"], "rtt_diff_too_high");
+        assert_eq!(
+            serde_json::from_value::<RouteExplanation>(json).unwrap(),
+            route
+        );
+
+        let mut lossy = measured_router(4096, now, 20.0, 20.0);
+        let routes = lossy.peers.get_mut(PEER).unwrap();
+        let metrics = &mut routes.links.get_mut("backup").unwrap().metrics;
+        for _ in 0..3 {
+            metrics.record(Some(20.0));
+        }
+        metrics.record(None);
+        let route = lossy.explain(PEER, now);
+        assert_eq!(route.backup_loss_rate, Some(0.2));
+        assert_eq!(route.reason, RouteReason::BackupLossTooHigh);
+        assert_eq!(
+            lossy.plan(PEER, PacketClass::SmallInteractive, 96, now),
+            ["primary"]
+        );
+    }
+
+    #[test]
+    fn explanation_projects_all_peer_egress_without_expiring_or_charging_samples() {
+        let start = Instant::now();
+        let mut router = measured_router(128, start, 10.0, 20.0);
+        router.plan(PEER, PacketClass::Bulk, 4096, start);
+        let later = start + Duration::from_millis(500);
+        router.plan(PEER, PacketClass::TcpControl, 31, later);
+        let samples = router.peers[PEER].egress.samples.clone();
+        let blocked = router.explain(PEER, start + Duration::from_millis(999));
+        assert_eq!(blocked.reason, RouteReason::RateLimitReached);
+        assert_eq!(blocked.projected_egress_bytes, None);
+        assert!(!blocked.duplicate);
+
+        let now = start + Duration::from_secs(1);
+        let allowed = router.explain(PEER, now);
+        assert_eq!(allowed.projected_egress_bytes, Some(127));
+        assert!(allowed.duplicate);
+        let routes = &router.peers[PEER];
+        assert_eq!(routes.egress.samples, samples);
+        assert_eq!(routes.egress.total, 128);
+        assert_eq!(routes.last_data, Some(later));
+        assert_eq!(routes.control_bucket.tokens, 97.0);
+        assert_eq!(routes.control_bucket.updated, later);
+        assert_eq!(
+            router.plan(PEER, PacketClass::SmallInteractive, 96, now),
+            ["primary", "backup"]
+        );
+
+        for limit in [0, 96, 128] {
+            let mut router = measured_router(limit, now, 10.0, 20.0);
+            if limit == 128 {
+                router.plan(PEER, PacketClass::Bulk, 32, now);
+            }
+            let route = router.explain(PEER, now);
+            assert_eq!(route.reason, RouteReason::RateLimitReached);
+            assert_eq!(route.projected_egress_bytes, None);
+            assert_eq!(
+                router.plan(PEER, PacketClass::SmallInteractive, 96, now),
+                ["primary"]
+            );
+        }
     }
 
     #[test]

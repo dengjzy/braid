@@ -3,6 +3,7 @@
 
 use crate::config::{valid_node_name, DriverKind};
 use crate::identity::{format_public_key, parse_public_key, Identity};
+use crate::update::SignedReleaseManifest;
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -28,7 +29,16 @@ pub enum ControlMessage {
     MetaUpdate(SignedMeta),
     PeerAnnounce(SignedPeer),
     ExitCap(SignedExitCap),
+    ReleaseAnnounce(ReleaseOffer),
     SyncReq,
+}
+
+/// The authenticated sending peer offers its own overlay port for this signed binary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseOffer {
+    pub manifest: SignedReleaseManifest,
+    pub serve_port: u16,
 }
 
 /// A node's self-signed exit capability can be relayed without trusting the relay.
@@ -466,6 +476,71 @@ fn peer_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_offer_authenticates_manifest_fields_within_the_control_budget() {
+        use crate::update::{
+            ComponentKind, ReleaseSpec, MAX_RELEASE_BYTES, MAX_RELEASE_NOTES_CHARS,
+        };
+
+        let signer = Identity::from_seed([7; 32]);
+        let other = Identity::from_seed([8; 32]);
+        let spec = ReleaseSpec {
+            component: ComponentKind::Easytier,
+            target: "windows-x86_64".into(),
+            semver: "12.34.56".into(),
+            rank: u64::MAX,
+            proto_abi: u16::MAX,
+            notes: Some("🧶".repeat(MAX_RELEASE_NOTES_CHARS)),
+        };
+        let signed = SignedReleaseManifest::sign(
+            &signer,
+            &spec,
+            "ab".repeat(32),
+            MAX_RELEASE_BYTES,
+            u64::MAX,
+        )
+        .unwrap();
+        let offer = ControlMessage::ReleaseAnnounce(ReleaseOffer {
+            manifest: signed.clone(),
+            serve_port: u16::MAX,
+        });
+        let wire = offer.encode().unwrap();
+        assert!(wire.len() <= MAX_CONTROL_PAYLOAD_LEN);
+        assert_eq!(ControlMessage::decode(&wire).unwrap(), offer);
+        assert_eq!(signed.verify_signature_only().unwrap(), signer.public_key());
+        signed.verify(&[signer.public_key()]).unwrap();
+        assert!(signed.verify(&[other.public_key()]).is_err());
+        assert!(signed.verify(&[]).is_err());
+
+        let json = serde_json::to_value(&signed).unwrap();
+        for (field, value) in [
+            ("component", serde_json::json!("core")),
+            ("target", serde_json::json!("darwin-arm64")),
+            ("semver", serde_json::json!("12.34.57")),
+            ("rank", serde_json::json!(1)),
+            ("proto_abi", serde_json::json!(1)),
+            ("sha256", serde_json::json!("cd".repeat(32))),
+            ("size", serde_json::json!(1)),
+            (
+                "signer_pubkey",
+                serde_json::json!(other.public_key_string()),
+            ),
+            ("created_ms", serde_json::json!(1)),
+            ("notes", serde_json::json!("changed")),
+            ("signature", serde_json::json!(STANDARD.encode([0; 64]))),
+        ] {
+            let mut changed = json.clone();
+            changed[field] = value;
+            let changed: SignedReleaseManifest = serde_json::from_value(changed).unwrap();
+            assert!(
+                changed
+                    .verify(&[signer.public_key(), other.public_key()])
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn exit_cap_authenticates_the_owner_and_every_field_after_serialization() {

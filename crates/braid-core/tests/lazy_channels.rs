@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "embedded")))]
 
 #[path = "common/packets.rs"]
 #[allow(dead_code)]
@@ -496,8 +496,8 @@ struct Lab {
 
 impl Lab {
     async fn new() -> Self {
-        // Keep socket paths short and mock state inside the worktree.
-        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        // Respect the test runner’s private temporary directory.
+        let scratch = std::env::temp_dir();
         fs::create_dir_all(&scratch).unwrap();
         let root = tempfile::Builder::new()
             .prefix(".lc-")

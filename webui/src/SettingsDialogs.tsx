@@ -40,7 +40,7 @@ export function SettingsDialogs({ dialog, config, ...services }: DialogServices 
         {...services}
         key="restart"
         title="重启 Braid 服务？"
-        description={managed ? '隧道会短暂断开约 1 秒，systemd 会自动拉起并加载新配置。' : '当前由终端前台运行，请在原终端停止后重新启动。'}
+        description={managed ? '系统将重启 Braid 并重新加载配置，期间隧道连接会中断。' : '当前由终端前台运行，请在原终端停止后重新启动。'}
         label="确认重启"
         confirm="立即重启 Braid 后台服务，隧道连接将短暂中断"
         pendingAnnouncement="正在请求重启服务"
@@ -141,10 +141,10 @@ function TicketDialog({ onClose, refresh, toaster }: DialogServices) {
   async function joinPeer() {
     if (!preview || preview.conflict || previewing) return;
     await join.run(async () => {
-      await post('/api/join', { ticket: ticket.trim() });
+      const { synced } = await post<{ synced: boolean }>('/api/join', { ticket: ticket.trim() });
       await refresh();
       toaster.success(`已添加节点 ${preview.ticket.node}`, {
-        description: '已热加载并加密同步至全网其他在线节点，无需重启。',
+        description: `本机配置已生效，节点同步${synced ? '已开启' : '未开启'}。请在总览查看连接状态。`,
       });
       onClose();
     });
@@ -158,7 +158,7 @@ function TicketDialog({ onClose, refresh, toaster }: DialogServices) {
       <DialogBackdrop />
       <DialogContent className="settings-dialog ticket-dialog">
         <DialogTitle>添加节点 / 邀请码</DialogTitle>
-        <DialogDescription>将本机邀请码发给新机器，再导入对方返回的邀请码；开启集群同步后其他在线节点会自动感知。</DialogDescription>
+        <DialogDescription>将本机邀请码发给新机器，再导入对方返回的邀请码。开启节点同步后，Braid 会尝试将节点信息发送给其他在线节点。</DialogDescription>
         <Tabs defaultValue="invite" aria-label="邀请码步骤">
           <TabsList aria-label="邀请码步骤" className="settings-tabs">
             <TabsTab value="invite">本机邀请码</TabsTab>
@@ -170,7 +170,7 @@ function TicketDialog({ onClose, refresh, toaster }: DialogServices) {
                 <Field>
                   <FieldLabel>本机邀请码</FieldLabel>
                   <Textarea className="mono" value={invite.ticket} readOnly aria-label="本机邀请码" />
-                  <FieldDescription>新机器运行 <code>braid join &lt;邀请码&gt; --ip &lt;内网 IP&gt;</code> 后即可返回对方邀请码。</FieldDescription>
+                  <FieldDescription>在新机器上运行 <code>braid join &lt;邀请码&gt; --config braid.yaml --ip &lt;未占用的 Braid IP&gt;</code>，将输出的邀请码带回本机导入。</FieldDescription>
                 </Field>
                 <TicketDetails node={invite} />
                 <div className="actions">
@@ -201,7 +201,7 @@ function TicketDialog({ onClose, refresh, toaster }: DialogServices) {
                 <div className="ticket-preview">
                   <TicketDetails node={preview.ticket} />
                   {preview.conflict ? <FormError>{preview.conflict}</FormError> :
-                    <p className="muted">{preview.already_exists ? '该节点已存在，确认后将合并新地址并热更新。' : '校验通过，确认后将立即连接并同步给全网节点。'}</p>}
+                    <p className="muted">{preview.already_exists ? '该节点已存在，确认后将更新本机保存的节点信息。' : '校验通过，确认后将在本机添加该节点并尝试连接。'}</p>}
                 </div>
               )}
               <div className="actions">
@@ -209,7 +209,7 @@ function TicketDialog({ onClose, refresh, toaster }: DialogServices) {
                 <Button
                   className="primary"
                   aria-label="确认添加节点"
-                  data-agent-confirm={`导入已校验节点${preview ? ` ${preview.ticket.node}` : ''}并写入 braid.yaml，同时加密同步给全网`}
+                  data-agent-confirm={`导入已校验节点${preview ? ` ${preview.ticket.node}` : ''}并写入 braid.yaml，开启节点同步时会向其他在线节点发送节点信息`}
                   disabled={!preview || Boolean(preview.conflict) || previewing || join.pending}
                   onClick={joinPeer}
                 >{join.pending ? '正在添加…' : '确认添加'}</Button>

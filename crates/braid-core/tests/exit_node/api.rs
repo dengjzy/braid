@@ -150,3 +150,39 @@ async fn exit_settings_persist_and_apply_live() {
     pair.dell.shutdown().await.unwrap();
     pair.ubuntu.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn exit_check_is_explicit_fixed_and_tied_to_the_live_selection() {
+    let pair = start_pair().await;
+    let ui = panel(&pair.dell, &pair.dell_path).await;
+    let endpoint = "/api/exit-node/check";
+    let before = std::fs::read(&pair.dell_path).unwrap();
+    let check = json!({"peer": "ubuntu", "mode": "tun"});
+    assert_eq!(request(ui.addr(), "GET", endpoint, None).await.status, 405);
+    assert_eq!(
+        request(ui.addr(), "POST", endpoint, Some(&check))
+            .await
+            .status,
+        409
+    );
+    let injected = json!({"peer":"ubuntu","mode":"proxy","target":"127.0.0.1:9999"});
+    assert_eq!(
+        request(ui.addr(), "POST", endpoint, Some(&injected))
+            .await
+            .status,
+        400
+    );
+    let invalid = edit(
+        &ui,
+        json!({"use_node":"ubuntu","mode":"proxy","local_proxy_listen":null}),
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(before, std::fs::read(&pair.dell_path).unwrap());
+    update(&ui, json!({"use_node":"ubuntu","mode":"tun"})).await;
+    let result = request(ui.addr(), "POST", endpoint, Some(&check)).await;
+    assert_eq!(result.status, 400);
+    assert!(result.body.contains("route is not installed"));
+    pair.dell.shutdown().await.unwrap();
+    pair.ubuntu.shutdown().await.unwrap();
+}

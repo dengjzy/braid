@@ -48,11 +48,52 @@ pub struct BraidConfig {
     #[serde(default)]
     pub mesh: MeshConfig,
     #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
     pub exit_node: ExitNodeConfig,
     #[serde(default)]
     pub lazy: LazyConfig,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    pub enabled: bool,
+    pub trusted_signers: Vec<String>,
+    pub serve_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_dir: Option<PathBuf>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trusted_signers: Vec::new(),
+            serve_port: 7737,
+            store_dir: None,
+        }
+    }
+}
+
+impl UpdateConfig {
+    pub fn trusted_keys(&self) -> Result<Vec<VerifyingKey>> {
+        ensure!(self.serve_port != 0, "update.serve_port must be nonzero");
+        let mut unique = HashSet::new();
+        self.trusted_signers
+            .iter()
+            .map(|value| {
+                let key = parse_public_key(value).context("invalid trusted release signer")?;
+                ensure!(
+                    unique.insert(key.to_bytes()),
+                    "duplicate trusted release signer"
+                );
+                Ok(key)
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -150,6 +191,7 @@ impl BraidConfig {
         );
         validate_meta_fields(self.note.as_deref(), &self.tags)?;
         self.exit_node.validate(self)?;
+        self.update.trusted_keys()?;
         ensure!(
             self.overlay.cidr.contains(&self.overlay.ip),
             "overlay IP {} is outside {}",
@@ -165,6 +207,8 @@ impl BraidConfig {
             "routing hysteresis must be between 0 and 1"
         );
         self.lazy.validate()?;
+        #[cfg(feature = "embedded")]
+        self.drivers.validate_embedded()?;
 
         let mut ips = HashSet::from([self.overlay.ip]);
         let mut keys = HashSet::new();
@@ -195,6 +239,15 @@ impl BraidConfig {
             self.private_key
                 .as_deref()
                 .unwrap_or(Path::new("identity.key")),
+        )
+    }
+
+    pub fn update_store_dir(&self, base: &Path) -> PathBuf {
+        base.join(
+            self.update
+                .store_dir
+                .as_deref()
+                .unwrap_or(Path::new("releases")),
         )
     }
 }
@@ -461,7 +514,22 @@ pub struct DriversConfig {
     pub zerotier: ZerotierConfig,
 }
 
+/// A pin authenticating a separate executable cannot authenticate linked code.
+/// Keep the error typed so offline diagnosis never needs to print untrusted YAML.
+#[cfg(feature = "embedded")]
+#[derive(Debug, thiserror::Error)]
+#[error("drivers.{0}.sha256 pins a separate executable. {0} is built into Braid. Verify the whole Braid release and remove this incompatible pin before enabling the channel.")]
+pub struct IncompatiblePin(pub DriverKind);
+
 impl DriversConfig {
+    #[cfg(feature = "embedded")]
+    pub(crate) fn validate_embedded(&self) -> Result<()> {
+        for (driver, options) in self.sidecars() {
+            ensure!(options.sha256.is_none(), IncompatiblePin(driver));
+        }
+        Ok(())
+    }
+
     pub fn sidecars(&self) -> impl Iterator<Item = (DriverKind, &SidecarOptions)> {
         self.sidecar_options()
             .into_iter()
@@ -542,7 +610,7 @@ impl DriversConfig {
         ]
     }
 
-    /// Resolve credentials in the core and send their values over the control socket.
+    /// Resolve credentials in the core before passing settings to the driver.
     pub fn driver_options(&self, kind: DriverKind, base_dir: &Path) -> Result<Map<String, Value>> {
         let mut json = self.public_options(kind);
         let (credential, file) = match kind {
@@ -772,6 +840,115 @@ mod tests {
     use crate::identity::Identity;
 
     const OVERLAY: &str = "node: laptop\noverlay:\n  cidr: 10.173.0.0/16\n  ip: 10.173.0.20\n";
+
+    #[test]
+    fn late_panel_response_cannot_overwrite_newer_saved_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        fs::write(&path, OVERLAY).unwrap();
+        BraidConfig::apply_node_meta(&path, "laptop", Some("new"), &["ok".into()], 42).unwrap();
+        let saved = fs::read(&path).unwrap();
+        BraidConfig::apply_node_meta(&path, "laptop", None, &[], 41).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn membership_persistence_respects_local_metadata_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        fs::write(&path, format!("{OVERLAY}mesh: {{sync_metadata: false}}\n")).unwrap();
+        let signer = Identity::generate();
+        let peer_key = Identity::generate().public_key();
+        let record = |direct| {
+            SignedPeer::sign(
+                &signer,
+                "nas".into(),
+                "10.173.0.10".parse().unwrap(),
+                peer_key,
+                direct,
+                BTreeMap::new(),
+                Some("remote"),
+                &["work".into()],
+                42,
+            )
+            .unwrap()
+        };
+        assert!(BraidConfig::upsert_synced_peer(&path, &record(vec![])).unwrap());
+        let fresh = BraidConfig::load(&path).unwrap();
+        let peer = &fresh.peers["nas"];
+        assert!(peer.note.is_none() && peer.tags.is_empty());
+        assert_eq!(peer.meta_updated_ms, 0);
+
+        BraidConfig::apply_node_meta(&path, "nas", Some("mine"), &["home".into()], 7).unwrap();
+        let addr = "127.0.0.1:7733".parse().unwrap();
+        assert!(BraidConfig::upsert_synced_peer(&path, &record(vec![addr])).unwrap());
+        let updated = BraidConfig::load(&path).unwrap();
+        let peer = &updated.peers["nas"];
+        assert_eq!(peer.static_direct, [addr]);
+        assert_eq!(peer.note.as_deref(), Some("mine"));
+        assert_eq!(peer.tags, ["home"]);
+        assert_eq!(peer.meta_updated_ms, 7);
+    }
+
+    #[test]
+    fn release_trust_validation_and_atomic_config_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let path = base.join("braid.yaml");
+        let defaults = BraidConfig::from_yaml(OVERLAY).unwrap();
+        assert_eq!(defaults.update, UpdateConfig::default());
+        assert_eq!(defaults.update_store_dir(base), base.join("releases"));
+        let original = format!("{OVERLAY}update: {{store_dir: cache/packages}}\n");
+        fs::write(&path, &original).unwrap();
+        let key = Identity::generate().public_key_string();
+        for keys in [
+            vec!["invalid".into()],
+            vec![format!("ed25519:{}", "A".repeat(43))],
+            vec![key.clone(), key.trim_end_matches('=').into()],
+        ] {
+            let edit = UpdateConfigEdit {
+                trusted_signers: Some(keys),
+                ..Default::default()
+            };
+            assert!(BraidConfig::apply_update_config_edit(&path, &edit).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let edit = UpdateConfigEdit {
+            enabled: Some(false),
+            serve_port: Some(8100),
+            trusted_signers: Some(vec![key.clone()]),
+        };
+        let updated = BraidConfig::apply_update_config_edit(&path, &edit).unwrap();
+        assert_eq!(updated.update_store_dir(base), base.join("cache/packages"));
+        assert_eq!(updated.update, BraidConfig::load(&path).unwrap().update);
+        assert_eq!(
+            updated.update.trusted_keys().unwrap(),
+            [parse_public_key(&key).unwrap()]
+        );
+        assert!(!updated.update.enabled);
+        assert_eq!(updated.update.serve_port, 8100);
+    }
+
+    #[test]
+    fn only_existing_sidecar_hash_pins_follow_a_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let old = "1".repeat(64);
+        let new = "2".repeat(64);
+        let original = format!("{OVERLAY}drivers:\n  vnt: {{sha256: '{old}'}}\n");
+        fs::write(&path, &original).unwrap();
+        assert!(
+            !BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Easytier, &new)
+                .unwrap()
+        );
+        assert!(
+            BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Vnt, "../oops").is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Vnt, &new).unwrap());
+        let config = BraidConfig::load(&path).unwrap();
+        assert_eq!(config.drivers.vnt.process.sha256, Some(new));
+    }
 
     #[test]
     fn exit_defaults_and_role_validation() {
@@ -1232,6 +1409,24 @@ pub struct ExitNodeEdit {
     pub local_proxy_listen: Option<Option<SocketAddr>>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfigEdit {
+    pub enabled: Option<bool>,
+    pub trusted_signers: Option<Vec<String>>,
+    pub serve_port: Option<u16>,
+}
+
+impl From<UpdateConfig> for UpdateConfigEdit {
+    fn from(config: UpdateConfig) -> Self {
+        Self {
+            enabled: Some(config.enabled),
+            trusted_signers: Some(config.trusted_signers),
+            serve_port: Some(config.serve_port),
+        }
+    }
+}
+
 fn deserialize_listen_edit<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<SocketAddr>>, D::Error> {
@@ -1400,6 +1595,58 @@ pub struct RoutingEdit {
 }
 
 impl BraidConfig {
+    pub fn apply_update_config_edit(
+        path: &Path,
+        edit: &UpdateConfigEdit,
+    ) -> Result<Self, EditError> {
+        let _guard = config_edit_lock();
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut config = Self::from_yaml(&text)?;
+        if let Some(enabled) = edit.enabled {
+            config.update.enabled = enabled;
+        }
+        if let Some(keys) = &edit.trusted_signers {
+            config.update.trusted_signers.clone_from(keys);
+        }
+        if let Some(port) = edit.serve_port {
+            config.update.serve_port = port;
+        }
+        config
+            .update
+            .trusted_keys()
+            .map_err(|err| EditError::invalid(err.to_string()))?;
+        let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
+        document["update"] = serde_yaml::to_value(&config.update)?;
+        rewrite(path, &serde_yaml::to_string(&document)?)?;
+        Ok(config)
+    }
+
+    /// Follow a release swap on a driver whose binary was explicitly pinned.
+    pub fn update_driver_sha256_if_pinned(
+        path: &Path,
+        driver: DriverKind,
+        new_sha256: &str,
+    ) -> Result<bool> {
+        ensure!(driver != DriverKind::Direct, "direct has no sidecar binary");
+        ensure!(
+            new_sha256.len() == 64 && new_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid sidecar SHA-256"
+        );
+        let _guard = config_edit_lock();
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
+        let pin = &document["drivers"][driver.as_str()]["sha256"];
+        if pin.is_null() {
+            return Ok(false);
+        }
+        ensure!(pin.is_string(), "invalid sidecar SHA-256 pin");
+        document["drivers"][driver.as_str()]["sha256"] = new_sha256.into();
+        let rendered = serde_yaml::to_string(&document)?;
+        Self::from_yaml(&rendered)?;
+        rewrite(path, &rendered)?;
+        Ok(true)
+    }
+
     pub fn apply_exit_node_edit(path: &Path, edit: &ExitNodeEdit) -> Result<Self, EditError> {
         let _guard = config_edit_lock();
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -1700,8 +1947,20 @@ impl BraidConfig {
                 .and_then(serde_yaml::Value::as_mapping_mut)
                 .ok_or_else(|| EditError::not_found(format!("unknown node {name}")))?
         };
+        // The panel may finish persisting an earlier response after a newer edit.
+        // Equal timestamps are resolved by the engine using signer IDs.
+        if target
+            .get("meta_updated_ms")
+            .and_then(serde_yaml::Value::as_u64)
+            .is_some_and(|saved| saved > updated_ms)
+        {
+            return Ok(());
+        }
         write_meta_fields(target, clean_note.as_deref(), &clean_tags, updated_ms);
         let rendered = serde_yaml::to_string(&document)?;
+        if rendered == text {
+            return Ok(());
+        }
         BraidConfig::from_yaml(&rendered).map_err(|error| {
             EditError::invalid(format!("edited configuration is invalid: {error:#}"))
         })?;
@@ -1786,7 +2045,7 @@ impl BraidConfig {
                     entry.insert("underlay".into(), serde_yaml::Value::Mapping(map));
                 }
             }
-            if record.updated_ms > existing_cfg.meta_updated_ms {
+            if current.mesh.sync_metadata && record.updated_ms > existing_cfg.meta_updated_ms {
                 let note = record.note_option();
                 write_meta_fields(entry, note.as_deref(), &record.tags, record.updated_ms);
                 changed = true;
@@ -1838,8 +2097,10 @@ impl BraidConfig {
                     entry.insert("underlay".into(), serde_yaml::Value::Mapping(map));
                 }
             }
-            let note = record.note_option();
-            write_meta_fields(&mut entry, note.as_deref(), &record.tags, record.updated_ms);
+            if current.mesh.sync_metadata && record.updated_ms > 0 {
+                let note = record.note_option();
+                write_meta_fields(&mut entry, note.as_deref(), &record.tags, record.updated_ms);
+            }
             peers.insert(
                 serde_yaml::Value::from(record.name.clone()),
                 serde_yaml::Value::Mapping(entry),

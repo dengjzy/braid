@@ -51,6 +51,10 @@ pub struct ExitRouteManager {
 }
 
 impl ExitRouteManager {
+    pub(crate) fn tun_name(&self) -> Option<&str> {
+        self.tun_name.as_deref()
+    }
+
     pub fn new(tun_name: Option<String>, _direct: Option<Arc<DirectTransport>>) -> Self {
         Self {
             tun_name,
@@ -350,12 +354,12 @@ impl ExitRouteManager {
                         serde_json::to_string(path)?
                     );
                 } else {
-                    self.os_route_error = Some("no dedicated Braid cgroup v2 for sidecar marking; using direct socket marks and peer host routes".into());
+                    self.os_route_error = Some("no dedicated Braid cgroup v2 for channel marking. Using Direct socket marks and peer host routes".into());
                 }
                 if let Err(error) = self.nft_table("braid_client", &format!(
                     "chain output {{ type route hook output priority mangle; policy accept;\n{rule}\n}}"
                 )) {
-                    self.os_route_error = Some(format!("sidecar marking unavailable: {error:#}; using direct socket marks and peer host routes"));
+                    self.os_route_error = Some(format!("channel marking unavailable ({error:#}). Using Direct socket marks and peer host routes"));
                 }
                 self.ip_rule(&["pref", "5000", "fwmark", &mark, "lookup", "main"])?;
                 self.ip_rule(&["pref", "5100", "to", &overlay, "lookup", "main"])?;

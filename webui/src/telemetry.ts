@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, errorMessage, historyKey, post } from './api';
-import type { Component, Config, ExitNodeEdit, ExitNodeStatus, Histories, Status } from './api';
+import { api, errorMessage, getUpdates, historyKey, isEmbedded, post, visibleUpdates } from './api';
+import type { Component, Config, ExitNodeEdit, ExitNodeStatus, Histories, Status, UpdatesStatus } from './api';
 
 export const POLL_INTERVAL = 1_500;
 const SAMPLE_LIMIT = 60;
@@ -34,11 +34,14 @@ export function useTelemetry() {
   const [config, setConfig] = useState<Config | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const configRequest = useRef<AbortController | null>(null);
+  const [updates, setUpdates] = useState<UpdatesStatus | null>();
+  const [updatesError, setUpdatesError] = useState<string | null>(null);
+  const updatesRequest = useRef<AbortController | null>(null);
   const exitRequest = useRef<AbortController | null>(null);
   const lastExitEdit = useRef<ExitNodeStatus | null>(null);
   const [exitNodeBusy, setExitNodeBusy] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refreshConfig = useCallback(async () => {
     configRequest.current?.abort();
     const request = new AbortController();
     configRequest.current = request;
@@ -54,6 +57,35 @@ export function useTelemetry() {
       if (configRequest.current === request) configRequest.current = null;
     }
   }, []);
+
+  const refreshUpdates = useCallback(async () => {
+    updatesRequest.current?.abort();
+    const request = new AbortController();
+    updatesRequest.current = request;
+    try {
+      const next = await getUpdates({ signal: request.signal });
+      if (!request.signal.aborted) {
+        setUpdates(next);
+        setUpdatesError(null);
+      }
+    } catch (error) {
+      if (!request.signal.aborted) setUpdatesError(errorMessage(error));
+    } finally {
+      if (updatesRequest.current === request) updatesRequest.current = null;
+    }
+  }, []);
+
+  const onUpdatesChange = useCallback((next: UpdatesStatus) => {
+    // An older poll must never replace the state returned by a live edit or scan.
+    updatesRequest.current?.abort();
+    updatesRequest.current = null;
+    setUpdates(next);
+    setUpdatesError(null);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    await Promise.all([refreshConfig(), refreshUpdates()]);
+  }, [refreshConfig, refreshUpdates]);
 
   const editExitNode = useCallback(async (edit: ExitNodeEdit) => {
     if (exitRequest.current) throw new Error('正在更新出口节点');
@@ -108,7 +140,8 @@ export function useTelemetry() {
           if (!signal.aborted) setLive((previous) => ({ ...previous, componentError: errorMessage(error) }));
         }).finally(() => { componentsPending = false; });
       }
-      if (!configRequest.current) void refresh();
+      if (!configRequest.current) void refreshConfig();
+      if (!updatesRequest.current) void refreshUpdates();
     }
 
     poll();
@@ -118,10 +151,15 @@ export function useTelemetry() {
       request.abort();
       configRequest.current?.abort();
       configRequest.current = null;
+      updatesRequest.current?.abort();
+      updatesRequest.current = null;
       exitRequest.current?.abort();
       exitRequest.current = null;
     };
-  }, [refresh]);
+  }, [refreshConfig, refreshUpdates]);
 
-  return { ...live, config, configError, refresh, editExitNode, exitNodeBusy };
+  // Apply the same filter to polls, scans and edits before counting upgrades
+  // or mounting controls (including controls on inactive tabs).
+  const offers = updates && visibleUpdates(updates, isEmbedded(live.status, live.components, updates));
+  return { ...live, config, configError, updates: offers, updatesError, onUpdatesChange, refresh, editExitNode, exitNodeBusy };
 }

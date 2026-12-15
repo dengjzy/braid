@@ -21,7 +21,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 pub(super) fn mock_sidecar_tempdir() -> TempDir {
     // Keep the control socket path below Darwin's Unix socket path limit.
-    tempfile::tempdir_in("/tmp").unwrap()
+    tempfile::tempdir().unwrap()
 }
 
 pub(super) fn mock_sidecar_options(

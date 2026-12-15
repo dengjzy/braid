@@ -159,6 +159,107 @@ fn only_the_owner_can_sign_a_capability() {
 }
 
 #[tokio::test]
+async fn proxy_tracks_loss_and_recovery_without_rebinding_the_listener() {
+    let mut pair = start_pair().await;
+    let client = pair.dell.handle();
+    let mut cfg = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    cfg.use_node = Some("ubuntu".into());
+    cfg.mode = ExitMode::Proxy;
+    let initial = client.update_exit_node(cfg).await.unwrap();
+    assert!(initial.tun_name.is_none());
+    assert!(initial.proxy_active && initial.local_proxy_bound.is_some());
+
+    // One real mesh packet puts the route in active probe mode.
+    let marker = packet(DELL, UBUNTU, 64);
+    pair.dell_port.send(marker.clone()).await.unwrap();
+    assert_delivery(&mut pair.ubuntu_port, &marker).await;
+    pair.ubuntu.shutdown().await.unwrap();
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let status = client.status().await.unwrap();
+            let peer = &status.peers["ubuntu"];
+            if peer.links.iter().all(|link| !link.state.is_up()) {
+                assert!(peer.can_exit && peer.session_ids.is_some());
+                assert!(!status.exit_node.proxy_active);
+                assert_eq!(
+                    status.exit_node.local_proxy_bound,
+                    initial.local_proxy_bound
+                );
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("lost last route while retaining the signed advertisement");
+
+    let (restored, _port) = start_test_node(
+        &pair._dir.path().join("restored/braid.yaml"),
+        "ubuntu",
+        Identity::load(pair.ubuntu_path.with_file_name("identity.key")).unwrap(),
+        &Identity::load(pair.dell_path.with_file_name("identity.key")).unwrap(),
+        pair.dell.direct_addr(),
+    )
+    .await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let status = client.status().await.unwrap();
+            if status.exit_node.proxy_active {
+                assert!(status.peers["ubuntu"].links.iter().any(|link| link.primary));
+                assert_eq!(
+                    status.exit_node.local_proxy_bound,
+                    initial.local_proxy_bound
+                );
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("proxy resumed after the same peer reconnected");
+    restored.shutdown().await.unwrap();
+    pair.dell.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn revoked_exit_drops_internet_packets_before_planning_and_keeps_mesh_connectivity() {
+    let mut pair = start_pair().await;
+    let client = pair.dell.handle();
+    let mut cfg = BraidConfig::load(&pair.dell_path).unwrap().exit_node;
+    cfg.use_node = Some("ubuntu".into());
+    client.update_exit_node(cfg).await.unwrap();
+    pair.ubuntu
+        .handle()
+        .update_exit_node(ExitNodeConfig::default())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while client.status().await.unwrap().peers["ubuntu"].can_exit {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let denied = packet(DELL, INTERNET, 64);
+    let marker = packet(DELL, UBUNTU, 64);
+    pair.dell_port.send(denied).await.unwrap();
+    pair.dell_port.send(marker.clone()).await.unwrap();
+    assert_delivery(&mut pair.ubuntu_port, &marker).await;
+    let status = client.status().await.unwrap();
+    assert_eq!(status.exit_node.config.use_node.as_deref(), Some("ubuntu"));
+    assert!(!status.exit_node.proxy_active);
+    // The receiver would also discard an Internet packet after withdrawing
+    // its capability. Check that the sender only charged the mesh packet.
+    let route = status.peers["ubuntu"].explanation.as_ref().unwrap();
+    assert_eq!(
+        route.projected_egress_bytes,
+        Some(route.packet_bytes + marker.len())
+    );
+    pair.dell.shutdown().await.unwrap();
+    pair.ubuntu.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn exit_traffic_and_returns_obey_loop_guards_and_live_mode_switches() {
     let mut pair = start_pair().await;
     let client = pair.dell.handle();

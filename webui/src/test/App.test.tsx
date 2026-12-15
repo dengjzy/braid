@@ -10,7 +10,7 @@ const tailscale = 'tailscale/100.64.0.10:7733';
 const localTicket = 'braid1:current-ticket';
 const remoteTicket = 'braid1:remote-ticket';
 
-function fixture(exitConfig?: Partial<ExitNodeStatus>) {
+function fixture(exitConfig?: Partial<ExitNodeStatus>, cleanupError?: string) {
   const config: Config = {
     node: 'laptop',
     note: '主力笔记本',
@@ -75,7 +75,7 @@ function fixture(exitConfig?: Partial<ExitNodeStatus>) {
 
   if (exitConfig) {
     status.exit_node = {
-      advertise: false, mode: 'tun', allow_lan: true, exit_proxy_port: 7736,
+      advertise: false, mode: 'tun', allow_lan: true, exit_proxy_port: 7736, tun_name: 'braid0',
       local_proxy_listen: '127.0.0.1:7736', os_route_active: false, proxy_active: false, ...exitConfig,
     };
     status.peers.nas.can_exit = true;
@@ -92,8 +92,13 @@ function fixture(exitConfig?: Partial<ExitNodeStatus>) {
       const { clear_use_node, ...changes }: ExitNodeEdit = JSON.parse(String(init.body));
       const exit = { ...status.exit_node, ...changes };
       if (clear_use_node) exit.use_node = null;
-      exit.os_route_active = Boolean(exit.use_node && exit.mode === 'tun');
-      exit.proxy_active = Boolean(exit.use_node && exit.local_proxy_listen);
+      exit.os_route_active = exit.advertise || Boolean(exit.use_node && exit.mode === 'tun');
+      exit.local_proxy_bound = exit.use_node && exit.local_proxy_listen
+        ? (changes.local_proxy_listen ?? exit.local_proxy_bound ?? exit.local_proxy_listen)
+        : null;
+      exit.proxy_active = exit.advertise || Boolean(exit.local_proxy_bound && exit.use_node && status.peers[exit.use_node]?.can_exit);
+      exit.os_route_error = clear_use_node ? cleanupError ?? null : null;
+      exit.proxy_error = null;
       status.exit_node = config.exit_node = exit;
       return json({ ok: true, restart_required: false, exit_node: exit });
     }
@@ -149,7 +154,7 @@ function fixture(exitConfig?: Partial<ExitNodeStatus>) {
     return new Response(JSON.stringify({ error: `Unexpected request ${path}` }), { status: 404 });
   });
   vi.stubGlobal('fetch', fetcher);
-  return { config, status, fetcher };
+  return { config, status, components, fetcher };
 }
 
 function selectTab(name: string) {
@@ -170,6 +175,9 @@ it('renders V2+V3 fusion overview, filters Links & Events, and displays all driv
 
   // Expand inline endpoint matrix
   const nasCard = screen.getByRole('region', { name: '节点 nas' });
+  expect(within(nasCard).queryByText('NetBird')).toBeNull();
+  expect(within(nasCard).getByText('Tailscale')).toBeVisible();
+  expect(within(nasCard).getByText('断开')).toBeVisible();
   fireEvent.click(within(nasCard).getByRole('button', { name: '展开 nas 明细' }));
   expect(within(nasCard).getByText('192.168.1.10:7733')).toBeVisible();
 
@@ -188,6 +196,8 @@ it('renders V2+V3 fusion overview, filters Links & Events, and displays all driv
 
   selectTab('设置');
   expect(screen.getByLabelText('本机名')).toHaveValue('laptop');
+  expect(screen.getByRole('switch', { name: 'Split DNS' })).toBeDisabled();
+  expect(screen.getByText(/暂未实现分流解析/)).toBeVisible();
   selectTab('通道');
   for (const name of ['Direct', 'Tailscale', 'NetBird', 'EasyTier', 'VNT', 'ZeroTier']) {
     expect(screen.getByRole('button', { name: new RegExp(name) })).toBeVisible();
@@ -197,139 +207,379 @@ it('renders V2+V3 fusion overview, filters Links & Events, and displays all driv
   expect(screen.getByLabelText('Tailscale 密钥', { exact: true })).toBeInTheDocument();
   selectTab('路由');
   expect(screen.getByLabelText('切换迟滞')).toBeVisible();
+  expect(screen.getByText(/评分相同时/)).toBeVisible();
   selectTab('系统与 Agent');
   expect(screen.getByRole('heading', { name: 'Agent Bridge 与 WebMCP' })).toBeVisible();
 });
 
+it('treats a sleeping channel as normal in the overview, link filters, and settings', async () => {
+  const { status, components } = fixture();
+  status.peers.nas.links[1] = { id: tailscale, state: 'asleep' };
+  status.peers.nas.links.push({ id: 'direct/192.168.1.99:7733', state: 'down' });
+  components[1] = { driver: 'tailscale', state: 'sleeping', residency: [], sidecar: null };
+  render(<App />);
+  expect(await screen.findByRole('button', { name: /Tailscale.*按需休眠/ })).toBeVisible();
+  expect(within(screen.getByRole('region', { name: '节点 nas' })).getByText('按需休眠')).toBeVisible();
+  selectTab('链路');
+  const matrix = within(screen.getByRole('region', { name: '全部链路表' }));
+  fireEvent.click(screen.getByRole('radio', { name: '异常' }));
+  expect(matrix.getByText('断开')).toBeVisible();
+  expect(matrix.queryByText('按需休眠')).toBeNull();
+  fireEvent.click(screen.getByRole('radio', { name: '休眠' }));
+  expect(matrix.getByText('按需休眠')).toBeVisible();
+  expect(matrix.queryByText('断开')).toBeNull();
+  selectTab('设置');
+  selectTab('通道');
+  expect(screen.getByRole('button', { name: /Tailscale/ })).toHaveTextContent('按需休眠');
+});
+
+it('shows one process for linked channels and keeps their live details separate from saved settings', async () => {
+  const { status, components } = fixture();
+  Object.assign(status, { embedded: true, pid: 8123, rss_bytes: 123.5 * 1024 ** 2 });
+  components[0] = { driver: 'direct', embedded: true, state: 'running', direct_addr: '[::]:7733' };
+  components[1] = {
+    driver: 'tailscale', embedded: true, state: 'running', online: true, binary: null, residency: ['nas'],
+    sidecar: {
+      pid: null, sha256: null, start: { self_underlay_ip: '127.0.0.1', listen_port: 49152 },
+      restart_count: 2, key_expiry: '2040-05-01T00:00:00Z',
+    },
+  };
+  // Even stale compatibility fields and saved binary paths must stay hidden.
+  components.push({
+    driver: 'netbird', state: 'starting', binary: '/old/bin/braid-nb',
+    sidecar: { pid: 4242, sha256: 'a'.repeat(64), last_error: '本机端口被占用', restart_delay_ms: 500 },
+  }, { driver: 'easytier', embedded: true, state: 'sleeping', sidecar: null },
+  { driver: 'vnt', embedded: true, state: 'stopping' });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Tailscale.*127\.0\.0\.1/ }));
+  const summary = await screen.findByRole('region', { name: 'Braid 网络进程' });
+  expect(summary).toHaveTextContent('所有通道共用一个进程，可独立启停');
+  expect(summary).toHaveTextContent(/PID\s*8123/);
+  expect(summary).toHaveTextContent(/常驻内存\s*123\.5 MiB/);
+  const channels = screen.getByLabelText('通道列表');
+  expect(channels).toHaveTextContent(/实际监听端口\s*49152/);
+  expect(screen.getByLabelText('Tailscale 监听端口')).toHaveValue('7733');
+  expect(channels).toHaveTextContent(/通道重启次数\s*2/);
+  expect(channels).toHaveTextContent(/常驻原因\s*nas/);
+  expect(channels).toHaveTextContent('密钥到期');
+  expect(screen.getByRole('button', { name: /EasyTier/ })).toHaveTextContent('按需休眠');
+  expect(screen.getByRole('button', { name: /VNT/ })).toHaveTextContent('停止中');
+  for (const label of [/Direct/, /NetBird/, /EasyTier/, /ZeroTier/]) {
+    fireEvent.click(screen.getByRole('button', { name: label }));
+  }
+  expect(within(channels).getByRole('alert')).toHaveTextContent('本机端口被占用');
+  expect(channels).toHaveTextContent(/重试间隔\s*500 ms/);
+  expect(channels).not.toHaveTextContent(/PID|4242|常驻内存|程序|SHA-256|\/bin\/|内置/);
+  expect(screen.getAllByText('PID')).toHaveLength(1);
+  expect(screen.getAllByText('常驻内存')).toHaveLength(1);
+});
+
+it('distinguishes an offline running channel and omits unavailable process memory', async () => {
+  const { status, components } = fixture();
+  Object.assign(status, { embedded: true, pid: 101 });
+  components[1] = { driver: 'tailscale', embedded: true, state: 'running', online: false,
+    sidecar: { start: { self_underlay_ip: '127.0.0.1', listen_port: 41540 } } };
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Tailscale.*离线/ }));
+  expect(screen.getByRole('button', { name: /^Tailscale/, expanded: true })).toHaveTextContent('运行中 · 离线');
+  const summary = screen.getByRole('region', { name: 'Braid 网络进程' });
+  expect(summary).toHaveTextContent(/PID\s*101/);
+  expect(summary).not.toHaveTextContent(/内存|MiB/);
+});
+
+it('keeps obsolete config paths hidden while the first process and channel polls are pending', async () => {
+  const { fetcher, status, config } = fixture();
+  let deliver!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { deliver = resolve; });
+  fetcher.mockImplementation(async path => {
+    if (path === '/api/status') return pending;
+    if (path === '/api/config') return Response.json(config);
+    if (path === '/api/updates') return new Response(null, { status: 404 });
+    return Response.json([]);
+  });
+  window.history.replaceState(null, '', '/#components');
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /^Tailscale/ }));
+  const channels = screen.getByLabelText('通道列表');
+  expect(channels).not.toHaveTextContent(/程序|PID|\/bin\//);
+  await act(async () => deliver(Response.json({ ...status, embedded: true, pid: 2121 })));
+  expect(screen.getByRole('region', { name: 'Braid 网络进程' })).toHaveTextContent('2121');
+  expect(channels).not.toHaveTextContent(/程序|PID|\/bin\//);
+});
+
+it('shows local counters and an unconfirmed stop even without a compatibility snapshot', async () => {
+  const { components } = fixture();
+  components[0] = {
+    driver: 'direct', embedded: true, generation: 3, state: 'stopping', online: false,
+    restart_required: true, last_error: 'stop timed out', sidecar: null,
+    stats: {
+      tx_enqueued: 21, tx_packets: 17, tx_bytes: 1500, tx_queue: 3, tx_dropped: 5, tx_errors: 1,
+      rx_packets: 12, rx_bytes: 890, rx_queue: 0, rx_dropped: 2, rx_errors: 0, poll_errors: 4, queue_capacity: 256,
+    },
+  };
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Direct.*需重启 Braid/ }));
+  const channels = within(screen.getByLabelText('通道列表'));
+  expect(channels.getByRole('alert')).toHaveTextContent(/无法确认通道已停止.*重启 Braid.*stop timed out/);
+  expect(channels.getByText('实例序号').nextElementSibling).toHaveTextContent('3');
+  fireEvent.click(channels.getByText('Direct 本机收发统计'));
+  const stats = within(channels.getByRole('table', { name: 'Direct 本机收发统计' }));
+  expect(stats.getByRole('row', { name: /数据包/ })).toHaveTextContent(/17\s*12/);
+  expect(stats.getByRole('row', { name: /队列占用/ })).toHaveTextContent(/3 \/ 256\s*0 \/ 256/);
+  expect(stats.getByRole('row', { name: /本机丢弃/ })).toHaveTextContent(/5\s*2/);
+  expect(channels.getByText(/21 个包进入发送队列/)).toHaveTextContent(/状态查询失败 4 次.*无法据此确认对端已收到/);
+});
+
+function egress() {
+  return within(screen.getByRole('region', { name: '出网方式' }));
+}
+
+function exitEdits(fetcher: ReturnType<typeof fixture>['fetcher']) {
+  return fetcher.mock.calls
+    .filter(([path, init]) => path === '/api/exit-node' && init?.method === 'POST')
+    .map(([, init]) => JSON.parse(String(init?.body)) as ExitNodeEdit);
+}
+
+function applyExit() {
+  const apply = egress().getByRole('button', { name: '应用更改' });
+  expect(apply).toBeEnabled();
+  expect(apply).toHaveAttribute('data-agent-confirm');
+  fireEvent.click(apply);
+}
+
 it('shows the bound proxy port in the overview and topology when the preferred port is busy', async () => {
   fixture({ use_node: 'nas', mode: 'proxy', proxy_active: true, local_proxy_bound: '127.0.0.1:50123' });
   render(<App />);
-  const strip = within(await screen.findByRole('region', { name: '当前出口' }));
-  expect(strip.getByText('代理 127.0.0.1:50123')).toBeVisible();
+  const panel = await screen.findByRole('region', { name: '出网方式' });
+  expect(egress().getByRole('radio', { name: '指定应用' })).toBeChecked();
+  expect(panel).toHaveTextContent('127.0.0.1:50123');
+  expect(panel).not.toHaveTextContent('127.0.0.1:7736');
+  expect(egress().getByRole('button', { name: '复制本地代理地址' })).toBeEnabled();
+  expect(egress().getByRole('button', { name: '复制命令' })).toBeEnabled();
   const topology = within(screen.getByRole('region', { name: '网络拓扑' }));
-  expect(topology.getByText('代理 50123')).toBeVisible();
+  expect(topology.getByText('应用代理')).toBeVisible();
+  expect(topology.getByRole('button', { name: /编辑本机/ })).toHaveTextContent('代理 50123');
+  expect(topology.queryByText(/Internet/)).toBeNull();
 });
 
-it('selects an exit from its card, switches modes and disconnects from the overview', async () => {
+it('only checks on request and distinguishes the macOS proxy on 1082 from Braid on 7737', async () => {
+  const { fetcher } = fixture({
+    use_node: 'nas', mode: 'proxy', proxy_active: true, local_proxy_bound: '127.0.0.1:7737',
+  });
+  const serve = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((path, init) => {
+    if (path !== '/api/exit-node/check') return serve(path, init);
+    return Promise.resolve(Response.json({
+      mode: 'proxy', outcome: 'connected',
+      system: {
+        http: 'other', https: 'other', socks: 'other', automatic: false,
+        http_port: 1082, https_port: 1082, socks_port: 1082,
+      },
+    }));
+  });
+  render(<App />);
+  const panel = await screen.findByRole('region', { name: '出网方式' });
+  expect(panel).toHaveTextContent('127.0.0.1:7737');
+  expect(panel).not.toHaveTextContent('1082');
+  expect(fetcher.mock.calls.some(([url]) => url === '/api/exit-node/check')).toBe(false);
+  const check = egress().getByRole('button', { name: '检测代理出网' });
+  expect(check).toHaveAttribute('data-agent-confirm', expect.stringContaining('example.com:443'));
+  fireEvent.click(check);
+  const result = (await egress().findByText(/已通过该代理连到 example.com:443/)).closest('[role="status"]');
+  expect(fetcher).toHaveBeenCalledWith('/api/exit-node/check', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ peer: 'nas', mode: 'proxy' }),
+  }));
+  expect(result).toHaveTextContent('系统 HTTP 和 HTTPS 代理指向其他代理（端口 1082）');
+  expect(result).toHaveTextContent('SOCKS 指向其他代理（端口 1082）');
+  expect(result).toHaveTextContent('请在应用内指定 127.0.0.1:7737');
+  expect(panel).toHaveTextContent('系统代理指向其他地址');
+  expect(screen.getByRole('region', { name: '网络拓扑' })).toHaveTextContent('应用代理');
+  expect(panel).toHaveTextContent('127.0.0.1:7737');
+  fireEvent.click(egress().getByRole('radio', { name: '全局 IPv4' }));
+  expect(exitEdits(fetcher)).toEqual([]);
+  applyExit();
+  await waitFor(() => expect(egress().getByRole('button', { name: '检查系统路由' })).toBeVisible());
+  expect(egress().queryByText(/1082/)).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => url === '/api/exit-node/check')).toHaveLength(1);
+});
+
+it('previews card actions, cancels without writing, then submits one complete edit per mode', async () => {
   const { fetcher } = fixture({});
   render(<App />);
   const card = within(await screen.findByRole('region', { name: '节点 nas' }));
-  const topology = await screen.findByRole('region', { name: '网络拓扑' });
+  const topology = screen.getByRole('region', { name: '网络拓扑' });
   expect(card.getByText('EXIT')).toBeVisible();
-  expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull();
-  const enable = card.getByRole('button', { name: '设为出口 nas' });
-  expect(enable).toHaveAttribute('data-agent-confirm');
-  fireEvent.click(enable);
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  fireEvent.click(card.getByRole('button', { name: '设为出口 nas' }));
+  expect(egress().getByRole('radio', { name: '指定应用' })).toBeChecked();
+  expect(egress().getByRole('combobox', { name: '出口节点' })).toHaveValue('nas');
+  expect(egress().queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+  expect(topology).not.toHaveTextContent(/Internet|系统路由|应用代理/);
+  fireEvent.click(egress().getByRole('button', { name: '取消' }));
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(exitEdits(fetcher)).toEqual([]);
 
-  const strip = within(await screen.findByRole('region', { name: '当前出口' }));
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ use_node: 'nas' }),
-  }));
-  expect(strip.getByText('nas')).toBeVisible();
-  expect(strip.getByText('(10.173.0.10)')).toBeVisible();
-  expect(strip.getByText('L3 全局')).toBeVisible();
-  expect(card.getByRole('button', { name: '取消出口 nas' })).toHaveAttribute('data-agent-confirm');
-  expect(topology).toHaveTextContent('Internet');
+  fireEvent.click(card.getByRole('button', { name: '设为出口 nas' }));
+  applyExit();
+  await waitFor(() => expect(egress().getByRole('button', { name: '检测代理出网' })).toBeEnabled());
+  expect(exitEdits(fetcher)).toEqual([{ use_node: 'nas', mode: 'proxy' }]);
+  expect(screen.getByRole('region', { name: '出网方式' })).toHaveTextContent('127.0.0.1:7736');
+  expect(topology).toHaveTextContent('代理 7736');
+  expect(topology).not.toHaveTextContent('系统路由');
 
-  const proxy = strip.getByRole('button', { name: '切到代理' });
-  await waitFor(() => expect(proxy).toBeEnabled());
-  fireEvent.click(proxy);
-  expect(await strip.findByText('代理 127.0.0.1:7736')).toBeVisible();
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ mode: 'proxy' }),
-  }));
-  const globalMode = strip.getByRole('button', { name: '切到 L3' });
-  expect(globalMode).toHaveAttribute('data-agent-confirm');
-  await waitFor(() => expect(globalMode).toBeEnabled());
-  fireEvent.click(globalMode);
-  expect(await strip.findByText('L3 全局')).toBeVisible();
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ mode: 'tun' }),
-  }));
-  const disconnect = strip.getByRole('button', { name: '断开出口' });
-  expect(disconnect).toHaveAttribute('data-agent-confirm', '确定断开出口节点，恢复本机直连出网？');
-  await waitFor(() => expect(disconnect).toBeEnabled());
-  fireEvent.click(disconnect);
-  await waitFor(() => expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull());
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ clear_use_node: true }),
-  }));
-  expect(topology).not.toHaveTextContent('Internet');
-  expect(card.getByRole('button', { name: '设为出口 nas' })).toBeVisible();
+  fireEvent.click(egress().getByRole('radio', { name: '全局 IPv4' }));
+  expect(egress().getByRole('checkbox', { name: '允许局域网直连' })).toBeChecked();
+  expect(exitEdits(fetcher)).toHaveLength(1);
+  expect(topology).toHaveTextContent('代理 7736');
+  applyExit();
+  await waitFor(() => expect(egress().getByRole('button', { name: '检查系统路由' })).toBeEnabled());
+  expect(exitEdits(fetcher)[1]).toEqual({ use_node: 'nas', mode: 'tun', allow_lan: true });
+  expect(topology).toHaveTextContent('系统路由');
+  expect(topology).toHaveTextContent('IPv4 已安装');
+  expect(topology).not.toHaveTextContent(/Internet|应用代理/);
+
+  fireEvent.click(card.getByRole('button', { name: '取消出口 nas' }));
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(topology).toHaveTextContent('IPv4 已安装');
+  expect(exitEdits(fetcher)).toHaveLength(2);
+  applyExit();
+  await waitFor(() => expect(card.getByRole('button', { name: '设为出口 nas' })).toBeEnabled());
+  expect(exitEdits(fetcher)).toHaveLength(3);
+  expect(exitEdits(fetcher)[2]).toEqual({ clear_use_node: true });
+  expect(topology).not.toHaveTextContent(/Internet|系统路由|应用代理/);
+  expect(egress().queryByRole('button', { name: '检查系统路由' })).toBeNull();
 });
 
-it('shows route and proxy warnings even when the chosen exit stops advertising', async () => {
+it('shows route and proxy warnings after withdrawal and clears them only on successful disconnect', async () => {
   const { status, fetcher } = fixture({
     use_node: 'nas', os_route_error: '系统路由权限不足', proxy_error: '代理端口已占用',
   });
   status.peers.nas.can_exit = false;
   render(<App />);
-  const strip = within(await screen.findByRole('region', { name: '当前出口' }));
-  expect(strip.getByText('系统路由权限不足')).toBeVisible();
-  expect(strip.getByText('代理端口已占用')).toBeVisible();
+  const panel = await screen.findByRole('region', { name: '出网方式' });
+  expect(panel).toHaveTextContent('系统路由权限不足');
+  expect(panel).toHaveTextContent('本地代理：代理端口已占用');
+  expect(panel).toHaveTextContent('未开放出口');
+  expect(egress().queryByRole('button', { name: '检查系统路由' })).toBeNull();
+  expect(screen.getByRole('region', { name: '网络拓扑' })).not.toHaveTextContent(/Internet|系统路由|应用代理/);
   const card = within(screen.getByRole('region', { name: '节点 nas' }));
   expect(card.queryByText('EXIT')).toBeNull();
   fireEvent.click(card.getByRole('button', { name: '取消出口 nas' }));
-  await waitFor(() => expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull());
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ clear_use_node: true }),
-  }));
+  expect(exitEdits(fetcher)).toEqual([]);
+  applyExit();
+  await waitFor(() => expect(screen.getByRole('region', { name: '出网方式' })).not.toHaveTextContent(/系统路由权限不足|代理端口已占用/));
+  expect(exitEdits(fetcher)).toEqual([{ clear_use_node: true }]);
 });
 
-it('disables remote exit selection until local advertising has been stopped', async () => {
-  const { fetcher } = fixture({ advertise: true, exit_proxy_port: 9898 });
+it('blocks selecting an advertised exit without a live session', async () => {
+  const { status, fetcher } = fixture({});
+  status.peers.nas.session_ids = null;
   render(<App />);
-  const strip = await screen.findByRole('region', { name: '当前出口' });
-  expect(strip).toHaveTextContent('本机已开放为出口节点 · 代理端口 9898');
-  expect(screen.getByRole('region', { name: '网络拓扑' })).toHaveTextContent('EXIT 出口中');
-  const card = within(screen.getByRole('region', { name: '节点 nas' }));
-  const enable = card.getByRole('button', { name: '设为出口 nas' });
-  expect(enable).toBeDisabled();
-  expect(enable).toHaveAttribute('title', '本机正开放为出口，请先关闭');
-  const stop = within(strip).getByRole('button', { name: '关闭出口' });
+  const pick = await screen.findByRole('button', { name: '设为出口 nas' });
+  expect(pick).toBeDisabled();
+  fireEvent.click(pick);
+  expect(exitEdits(fetcher)).toEqual([]);
+});
+
+it('warns about an offline exit even while system routes are installed and keeps disconnect available', async () => {
+  const { status } = fixture({ use_node: 'nas', os_route_active: true });
+  status.peers.nas.links[0].state = 'down';
+  render(<App />);
+  const panel = await screen.findByRole('region', { name: '出网方式' });
+  expect(panel).toHaveTextContent(/出口节点离线.*系统仍装有出口路由/);
+  expect(egress().queryByRole('button', { name: '检查系统路由' })).toBeNull();
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeEnabled();
+  expect(screen.getByRole('region', { name: '网络拓扑' })).not.toHaveTextContent(/Internet|系统路由|应用代理/);
+});
+
+it('keeps a withdrawn proxy out of topology and prevents copying a stale address', async () => {
+  const { status } = fixture({
+    use_node: 'nas', mode: 'proxy', proxy_active: true, local_proxy_bound: '127.0.0.1:7737',
+  });
+  status.peers.nas.can_exit = false;
+  render(<App />);
+  const panel = await screen.findByRole('region', { name: '出网方式' });
+  expect(panel).toHaveTextContent('未开放出口');
+  expect(egress().queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+  expect(egress().queryByRole('button', { name: '复制命令' })).toBeNull();
+  expect(egress().queryByRole('button', { name: '检测代理出网' })).toBeNull();
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeEnabled();
+  expect(screen.getByRole('region', { name: '网络拓扑' })).not.toHaveTextContent(/Internet|系统路由|应用代理/);
+});
+
+it('keeps cleanup failures visible after clearing an exit selection', async () => {
+  const { status } = fixture({ use_node: 'nas', os_route_active: true }, '清理系统路由失败');
+  render(<App />);
+  await screen.findByRole('region', { name: '出网方式' });
+  fireEvent.click(egress().getByRole('radio', { name: '本机出网' }));
+  applyExit();
+  await waitFor(() => expect(egress().getByText(/清理系统路由失败/)).toBeVisible());
+  expect(status.exit_node?.use_node).toBeNull();
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(egress().getByRole('button', { name: '重试' })).toBeEnabled();
+  expect(screen.getByRole('region', { name: '网络拓扑' })).not.toHaveTextContent(/Internet|系统路由|应用代理/);
+});
+
+it('disables remote exit selection until local advertising has been stopped in settings', async () => {
+  const { fetcher } = fixture({ advertise: true, exit_proxy_port: 9898, os_route_active: true, proxy_active: true });
+  render(<App />);
+  await screen.findByRole('region', { name: '出网方式' });
+  expect(egress().getByRole('radio', { name: '指定应用' })).toBeDisabled();
+  expect(egress().getByRole('radio', { name: '全局 IPv4' })).toBeDisabled();
+  expect(egress().queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+  expect(screen.getByRole('region', { name: '网络拓扑' })).toHaveTextContent('提供出口');
+  expect(screen.getByRole('button', { name: '设为出口 nas' })).toBeDisabled();
+  selectTab('设置');
+  const settings = await screen.findByRole('region', { name: '出口节点设置' });
+  expect(settings).toHaveTextContent('9898');
+  const stop = within(settings).getByRole('switch', { name: '开放本机作为出口节点' });
   expect(stop).toHaveAttribute('data-agent-confirm');
   fireEvent.click(stop);
-  await waitFor(() => expect(enable).toBeEnabled());
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ advertise: false }),
-  }));
-  expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull();
+  await waitFor(() => expect(stop).not.toBeChecked());
+  expect(exitEdits(fetcher)).toEqual([{ advertise: false }]);
+  selectTab('总览');
+  await waitFor(() => expect(screen.getByRole('button', { name: '设为出口 nas' })).toBeEnabled());
+  expect(egress().getByRole('radio', { name: '指定应用' })).toBeEnabled();
 });
 
-it('keeps failed exit edits on the initiating card and allows retry', async () => {
+it('keeps a failed draft for retry and blocks duplicate submits while pending', async () => {
   const { fetcher } = fixture({});
   render(<App />);
-  const card = within(await screen.findByRole('region', { name: '节点 nas' }));
-  const enable = card.getByRole('button', { name: '设为出口 nas' });
+  fireEvent.click(await screen.findByRole('button', { name: '设为出口 nas' }));
   let respond!: (response: Response) => void;
   fetcher.mockImplementationOnce(() => new Promise<Response>((resolve) => { respond = resolve; }));
-  fireEvent.click(enable);
-  expect(enable).toBeDisabled();
-  expect(enable).toHaveTextContent('正在应用…');
+  const submit = egress().getByRole('button', { name: '应用更改' });
+  fireEvent.click(submit);
+  expect(submit).toBeDisabled();
+  fireEvent.click(submit);
+  expect(exitEdits(fetcher)).toHaveLength(1);
   await act(async () => respond(new Response(JSON.stringify({ error: '节点已离线' }), { status: 400 })));
-  expect(await card.findByRole('alert')).toHaveTextContent('节点已离线');
-  expect(enable).toBeEnabled();
-  expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull();
-  fireEvent.click(enable);
-  expect(await screen.findByRole('region', { name: '当前出口' })).toBeVisible();
-  expect(card.queryByRole('alert')).toBeNull();
+  expect(egress().getByText(/节点已离线/)).toBeVisible();
+  expect(egress().getByRole('radio', { name: '指定应用' })).toBeChecked();
+  expect(egress().getByRole('combobox', { name: '出口节点' })).toHaveValue('nas');
+  expect(screen.getByRole('button', { name: '设为出口 nas' })).toBeEnabled();
+  applyExit();
+  await waitFor(() => expect(egress().getByRole('button', { name: '检测代理出网' })).toBeEnabled());
+  expect(egress().queryByText(/节点已离线/)).toBeNull();
+  expect(exitEdits(fetcher)).toHaveLength(2);
 });
 
-it('requires Agent approval before setting a remote exit node', async () => {
+it('requires Agent approval for application of a previewed exit change', async () => {
   const { fetcher } = fixture({});
   render(<App />);
-  await screen.findByRole('button', { name: '设为出口 nas' });
+  fireEvent.click(await screen.findByRole('button', { name: '设为出口 nas' }));
+  const apply = egress().getByRole('button', { name: '应用更改' });
+  const warning = apply.getAttribute('data-agent-confirm');
+  expect(warning).toBeTruthy();
   let result!: ReturnType<typeof agent.act>;
-  await act(async () => { result = agent.act({ steps: [{ ref: '设为出口 nas', action: 'press' }] }); });
+  await act(async () => { result = agent.act({ steps: [{ ref: '应用更改', action: 'press' }] }); });
   const approval = await screen.findByRole('alertdialog', { name: '确认 Agent 操作' });
-  expect(approval).toHaveTextContent('确定使用 nas 作为出口节点？');
-  expect(fetcher.mock.calls.some(([url]) => url === '/api/exit-node')).toBe(false);
+  expect(approval).toHaveTextContent(warning!);
+  expect(exitEdits(fetcher)).toEqual([]);
   fireEvent.click(within(approval).getByRole('button', { name: '允许执行' }));
   expect((await act(() => result)).ok).toBe(true);
-  expect(await screen.findByRole('region', { name: '当前出口' })).toBeVisible();
-  expect(fetcher).toHaveBeenCalledWith('/api/exit-node', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ use_node: 'nas' }),
-  }));
+  await waitFor(() => expect(egress().getByRole('button', { name: '检测代理出网' })).toBeEnabled());
+  expect(exitEdits(fetcher)).toEqual([{ use_node: 'nas', mode: 'proxy' }]);
 });
 
 it('keeps a live exit edit when an earlier status poll delivers fresh link measurements', async () => {
@@ -353,15 +603,17 @@ it('keeps a live exit edit when an earlier status poll delivers fresh link measu
   await act(() => vi.advanceTimersByTimeAsync(1_500));
   expect(holdStatus).toBe(false);
   await act(async () => { fireEvent.click(card.getByRole('button', { name: '设为出口 nas' })); });
-  expect(screen.getByRole('region', { name: '当前出口' })).toHaveTextContent('nas');
+  await act(async () => { applyExit(); });
+  expect(egress().getByRole('button', { name: '检测代理出网' })).toBeVisible();
   await act(async () => { releasePoll(Response.json(beforeEdit)); });
-  expect(screen.getByRole('region', { name: '当前出口' })).toHaveTextContent('nas');
+  expect(egress().getByRole('button', { name: '检测代理出网' })).toBeVisible();
   expect(card.getByText('7.8', { exact: true })).toBeVisible();
 
-  status.exit_node!.use_node = null;
+  Object.assign(status.exit_node!, { use_node: null, proxy_active: false, local_proxy_bound: null });
   status.peers.nas.links[0].rtt_ms = 4.2;
   await act(() => vi.advanceTimersByTimeAsync(1_500));
-  expect(screen.queryByRole('region', { name: '当前出口' })).toBeNull();
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(egress().queryByRole('button', { name: '检测代理出网' })).toBeNull();
   expect(card.getByText('4.2', { exact: true })).toBeVisible();
 });
 
@@ -397,9 +649,40 @@ it('shows the node detail drawer and interactive per-round Ping results', async 
   fireEvent.click(within(drawer).getByRole('button', { name: '执行 nas 测速' }));
   const rounds = await within(drawer).findByRole('region', { name: '测速结果' });
   expect(within(rounds).getAllByRole('row')).toHaveLength(4);
+  expect(within(rounds).getByRole('row', { name: /Direct/ })).toHaveTextContent('3/3');
+  expect(within(rounds).getByRole('row', { name: /Tailscale/ })).toHaveTextContent('0/3');
+  expect(within(rounds).getAllByText('超时')).toHaveLength(3);
   expect(fetcher).toHaveBeenCalledWith('/api/ping', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ peer: 'nas', count: 3 }),
   }));
+});
+
+it('opens one report per node from Links and excludes skipped probes from the denominator', async () => {
+  const { fetcher } = fixture();
+  const serve = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((path, init) => path === '/api/ping'
+    ? Promise.resolve(Response.json({ peer: 'nas', rounds: [
+        { links: { [direct]: null, [tailscale]: null }, skipped: { [tailscale]: 'sleeping' }, fused_ms: null },
+        { links: { [direct]: null, [tailscale]: null }, skipped: { [tailscale]: 'no_session', [direct]: 'send_failed', fused: 'no_route' } },
+        { links: { [direct]: null, [tailscale]: null }, skipped: { [tailscale]: 'sleeping' }, fused_ms: null },
+      ] }))
+    : serve(path, init));
+  window.history.replaceState(null, '', '#links');
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: '测 nas 全部链路' }));
+  const drawer = await screen.findByRole('dialog', { name: 'nas · 节点详情' });
+  const report = within(await within(drawer).findByRole('region', { name: '测速结果' }));
+  expect(report.getByText('本次探测均无响应。')).toBeVisible();
+  const directRow = report.getByRole('row', { name: /Direct/ });
+  expect(directRow).toHaveTextContent('0/2');
+  expect(directRow).toHaveTextContent('本机发送失败');
+  expect(report.getByRole('row', { name: /融合探测/ })).toHaveTextContent('无可用路径');
+  expect(within(directRow).getAllByText('超时')).toHaveLength(2);
+  const asleepRow = report.getByRole('row', { name: /Tailscale/ });
+  expect(asleepRow).toHaveTextContent('未发送');
+  expect(within(asleepRow).getAllByText('休眠跳过')).toHaveLength(2);
+  expect(asleepRow).toHaveTextContent('无会话跳过');
+  expect(asleepRow).not.toHaveTextContent('超时');
 });
 
 it('previews a remote ticket and requires approval before an Agent joins it', async () => {
@@ -411,6 +694,7 @@ it('previews a remote ticket and requires approval before an Agent joins it', as
   fireEvent.click(screen.getByRole('button', { name: /添加节点 \/ 邀请码/ }));
   const dialog = await screen.findByRole('dialog', { name: /添加节点 \/ 邀请码/ });
   await waitFor(() => expect(within(dialog).getByDisplayValue(localTicket)).toBeInTheDocument());
+  expect(dialog).toHaveTextContent('--config braid.yaml');
   fireEvent.click(within(dialog).getByRole('tab', { name: /导入节点邀请码/ }));
   fireEvent.input(within(dialog).getByRole('textbox', { name: '节点邀请码' }), { target: { value: remoteTicket } });
   fireEvent.click(within(dialog).getByRole('button', { name: '校验邀请码' }));
@@ -508,6 +792,7 @@ it('requires Agent approval for an overlay save and the subsequent supervised re
   fireEvent.click(await screen.findByRole('button', { name: /立即重启/ }));
   const restartDialog = await screen.findByRole('alertdialog', { name: '重启 Braid 服务？' });
   expect(within(restartDialog).getByRole('button', { name: '确认重启' })).toBeVisible();
+  expect(restartDialog).not.toHaveTextContent(/systemd|1 秒/);
   await act(async () => { result = agent.act({ steps: [{ ref: '确认重启', action: 'press' }] }); });
   const restartApproval = await screen.findByRole('alertdialog', { name: '确认 Agent 操作' });
   expect(restartApproval).toHaveTextContent('隧道连接将短暂中断');
@@ -516,4 +801,79 @@ it('requires Agent approval for an overlay save and the subsequent supervised re
   expect((await act(() => result)).ok).toBe(false);
   expect(fetcher.mock.calls.some(([url]) => url === '/api/restart')).toBe(false);
   expect(restartDialog).toBeVisible();
+});
+
+it('shares a failed route lookup across panels, hides the path and accepts a fresh check', async () => {
+  const { fetcher } = fixture({ use_node: 'nas', os_route_active: true });
+  const serve = fetcher.getMockImplementation()!;
+  let match = false;
+  fetcher.mockImplementation((path, init) => path === '/api/exit-node/check'
+    ? Promise.resolve(Response.json({ mode: 'tun', route_matches: match })) : serve(path, init));
+  render(<App />);
+  const topology = await screen.findByRole('region', { name: '网络拓扑' });
+  expect(topology).toHaveTextContent('系统路由');
+  fireEvent.click(egress().getByRole('button', { name: '检查系统路由' }));
+  expect(await egress().findByText(/测试路由未走出口/)).toBeVisible();
+  expect(topology).not.toHaveTextContent('系统路由');
+  selectTab('设置');
+  await screen.findByRole('region', { name: '出口节点设置' });
+  expect(egress().getByText(/路由未经过 Braid/)).toBeVisible();
+  match = true;
+  fireEvent.click(egress().getByRole('button', { name: '检查系统路由' }));
+  expect(await egress().findByText(/未测试公网连通性/)).toBeVisible();
+  selectTab('总览');
+  expect(egress().getByText(/路由经过 Braid/)).toBeVisible();
+  expect(topology).toHaveTextContent('系统路由');
+  expect(exitEdits(fetcher)).toHaveLength(0);
+});
+
+it('invalidates the proxy report and hides copy controls when the status poll fails', async () => {
+  const { fetcher } = fixture({
+    use_node: 'nas', mode: 'proxy', local_proxy_bound: '127.0.0.1:8321', proxy_active: true,
+  });
+  let stale = false;
+  const serve = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((path, init) => {
+    if (path === '/api/status' && stale) return Promise.reject(new Error('daemon unavailable'));
+    if (path === '/api/exit-node/check') return Promise.resolve(Response.json({
+      mode: 'proxy', bound: '127.0.0.1:8321', outcome: 'timeout', system: null,
+    }));
+    return serve(path, init);
+  });
+  vi.useFakeTimers();
+  await act(async () => { render(<App />); });
+  const topology = screen.getByRole('region', { name: '网络拓扑' });
+  await act(async () => { fireEvent.click(egress().getByRole('button', { name: '检测代理出网' })); });
+  expect(egress().getByText(/代理出网测试失败/)).toBeVisible();
+  expect(topology).not.toHaveTextContent('应用代理');
+  stale = true;
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  expect(egress().getByText(/节点状态已过期/)).toBeVisible();
+  expect(egress().queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+  expect(egress().queryByRole('button', { name: '复制命令' })).toBeNull();
+  stale = false;
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  expect(egress().queryByText(/代理连接测试超时/)).toBeNull();
+  expect(egress().getByRole('button', { name: '检测代理出网' })).toBeEnabled();
+  expect(topology).toHaveTextContent('代理 8321');
+});
+
+it('does not carry a slow proxy check across a disconnect', async () => {
+  const { fetcher } = fixture({
+    use_node: 'nas', mode: 'proxy', local_proxy_bound: '127.0.0.1:8321', proxy_active: true,
+  });
+  const serve = fetcher.getMockImplementation()!;
+  let finish!: (response: Response) => void;
+  fetcher.mockImplementation((path, init) => path === '/api/exit-node/check'
+    ? new Promise<Response>(resolve => { finish = resolve; }) : serve(path, init));
+  render(<App />);
+  await screen.findByRole('region', { name: '出网方式' });
+  fireEvent.click(egress().getByRole('button', { name: '检测代理出网' }));
+  fireEvent.click(egress().getByRole('radio', { name: '本机出网' }));
+  applyExit();
+  await waitFor(() => expect(egress().getByRole('radio', { name: '本机出网' })).toBeEnabled());
+  await act(async () => finish(Response.json({ mode: 'proxy', system: null, outcome: 'connected' })));
+  expect(egress().queryByText(/已通过该代理/)).toBeNull();
+  expect(egress().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(exitEdits(fetcher)).toEqual([{ clear_use_node: true }]);
 });

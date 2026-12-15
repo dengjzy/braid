@@ -1,6 +1,6 @@
 import { createAgent, registerTools } from '@ui-sdk/react/agent';
 import type { AgentAction } from '@ui-sdk/react/agent';
-import { api, errorMessage, type Status } from './api';
+import { api, errorMessage, getUpdates, visibleUpdates, type Status } from './api';
 
 export type AgentAuditEntry = {
   timestamp: string;
@@ -28,21 +28,32 @@ type WebMcpStatus = {
 };
 
 type RegisteredTool = { name: string; source?: Window };
-const statusTool = {
-  name: 'braid_status',
-  description: '读取本机、节点链路和出口节点的实时状态。',
-  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  annotations: { readOnlyHint: true, untrustedContentHint: true },
-  async execute(_input: unknown, context?: { signal?: AbortSignal }) {
-    try {
-      return await api<Status>('/api/status', { signal: context?.signal });
-    } catch (cause) {
-      return { error: errorMessage(cause) };
-    }
-  },
-};
+
+function readOnlyTool(name: string, description: string, read: (init: RequestInit) => Promise<unknown>) {
+  return {
+    name, description,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, untrustedContentHint: true },
+    async execute(_input: unknown, context?: { signal?: AbortSignal }) {
+      try {
+        return await read({ signal: context?.signal });
+      } catch (cause) {
+        return { error: errorMessage(cause) };
+      }
+    },
+  };
+}
+
+const readTools = [
+  readOnlyTool('braid_status', '读取本机、节点链路和出口节点的实时状态。', init => api<Status>('/api/status', init)),
+  readOnlyTool('braid_updates', '读取本机版本、受信任发布公钥与可用加密更新。', async init => {
+    const updates = await getUpdates(init);
+    return updates && visibleUpdates(updates);
+  }),
+];
+
 type ModelContext = {
-  registerTool?: (tool: typeof statusTool, options: { signal: AbortSignal }) => Promise<void>;
+  registerTool?: (tool: ReturnType<typeof readOnlyTool>, options: { signal: AbortSignal }) => Promise<void>;
   getTools?: () => Promise<RegisteredTool[]>;
   addEventListener?: EventTarget['addEventListener'];
   removeEventListener?: EventTarget['removeEventListener'];
@@ -178,7 +189,7 @@ async function checkTools() {
     // Some contexts expose discovery without permission to list tools.
   }
   if (disposed || request !== statusRequest) return;
-  updateWebMcpStatus([...agent.tools, statusTool].every(tool => tools.some(
+  updateWebMcpStatus([...agent.tools, ...readTools].every(tool => tools.some(
     registered => registered.name === tool.name && (!registered.source || registered.source === window),
   )));
 }
@@ -190,7 +201,7 @@ try {
   if (modelContext?.registerTool) {
     updateWebMcpStatus(false, true);
     if (modelContext.getTools) modelContext.addEventListener?.('toolchange', checkTools);
-    void modelContext.registerTool(statusTool, { signal: registration.signal }).then(() => {
+    void Promise.all(readTools.map(tool => modelContext.registerTool!(tool, { signal: registration.signal }))).then(() => {
       if (disposed) return;
       if (modelContext.getTools) void checkTools();
       else updateWebMcpStatus(true);

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@ui-sdk/react/button';
 import {
   Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle,
@@ -14,12 +14,15 @@ import {
 } from '@ui-sdk/react/timeline';
 import type { Toaster } from '@ui-sdk/react/toast';
 import {
-  addressOf, api, copyText, driverLabel, driverOf, DRIVERS, errorMessage, fmtMs, fmtPct,
-  LABELS, latestMeta, localProxyAddress, REASONS, STATES,
-  type Component, type Config, type DriverName, type ExitNodeEdit, type ExitNodeStatus, type Histories, type Link, type Peer, type PingResult,
+  addressOf, api, componentStatus, copyText, driverLabel, DRIVERS, errorMessage, fmtMs, fmtPct,
+  LABELS, latestMeta, REASONS, STATES,
+  type Component, type Config, type DriverName, type ExitNodeEdit, type Histories, type Link, type Peer, type PingResult,
   type Pings, type PingState, type RouterEvent, type Status,
 } from './api';
 import { Icon } from './Icons';
+import { reachable } from './ExitHealth';
+import { ExitPanel, type ExitEditor } from './ExitPanel';
+import { RouteExplanation } from './RouteExplanation';
 import { POLL_INTERVAL } from './telemetry';
 import { Topology, type TopologyNode } from './Topology';
 
@@ -34,7 +37,6 @@ type Choice = { value: string; label: string };
 type Tone = 'ok' | 'warn' | 'bad' | 'accent' | 'backup' | 'neutral';
 
 const ALL_NODES = ':all';
-const PATCHBAY_BASE: readonly DriverName[] = ['direct', 'easytier', 'tailscale', 'netbird', 'zerotier'];
 const PING_COUNTS = Array.from({ length: 20 }, (_, i) => ({
   value: String(i + 1),
   label: `${i + 1} 次`,
@@ -72,7 +74,7 @@ function StatusPill({ tone, label }: { tone: Tone; label: string }) {
 function linkTone(state: string): Tone {
   if (state === 'up') return 'ok';
   if (state === 'down') return 'bad';
-  if (state === 'idle') return 'neutral';
+  if (state === 'idle' || state === 'asleep' || state === 'sleeping') return 'neutral';
   return 'warn';
 }
 
@@ -100,90 +102,6 @@ function rttOrder(left: Link, right: Link) {
 function average(values: readonly (number | null | undefined)[]) {
   const finite = values.filter((value): value is number => value != null && Number.isFinite(value));
   return finite.length ? finite.reduce((sum, value) => sum + value, 0) / finite.length : null;
-}
-
-function pingLinkIds(result: PingResult) {
-  return [...new Set(result.rounds.flatMap((round) => Object.keys(round.links)))].sort();
-}
-
-const disconnectExitConfirm = '确定断开出口节点，恢复本机直连出网？';
-
-function ExitButton({ label, ariaLabel, confirm, disabled, title, active, apply }: {
-  label: string;
-  ariaLabel?: string;
-  confirm: string;
-  disabled: boolean;
-  title?: string;
-  active?: boolean;
-  apply: () => Promise<void>;
-}) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-
-  async function submit() {
-    setPending(true);
-    setError('');
-    try {
-      await apply();
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setPending(false);
-    }
-  }
-
-  return <>
-    <Button
-      data-variant="ghost" className={active ? 'exit-active' : undefined}
-      aria-label={ariaLabel ?? label} aria-busy={pending} data-agent-confirm={confirm}
-      disabled={disabled || pending} title={title} onClick={() => void submit()}
-    >
-      {pending ? '正在应用…' : label}
-    </Button>
-    {error && <span className="exit-action-error" role="alert">{error}</span>}
-  </>;
-}
-
-function ExitStatusStrip({ exit, ip, busy, onEdit }: {
-  exit: ExitNodeStatus;
-  ip?: string;
-  busy: boolean;
-  onEdit: (edit: ExitNodeEdit) => Promise<void>;
-}) {
-  const remote = exit.use_node;
-  const tun = exit.mode === 'tun';
-  const proxyAddress = localProxyAddress(exit);
-  const warnings = [exit.os_route_error, exit.proxy_error].filter(Boolean);
-  const running = remote ? (tun ? exit.os_route_active : exit.proxy_active) : exit.advertise;
-
-  return (
-    <section className="exit-strip surface" aria-label="当前出口">
-      <div className="exit-summary">
-        <i className={`dot ${warnings.length || !running ? 'warn' : 'ok'}`} aria-hidden="true" />
-        {remote ? <>
-          <span>出口节点：<strong className="mono">{remote}</strong>{ip && <> <code>({ip})</code></>}</span>
-          <span className="exit-mode mono">
-            {tun ? 'L3 全局' : `代理 ${proxyAddress ?? '· 未监听'}`}
-          </span>
-        </> : <span>本机已开放为出口节点 · 代理端口 <code>{exit.exit_proxy_port}</code></span>}
-      </div>
-      {warnings.map((warning, index) => (
-        <span className="exit-warning" role="alert" key={index}><Icon name="warning" />{warning}</span>
-      ))}
-      <div className="exit-strip-actions">
-        {remote ? <>
-          <ExitButton
-            label={tun ? '切到代理' : '切到 L3'}
-            confirm={tun ? '将出口模式切换为仅本地代理？' : '将出口模式切换为 L3 全局？'}
-            disabled={busy} apply={() => onEdit({ mode: tun ? 'proxy' : 'tun' })}
-          />
-          <ExitButton label="断开出口" confirm={disconnectExitConfirm} disabled={busy} apply={() => onEdit({ clear_use_node: true })} />
-        </> : (
-          <ExitButton label="关闭出口" confirm="确定关闭本机出口节点？" disabled={busy} apply={() => onEdit({ advertise: false })} />
-        )}
-      </div>
-    </section>
-  );
 }
 
 function NodeInstrument({
@@ -226,20 +144,18 @@ function NodeInstrument({
   exitAction: ReactNode;
 }) {
   const sortedLinks = [...peer.links].sort(
-    (left, right) => Number(Boolean(right.primary)) - Number(Boolean(left.primary))
+    (left, right) => Number(right.state === 'up') - Number(left.state === 'up')
+      || Number(Boolean(right.primary)) - Number(Boolean(left.primary))
       || Number(Boolean(right.backup)) - Number(Boolean(left.backup))
       || rttOrder(left, right),
   );
-  const up = sortedLinks.filter((l) => l.state === 'up');
-  const best = up.find((l) => l.rtt_ms != null);
-  const primary = up.find((l) => l.primary) ?? best;
-  const pending = peer.links.some((l) => l.state === 'handshaking' || l.state === 'suspect');
-  const tone: Tone = up.length ? 'ok' : pending ? 'warn' : 'neutral';
-  const fusedAvg = pingState?.result ? average(pingState.result.rounds.map((r) => r.fused_ms)) : null;
-
-  const hasVnt = peer.links.some((l) => driverOf(l.id) === 'vnt');
-  const meterDrivers: readonly DriverName[] = hasVnt ? [...PATCHBAY_BASE, 'vnt'] : PATCHBAY_BASE;
-  const maxMeterRtt = Math.max(10, ...up.map((l) => l.rtt_ms ?? 0));
+  const online = sortedLinks.filter(link => link.state === 'up').length;
+  const pending = sortedLinks.some(link => link.state === 'handshaking' || link.state === 'suspect');
+  const sleeping = sortedLinks.length > 0 && sortedLinks.every(link => link.state === 'asleep' || link.state === 'sleeping');
+  const status = online ? '在线' : pending ? '连接中' : sleeping ? '休眠中' : '离线';
+  const visibleLinks = expanded ? sortedLinks : sortedLinks.slice(0, 4);
+  const hiddenCount = sortedLinks.length - visibleLinks.length;
+  const fusedAvg = pingState?.result ? average(pingState.result.rounds.map(round => round.fused_ms)) : null;
 
   return (
     <section
@@ -247,14 +163,11 @@ function NodeInstrument({
       aria-label={`节点 ${name}`}
     >
       <div className="node-inst-main">
-        {/* Left: Identity + Editable Note + Tags + Giant RTT Readout */}
         <div className="node-inst-id">
           <div className="node-inst-head">
-            <span className={`dot ${tone}`} aria-hidden="true" />
-            <button type="button" className="node-inst-name mono" onClick={onFocus} aria-label={`聚焦节点 ${name}`}>
+            <button type="button" className="node-inst-name mono" title={name} onClick={onFocus} aria-label={`聚焦节点 ${name}`}>
               {name}
             </button>
-            {peer.can_exit && <span className="node-exit-badge mono" title="可用作出口节点">EXIT</span>}
             <button
               type="button"
               className="node-inst-ip mono"
@@ -264,143 +177,103 @@ function NodeInstrument({
             >
               {peer.ip}
             </button>
+            <span className="node-inst-state">
+              <span className={`dot ${online ? 'ok' : pending ? 'warn' : 'neutral'}`} aria-hidden="true" />
+              {status}
+            </span>
+            {peer.can_exit && <span className="node-exit-badge mono" title="此节点已声明可提供出口">EXIT</span>}
           </div>
-
-          <button
-            type="button"
-            className={`node-inst-note ${note ? 'has-note' : ''}`}
-            onClick={onEditMeta}
-            aria-label={`编辑 ${name} 备注与标签`}
-            title={note ? `${note}（点击编辑备注与标签）` : '点击添加机器备注'}
-          >
-            {note || '+ 添加机器备注…'}
-          </button>
-
           <div className="node-inst-tags">
-            {tags.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                className="node-tag-chip mono"
-                onClick={() => onTagClick(tag)}
-              >
+            <button
+              type="button"
+              className={`node-inst-note ${note ? 'has-note' : ''}`}
+              onClick={onEditMeta}
+              aria-label={`编辑 ${name} 备注与标签`}
+              title={note ? `${note}（点击编辑）` : '添加备注'}
+            >
+              {note || '添加备注'}
+            </button>
+            {tags.map(tag => (
+              <button key={tag} type="button" className="node-tag-chip" title={tag} onClick={() => onTagClick(tag)}>
                 #{tag}
               </button>
             ))}
-            <button
-              type="button"
-              className="node-tag-edit mono"
-              aria-label={`编辑 ${name} 标签`}
-              onClick={onEditMeta}
-            >
-              编辑标签
+            <button type="button" className="node-tag-edit" aria-label={`编辑 ${name} 标签`} onClick={onEditMeta}>
+              {tags.length ? '编辑标签' : '添加标签'}
             </button>
           </div>
-
-          <div className="node-inst-readout">
-            {primary && primary.rtt_ms != null ? (
-              <>
-                <span className="node-inst-rtt mono">{primary.rtt_ms.toFixed(1)}</span>
-                <span className="node-inst-unit mono muted">
-                  ms · {driverLabel(primary.id)}
-                  {primary.jitter_ms != null ? ` · ±${primary.jitter_ms.toFixed(1)}` : ''}
-                </span>
-              </>
-            ) : (
-              <span className="node-inst-offline mono muted">{pending ? '连接中…' : '离线'}</span>
-            )}
-          </div>
         </div>
-
-        {/* Center: 5-Channel Patchbay Meters */}
-        <div className={`patchbay-grid ${meterDrivers.length > 5 ? 'six' : ''}`}>
-          {meterDrivers.map((driver) => {
-            const bestLink = up.find((l) => driverOf(l.id) === driver);
-            const isPrimary = Boolean(bestLink?.primary);
-            const isBackup = Boolean(bestLink?.backup && !isPrimary);
-            const pct = bestLink?.rtt_ms != null ? Math.max(12, Math.min(100, (bestLink.rtt_ms / maxMeterRtt) * 100)) : 0;
-            const cls = isPrimary ? 'primary' : isBackup ? 'backup' : bestLink ? 'up' : 'idle';
-            return (
-              <div key={driver} className={`meter-cell ${cls}`}>
-                <div className="meter-top">
-                  <span className="meter-driver">{LABELS[driver]}</span>
-                  {isPrimary && <span className="meter-role mono">主</span>}
-                  {isBackup && <span className="meter-role mono">备</span>}
-                </div>
-                <div className="meter-val mono">
-                  {bestLink?.rtt_ms != null ? `${bestLink.rtt_ms.toFixed(1)}ms` : '—'}
-                </div>
-                <div className="meter-track">
-                  {bestLink && <div className="meter-fill" style={{ width: `${pct.toFixed(0)}%` }} />}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Right: Instrument Actions */}
         <div className="node-inst-actions">
           <Button
             aria-label={`测速 ${name}`}
             data-variant="ghost"
-            className="mono"
             disabled={pingState?.pending}
             onClick={() => void ping(name, 3)}
           >
-            {pingState?.pending ? 'PING…' : '测速'}
+            {pingState?.pending ? '测速中…' : '测速'}
           </Button>
           <Button
             aria-label={expanded ? `收起 ${name} 明细` : `展开 ${name} 明细`}
+            aria-expanded={expanded}
             data-variant={expanded ? 'solid' : 'ghost'}
-            className="mono"
             onClick={onToggleExpand}
           >
-            {expanded ? '收起' : `明细 (${peer.links.length})`}
+            {expanded ? '收起' : '明细'}
           </Button>
           {exitAction}
         </div>
       </div>
 
-      {/* Inline Expandable 2-Column Endpoint Matrix */}
-      {expanded && (
-        <div className="node-inst-detail">
-          <div className="node-inst-detail-bar mono">
-            <span className="muted">
-              全部链路 · {up.length}/{peer.links.length} 可用
-              {best && ` · 丢包 ${fmtPct(best.loss_rate)}`}
-              {!pingState?.pending && fusedAvg != null && <strong className="ping-inline-ok"> · 实测 {fmtMs(fusedAvg)}</strong>}
-              {pingState?.error && <span className="ops-error"> · {pingState.error}</span>}
-            </span>
-            <div className="node-inst-detail-links-act">
-              <button type="button" className="text-link" onClick={onOpenDrawer}>详情 / 测速</button>
-              <button type="button" className="text-link" onClick={onEditPeer}>编辑地址</button>
-              <button type="button" className="text-link" onClick={onRouting}>路由</button>
-              <button type="button" className="text-link ops-remove" onClick={onRemovePeer}>移除</button>
-            </div>
-          </div>
-
-          {sortedLinks.length > 0 ? (
-            <div className="endpoint-matrix">
-              {sortedLinks.map((link) => {
-                const roleClass = link.primary ? 'primary' : link.backup ? 'backup' : link.state === 'up' ? 'up' : 'down';
-                return (
-                  <div key={link.id} className={`endpoint-row ${roleClass}`}>
-                    <div className="endpoint-left">
-                      <span className={`ep-dot ${roleClass}`} aria-hidden="true" />
-                      <span className="ep-driver mono">{driverLabel(link.id)}</span>
-                      <TruncatedAddress address={addressOf(link.id)} />
-                      <ChannelBadges link={link} />
-                    </div>
-                    <span className={`ep-rtt mono ${roleClass}`}>
-                      {link.state === 'up' ? fmtMs(link.rtt_ms) : (STATES[link.state] ?? link.state)}
-                    </span>
+      {visibleLinks.length ? (
+        <ul className="node-paths" aria-label={`${name} 的连接路径`}>
+          {visibleLinks.map(link => {
+            const active = link.state === 'up';
+            const role = !active ? STATES[link.state] ?? link.state
+              : link.primary ? '主路' : link.backup ? '备路' : '可用';
+            const tone = active && link.backup && !link.primary ? 'backup' : linkTone(link.state);
+            const address = addressOf(link.id);
+            return (
+              <li key={link.id} className={`node-path${expanded ? ' expanded' : ''}`}>
+                <span className={`node-path-role ${tone}`}>{role}</span>
+                <span className="node-path-driver">{driverLabel(link.id)}</span>
+                <span className="node-path-address mono" title={address}>{address}</span>
+                <span className="node-path-rtt mono" title="往返延迟">
+                  {active && link.rtt_ms != null ? <><span>{link.rtt_ms.toFixed(1)}</span> ms</> : '—'}
+                </span>
+                {expanded && (
+                  <div className="node-path-metrics">
+                    {active && <><span>抖动 {fmtMs(link.jitter_ms)}</span><span>丢包 {fmtPct(link.loss_rate)}</span></>}
+                    <ChannelBadges link={link} />
                   </div>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="muted">当前没有可用链路</p>
+                )}
+              </li>
+            );
+          })}
+          {hiddenCount > 0 && (
+            <li className="node-path-more">
+              <button type="button" className="text-link" onClick={onToggleExpand}>再查看 {hiddenCount} 条路径</button>
+            </li>
           )}
+        </ul>
+      ) : (
+        <p className="node-path-empty muted">尚无链路，请检查节点地址和已启用的通道。</p>
+      )}
+
+      <RouteExplanation explanation={peer.explanation} />
+
+      {expanded && (
+        <div className="node-inst-detail-bar">
+          <span className="muted">
+            {online}/{sortedLinks.length} 条路径可用
+            {!pingState?.pending && fusedAvg != null && <strong className="ping-inline-ok"> · 融合探测 {fmtMs(fusedAvg)}</strong>}
+            {pingState?.error && <span className="ops-error"> · {pingState.error}</span>}
+          </span>
+          <div className="node-inst-detail-links-act">
+            <button type="button" className="text-link" onClick={onOpenDrawer}>详情 / 测速</button>
+            <button type="button" className="text-link" onClick={onEditPeer}>编辑地址</button>
+            <button type="button" className="text-link" onClick={onRouting}>路由</button>
+            <button type="button" className="text-link ops-remove" onClick={onRemovePeer}>移除</button>
+          </div>
         </div>
       )}
     </section>
@@ -428,10 +301,11 @@ export function NodesView({
   exitNodeBusy: boolean;
   toaster: Toaster<ReactNode>;
 }) {
+  const editor = useRef<ExitEditor>(null);
   const [recentEvents, setRecentEvents] = useState<RouterEvent[]>([]);
   const [focusedNode, setFocusedNode] = useState<string | null>(null);
   const [expandedNode, setExpandedNode] = useState<string | null>(null);
-  const [topoCollapsed, setTopoCollapsed] = useState(false);
+  const [topoCollapsed, setTopoCollapsed] = useState(() => window.innerWidth < 640);
   const [tagFilter, setTagFilter] = useState<string>(ALL_NODES);
   const [query, setQuery] = useState('');
 
@@ -498,14 +372,16 @@ export function NodesView({
 
   const compByDriver = new Map(components.map((c) => [c.driver, c]));
   const driverCfgByName = new Map((config?.drivers ?? []).map((d) => [d.driver, d]));
-  const jackDrivers = DRIVERS.map((driver) => {
+  const jackDrivers = DRIVERS.filter(driver => {
+    const state = compByDriver.get(driver)?.state;
+    return driverCfgByName.get(driver)?.enabled || (compByDriver.has(driver) && state !== 'disabled');
+  }).map((driver) => {
     const live = compByDriver.get(driver);
     const cfg = driverCfgByName.get(driver);
-    const running = driver === 'direct' ? Boolean(live) : live?.sidecar?.pid != null;
-    const ip = driver === 'direct'
-      ? (live?.direct_addr ?? cfg?.listen ?? '[::]:7733')
-      : (live?.sidecar?.start?.self_underlay_ip ?? (cfg?.enabled ? '启动中' : 'OFF'));
-    return { driver, running, enabled: Boolean(cfg?.enabled || live), ip };
+    const state = componentStatus(live, cfg?.enabled);
+    const running = state.tone === 'ok';
+    const address = driver === 'direct' ? live?.direct_addr : live?.sidecar?.start?.self_underlay_ip;
+    return { driver, running, ip: running && address ? address : state.label };
   });
 
   async function copyPeerIp(ip: string) {
@@ -522,7 +398,10 @@ export function NodesView({
 
   return (
     <div className="ops-view">
-      {/* V2 Braided Mesh Topology × V3 Instrument Grid */}
+      {status && exit && <div className="surface egress-overview">
+        <ExitPanel ref={editor} exit={exit} peers={status.peers} busy={exitNodeBusy}
+          onEdit={onEditExitNode} toaster={toaster} />
+      </div>}
       {status && (
         <Topology
           exitNode={exit}
@@ -578,22 +457,13 @@ export function NodesView({
         </div>
       )}
 
-      {exit && (exit.use_node || exit.advertise) && (
-        <ExitStatusStrip
-          key={exit.use_node ?? localName}
-          exit={exit}
-          ip={exit.use_node ? status?.peers[exit.use_node]?.ip ?? savedByName.get(exit.use_node)?.ip : undefined}
-          busy={exitNodeBusy} onEdit={onEditExitNode}
-        />
-      )}
-
       {/* Hardware Instrument Node Modules */}
       {!status ? (
         <div className="surface empty">正在读取节点状态…</div>
       ) : peerEntries.length === 0 ? (
         <div className="surface empty-guide">
           <p className="empty-title">还没有其他节点</p>
-          <p className="muted">添加一台机器后，Braid 会自动通过多通道建立加密直连，并同步到全网。</p>
+          <p className="muted">双方交换邀请码后，Braid 会尝试建立加密连接。要获得备用链路，请在两端配置额外的可用通道。</p>
           <Button data-variant="solid" onClick={onInvite}>添加节点</Button>
         </div>
       ) : visibleNodes.length === 0 ? (
@@ -618,19 +488,15 @@ export function NodesView({
               tags={item.tags}
               focused={effectiveFocused === item.name}
               expanded={expandedNode === item.name}
-              exitAction={(item.peer.can_exit || exit?.use_node === item.name) && (
-                exit?.use_node === item.name ? (
-                  <ExitButton
-                    key="disconnect" active label="取消出口" ariaLabel={`取消出口 ${item.name}`} confirm={disconnectExitConfirm}
-                    disabled={exitNodeBusy} apply={() => onEditExitNode({ clear_use_node: true })}
-                  />
+              exitAction={exit && (item.peer.can_exit || exit.use_node === item.name) && (
+                exit.use_node === item.name ? (
+                  <Button data-variant="ghost" className="exit-active" aria-label={'取消出口 ' + item.name}
+                    disabled={exitNodeBusy} onClick={() => editor.current?.preview(null)}>切回本机…</Button>
                 ) : (
-                  <ExitButton
-                    key="connect" label="设为出口" ariaLabel={`设为出口 ${item.name}`} confirm={`确定使用 ${item.name} 作为出口节点？`}
-                    disabled={exitNodeBusy || Boolean(exit?.advertise)}
-                    title={exit?.advertise ? '本机正开放为出口，请先关闭' : undefined}
-                    apply={() => onEditExitNode({ use_node: item.name })}
-                  />
+                  <Button data-variant="ghost" aria-label={'设为出口 ' + item.name}
+                    disabled={exitNodeBusy || exit.advertise || !reachable(item.peer)}
+                    title={exit.advertise ? '本机正开放为出口，请先关闭' : !reachable(item.peer) ? '出口节点离线' : '在出网方式中选择并确认'}
+                    onClick={() => editor.current?.preview(item.name)}>设为出口…</Button>
                 )
               )}
               ping={ping}
@@ -654,7 +520,7 @@ export function NodesView({
 
       {/* Bottom Local Hardware Jacks + Latest Switch Event */}
       <footer className="inst-footer">
-        <div className="jack-strip" aria-label="本机通道">
+        {jackDrivers.length > 0 && <div className="jack-strip" aria-label="本机通道">
           <span className="jack-label mono muted">本机通道</span>
           {jackDrivers.map((item) => (
             <button
@@ -669,7 +535,7 @@ export function NodesView({
               <span className="jack-ip muted">{item.ip}</span>
             </button>
           ))}
-        </div>
+        </div>}
 
         <div className="footer-event mono muted">
           {latestEvent ? (
@@ -745,13 +611,22 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
   const rows: LinkRow[] = peers
     .filter(([peer]) => peerFilter === ALL_NODES || peer === peerFilter)
     .flatMap(([peer, state]) => state.links.map((link) => ({ peer, ip: state.ip, link })))
-    .filter(({ link }) => stateFilter === 'all' || (stateFilter === 'up' ? link.state === 'up' : link.state !== 'up'))
+    .filter(({ link }) => {
+      if (stateFilter === 'bad') return link.state === 'down' || link.state === 'suspect';
+      if (stateFilter === 'asleep') return link.state === 'asleep' || link.state === 'sleeping';
+      return stateFilter === 'all' || link.state === stateFilter;
+    })
     .filter(({ peer, ip, link }) => !term || `${peer} ${ip} ${link.id} ${driverLabel(link.id)}`.toLowerCase().includes(term))
     .sort((left, right) => {
       const diff = sortValue(left.link, sort.key) - sortValue(right.link, sort.key);
       if (diff !== 0) return sort.dir === 'asc' ? diff : -diff;
       return left.peer.localeCompare(right.peer) || left.link.id.localeCompare(right.link.id);
     });
+
+  const firstLink = new Map<string, string>();
+  for (const { peer, link } of rows) {
+    if (!firstLink.has(peer)) firstLink.set(peer, link.id);
+  }
 
   const toggleSort = (key: SortKey) => {
     setSort((cur) => ({ key, dir: cur.key === key && cur.dir === 'asc' ? 'desc' : 'asc' }));
@@ -799,6 +674,7 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
               <SegmentedControlIndicator />
               <SegmentedControlItem value="all">全部</SegmentedControlItem>
               <SegmentedControlItem value="up">在线</SegmentedControlItem>
+              <SegmentedControlItem value="asleep">休眠</SegmentedControlItem>
               <SegmentedControlItem value="bad">异常</SegmentedControlItem>
             </SegmentedControl>
           </div>
@@ -854,15 +730,16 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
                     <td className="ops-numeric mono">{link.cost?.toFixed(1) ?? '—'}</td>
                     <td><LinkRole link={link} /></td>
                     <td>
-                      <Button
-                        aria-label={`测速 ${peer}（${driverLabel(link.id)} ${addressOf(link.id)}）`}
-                        data-variant="ghost"
-                        className="mono"
-                        disabled={pings[peer]?.pending}
-                        onClick={() => void ping(peer, 3)}
-                      >
-                        Ping
-                      </Button>
+                      {firstLink.get(peer) === link.id && (
+                        <Button
+                          aria-label={`测 ${peer} 全部链路`}
+                          data-variant="ghost"
+                          disabled={pings[peer]?.pending}
+                          onClick={() => void ping(peer, 3)}
+                        >
+                          {pings[peer]?.pending ? '测速中…' : '测全部链路'}
+                        </Button>
+                      )}
                     </td>
                   </tr>
                 )) : (
@@ -906,7 +783,7 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
                           <EventLink id={event.new_link} />
                         </span>
                         {event.detection_ms != null && (
-                          <span className="ops-detection muted">耗时 <code>{event.detection_ms} ms</code></span>
+                          <span className="ops-detection muted">检测耗时 <code>{event.detection_ms} ms</code></span>
                         )}
                       </TimelineDescription>
                     </TimelineItem>
@@ -925,24 +802,53 @@ function EventLink({ id }: { id?: string | null }) {
   return id ? <span>{driverLabel(id)} <code>{addressOf(id)}</code></span> : <span className="muted">—</span>;
 }
 
+function pingSample(round: PingResult['rounds'][number], id: string) {
+  const skip = round.skipped?.[id];
+  if (skip === 'sleeping') return '休眠跳过';
+  if (skip === 'no_session') return '无会话跳过';
+  if (skip === 'no_route') return '无可用路径';
+  if (skip === 'send_failed') return '本机发送失败';
+  if (skip) return '未探测';
+  if (id === 'fused') {
+    if (round.fused_ms != null) return round.fused_ms;
+    if (!Object.keys(round.links).some(link => !round.skipped?.[link])) return '未探测';
+    return null;
+  }
+  return Object.hasOwn(round.links, id) ? round.links[id] : '未探测';
+}
+
 function PingRounds({ result }: { result: PingResult }) {
-  const ids = pingLinkIds(result);
+  const { rounds } = result;
+  const links = new Set(rounds.flatMap(round => [...Object.keys(round.links), ...Object.keys(round.skipped ?? {})]));
+  links.delete('fused');
+  const rows = ['fused', ...[...links].sort()].map(id => {
+    const samples = rounds.map(round => pingSample(round, id));
+    const replies = samples.filter(value => typeof value === 'number').length;
+    const timeouts = samples.filter(value => value === null).length;
+    return { id, samples, replies, sent: replies + timeouts };
+  });
   return (
     <div className="table-region ops-table-scroll ops-rounds" tabIndex={0} role="region" aria-label="测速结果">
       <table className="ops-data-table">
+        <caption>{rows.some(row => row.replies) ? '回复数 / 探测次数，跳过的轮次不计入。'
+          : rows.some(row => row.sent) ? '本次探测均无响应。' : '本次未发出探测。'}</caption>
         <thead>
           <tr>
-            <th scope="col">次序</th>
-            <th scope="col">实测延迟</th>
-            {ids.map((id) => <th scope="col" key={id}>{driverLabel(id)} <small className="mono">{addressOf(id)}</small></th>)}
+            <th scope="col">路径</th>
+            <th scope="col">回复</th>
+            {rounds.map((_, index) => <th scope="col" key={index}>第 {index + 1} 轮</th>)}
           </tr>
         </thead>
         <tbody>
-          {result.rounds.map((round, index) => (
-            <tr key={index + 1}>
-              <th scope="row">{index + 1}</th>
-              <td className="mono">{fmtMs(round.fused_ms)}</td>
-              {ids.map((id) => <td key={id} className="mono">{fmtMs(round.links[id])}</td>)}
+          {rows.map(({ id, samples, replies, sent }) => (
+            <tr key={id}>
+              <th scope="row">{id === 'fused' ? '融合探测' : <>{driverLabel(id)}<small className="mono">{addressOf(id)}</small></>}</th>
+              <td className="mono">{sent ? `${replies}/${sent}` : '未发送'}</td>
+              {samples.map((sample, index) => (
+                <td key={index} className={sample === null ? 'ops-error' : 'mono'}>
+                  {typeof sample === 'number' ? fmtMs(sample) : sample ?? '超时'}
+                </td>
+              ))}
             </tr>
           ))}
         </tbody>
@@ -1001,7 +907,7 @@ function DrawerPeerContent({ name, runtime, config, onEdit, onEditMeta, onRemove
 
       <section className="ops-drawer-section">
         <div className="drawer-section-head">
-          <h3>测速</h3>
+          <h3>链路探测</h3>
           <div className="ops-ping-controls">
             <CompactSelect label="测速次数" options={PING_COUNTS} value={count} onChange={setCount} />
             <Button
@@ -1010,7 +916,7 @@ function DrawerPeerContent({ name, runtime, config, onEdit, onEditMeta, onRemove
               disabled={!runtime || pingState?.pending}
               onClick={() => void ping(name, Number(count))}
             >
-              开始测速
+              测全部链路
             </Button>
           </div>
         </div>

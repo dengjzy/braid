@@ -41,6 +41,10 @@ async fn start_panel() -> Panel {
 }
 
 async fn start_panel_with_lazy(lazy_enabled: bool) -> Panel {
+    start_panel_with_settings(lazy_enabled, true).await
+}
+
+async fn start_panel_with_settings(lazy_enabled: bool, sync_metadata: bool) -> Panel {
     // The panel treats a service manager's environment as "supervised"; keep tests unmanaged.
     std::env::remove_var("INVOCATION_ID");
     std::env::remove_var("XPC_SERVICE_NAME");
@@ -64,6 +68,7 @@ async fn start_panel_with_lazy(lazy_enabled: bool) -> Panel {
         &config_path,
         format!(
             r#"node: laptop
+mesh: {{sync_metadata: {sync_metadata}}}
 overlay:
   cidr: 10.173.0.0/16
   ip: 10.173.0.20
@@ -90,6 +95,7 @@ drivers:
     let config = BraidConfig::load(&config_path).unwrap();
     let (device, port) = ChannelPacketDevice::new(config.overlay.mtu, 16);
     let mut options = EngineOptions::from_config(&config, base.path()).unwrap();
+    options.base_dir = Some(base.path().to_owned());
     options.config_path = Some(config_path.clone());
     let engine = BraidEngine::start(config.clone(), identity, Arc::new(device), options)
         .await
@@ -483,6 +489,42 @@ fn ticket(node: &str, ip: &str, identity: &Identity, direct: &[&str]) -> String 
 }
 
 #[tokio::test]
+async fn local_only_metadata_is_saved_without_claiming_sync() {
+    let panel = start_panel_with_settings(false, false).await;
+    let saved = put(
+        &panel,
+        "/api/nodes/nas/meta",
+        json!({ "note": "local only", "tags": ["private"] }),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(saved.json()["synced"], false);
+    let moved = ticket("nas", "10.173.0.19", &Identity::from_seed([7; 32]), &[]);
+    let rejected = post(&panel, "/api/join", json!({ "ticket": moved })).await;
+    assert_eq!(rejected.status, 409);
+    let config = panel.config();
+    assert_eq!(config.peers["nas"].ip.to_string(), "10.173.0.10");
+    assert_eq!(config.peers["nas"].note.as_deref(), Some("local only"));
+    let status = get(&panel, "/api/status").await.json();
+    assert_eq!(status["peers"]["nas"]["ip"], "10.173.0.10");
+    assert_eq!(status["peers"]["nas"]["note"], "local only");
+}
+
+#[tokio::test]
+async fn renamed_self_ticket_conflicts_in_preview_and_join_without_writing() {
+    let panel = start_panel().await;
+    let before = std::fs::read(panel.config_path()).unwrap();
+    let local = Identity::load(panel.base().join("identity.key")).unwrap();
+    let incoming = ticket("old-laptop", "10.173.0.40", &local, &[]);
+    let body = json!({"ticket": incoming});
+    let preview = post(&panel, "/api/ticket/preview", body.clone()).await;
+    assert_eq!(preview.status, 200);
+    assert!(preview.json()["conflict"].is_string());
+    assert_eq!(post(&panel, "/api/join", body).await.status, 409);
+    assert_eq!(std::fs::read(panel.config_path()).unwrap(), before);
+}
+
+#[tokio::test]
 async fn invite_preview_join_update_and_remove_round_trip() {
     let panel = start_panel().await;
 
@@ -586,6 +628,7 @@ async fn invite_preview_join_update_and_remove_round_trip() {
     .await;
     assert_eq!(peer_meta.status, 200, "{}", peer_meta.body);
     assert_eq!(peer_meta.json()["restart_required"], false);
+    assert_eq!(peer_meta.json()["synced"], true);
 
     let live_after = get(&panel, "/api/status").await.json();
     assert_eq!(live_after["note"], "主力笔记本");
@@ -757,6 +800,14 @@ async fn lazy_channels_report_asleep_links_and_component_residency() {
         .find(|link| link["id"] == "tailscale/127.0.0.1:7733")
         .unwrap();
     assert_eq!(tailscale_link["state"], "asleep");
+    assert_eq!(status["peers"]["nas"]["explanation"]["reason"], "no_path");
+    let ping = post(&panel, "/api/ping", json!({"peer":"nas", "count":1}))
+        .await
+        .json();
+    let skipped = &ping["rounds"][0]["skipped"];
+    assert_eq!(skipped["tailscale/127.0.0.1:7733"], "sleeping");
+    assert_eq!(skipped["direct/127.0.0.1:9"], "no_session");
+    assert_eq!(skipped["fused"], "no_route");
 
     let components = get(&panel, "/api/components").await.json();
     let tailscale = components

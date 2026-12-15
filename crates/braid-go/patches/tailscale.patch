@@ -1,0 +1,457 @@
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -185,7 +185,6 @@
+ 	"github.com/tailscale/wireguard-go/tun"
+ 	"tailscale.com/client/local"
+ 	"tailscale.com/control/controlclient"
+-	"tailscale.com/envknob"
+ 	"tailscale.com/feature"
+ 	"tailscale.com/feature/buildfeatures"
+ 	_ "tailscale.com/feature/c2n"
+@@ -792,50 +791,13 @@
+ 	return s.logtail
+ }
+ 
+-func (s *Server) getAuthKey() string {
+-	if v := s.AuthKey; v != "" {
+-		return v
+-	}
+-	if v := os.Getenv("TS_AUTHKEY"); v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_AUTH_KEY")
+-}
+-
+-func (s *Server) getControlURL() string {
+-	if v := s.ControlURL; v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_CONTROL_URL")
+-}
+-
+-func (s *Server) getClientSecret() string {
+-	if v := s.ClientSecret; v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_CLIENT_SECRET")
+-}
+-
+-func (s *Server) getClientID() string {
+-	if v := s.ClientID; v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_CLIENT_ID")
+-}
+-
+-func (s *Server) getIDToken() string {
+-	if v := s.IDToken; v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_ID_TOKEN")
+-}
+-
+-func (s *Server) getAudience() string {
+-	if v := s.Audience; v != "" {
+-		return v
+-	}
+-	return os.Getenv("TS_AUDIENCE")
+-}
++// Embedded settings come only from this Server, never inherited credentials.
++func (s *Server) getAuthKey() string      { return s.AuthKey }
++func (s *Server) getControlURL() string   { return s.ControlURL }
++func (s *Server) getClientSecret() string { return s.ClientSecret }
++func (s *Server) getClientID() string     { return s.ClientID }
++func (s *Server) getIDToken() string      { return s.IDToken }
++func (s *Server) getAudience() string     { return s.Audience }
+ 
+ func (s *Server) start() (reterr error) {
+ 	var closePool closeOnErrorPool
+@@ -955,7 +917,7 @@
+ 		// Only process packets in netstack when using the default fake TUN.
+ 		// When a TUN is provided, let packets flow through it instead.
+ 		ns.ProcessLocalIPs = true
+-		ns.ProcessSubnets = true
++		ns.ProcessSubnets = false // Only tsnet addresses belong to this client.
+ 	} else {
+ 		// When using a TUN, check gVisor for registered endpoints to handle
+ 		// packets for tsnet listeners and outbound connection replies.
+@@ -1042,13 +1004,13 @@
+ 		return fmt.Errorf("starting backend: %w", err)
+ 	}
+ 	st := lb.State()
+-	if st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN") {
++	if st == ipn.NeedsLogin {
+ 		s.logf("LocalBackend state is %v; running StartLoginInteractive...", st)
+ 		if err := s.lb.StartLoginInteractive(s.shutdownCtx); err != nil {
+ 			return fmt.Errorf("StartLoginInteractive: %w", err)
+ 		}
+ 	} else if authKey != "" {
+-		s.logf("Authkey is set; but state is %v. Ignoring authkey. Re-run with TSNET_FORCE_LOGIN=1 to force use of authkey.", st)
++		s.logf("Ignoring authkey in state %v.", st)
+ 	}
+ 	go s.printAuthURLLoop()
+ 
+@@ -1067,7 +1029,7 @@
+ 	// nettest.Listen provides a in-memory pipe based implementation for net.Conn.
+ 	lal := memnet.Listen("local-tailscaled.sock:80")
+ 	s.localAPIListener = lal
+-	s.localClient = &local.Client{Dial: lal.Dial}
++	s.localClient = &local.Client{Dial: lal.Dial, OmitAuth: true}
+ 	s.localAPIServer = &http.Server{Handler: lah}
+ 	s.lb.ConfigureWebClient(s.localClient)
+ 	go func() {
+--- a/control/controlclient/direct.go
++++ b/control/controlclient/direct.go
+@@ -21,7 +21,6 @@
+ 	"net"
+ 	"net/http"
+ 	"net/netip"
+-	"os"
+ 	"reflect"
+ 	"runtime"
+ 	"slices"
+@@ -735,7 +734,7 @@
+ 		if opt.Logout {
+ 			return false, "", nil, errors.New("no nodekey to log out")
+ 		}
+-		log.Fatalf("tryingNewKey is empty, give up")
++		return false, "", nil, errors.New("missing node key")
+ 	}
+ 
+ 	var nodeKeySignature tkatype.MarshaledSignature
+@@ -1404,9 +1403,8 @@
+ }
+ 
+ func (c *Direct) handleDebugMessage(ctx context.Context, debug *tailcfg.Debug) error {
+-	if code := debug.Exit; code != nil {
+-		c.logf("exiting process with status %v per controlplane", *code)
+-		os.Exit(*code)
++	if debug.Exit != nil {
++		return errors.New("control requested process exit; refused by embedded client")
+ 	}
+ 	if buildfeatures.HasLogTail && debug.DisableLogTail {
+ 		logtail.Disable()
+--- a/envknob/envknob.go
++++ b/envknob/envknob.go
+@@ -56,6 +56,15 @@
+ 	regInt = map[string]*int{}
+ )
+ 
++// Ignore ambient SDK debugging overrides, including invalid values which
++// would otherwise terminate the embedding process during package init.
++func embeddedValue(name string) string {
++	if strings.HasPrefix(name, "TS_") || strings.HasPrefix(name, "TSNET_") || strings.HasPrefix(name, "TAILSCALE_") || strings.HasPrefix(name, "DERP_") || name == "IN_TS_TEST" {
++		return ""
++	}
++	return os.Getenv(name)
++}
++
+ func noteEnv(k, v string) {
+ 	mu.Lock()
+ 	defer mu.Unlock()
+@@ -94,7 +103,7 @@
+ func Setenv(envVar, val string) {
+ 	mu.Lock()
+ 	defer mu.Unlock()
+-	os.Setenv(envVar, val)
++	// The embedded SDK does not own the host process environment.
+ 	noteEnvLocked(envVar, val)
+ 
+ 	if p := regStr[envVar]; p != nil {
+@@ -136,7 +145,7 @@
+ // If the variable is non-empty, it's also tracked & logged as being
+ // an in-use knob.
+ func String(envVar string) string {
+-	v := os.Getenv(envVar)
++	v := embeddedValue(envVar)
+ 	noteEnv(envVar, v)
+ 	return v
+ }
+@@ -149,7 +158,7 @@
+ 	defer mu.Unlock()
+ 	p, ok := regStr[envVar]
+ 	if !ok {
+-		val := os.Getenv(envVar)
++		val := embeddedValue(envVar)
+ 		if val != "" {
+ 			noteEnvLocked(envVar, val)
+ 		}
+@@ -169,7 +178,7 @@
+ 	if !ok {
+ 		var b bool
+ 		p = &b
+-		setBoolLocked(p, envVar, os.Getenv(envVar))
++		setBoolLocked(p, envVar, embeddedValue(envVar))
+ 		regBool[envVar] = p
+ 	}
+ 	return func() bool { return *p }
+@@ -185,7 +194,7 @@
+ 	if !ok {
+ 		var b opt.Bool
+ 		p = &b
+-		setOptBoolLocked(p, envVar, os.Getenv(envVar))
++		setOptBoolLocked(p, envVar, embeddedValue(envVar))
+ 		regOptBool[envVar] = p
+ 	}
+ 	return func() opt.Bool { return *p }
+@@ -199,7 +208,7 @@
+ 	defer mu.Unlock()
+ 	p, ok := regDuration[envVar]
+ 	if !ok {
+-		val := os.Getenv(envVar)
++		val := embeddedValue(envVar)
+ 		if val != "" {
+ 			noteEnvLocked(envVar, val)
+ 		}
+@@ -218,7 +227,7 @@
+ 	defer mu.Unlock()
+ 	p, ok := regInt[envVar]
+ 	if !ok {
+-		val := os.Getenv(envVar)
++		val := embeddedValue(envVar)
+ 		if val != "" {
+ 			noteEnvLocked(envVar, val)
+ 		}
+@@ -300,7 +309,7 @@
+ 
+ func boolOr(envVar string, implicitValue bool) bool {
+ 	assertNotInInit()
+-	val := os.Getenv(envVar)
++	val := embeddedValue(envVar)
+ 	if val == "" {
+ 		return implicitValue
+ 	}
+@@ -318,7 +327,7 @@
+ // If the value isn't a valid int, it exits the program with a failure.
+ func LookupBool(envVar string) (v bool, ok bool) {
+ 	assertNotInInit()
+-	val := os.Getenv(envVar)
++	val := embeddedValue(envVar)
+ 	if val == "" {
+ 		return false, false
+ 	}
+@@ -348,7 +357,7 @@
+ // If the value isn't a valid int, it exits the program with a failure.
+ func LookupInt(envVar string) (v int, ok bool) {
+ 	assertNotInInit()
+-	val := os.Getenv(envVar)
++	val := embeddedValue(envVar)
+ 	if val == "" {
+ 		return 0, false
+ 	}
+@@ -367,7 +376,7 @@
+ // If the value isn't a valid int, it exits the program with a failure.
+ func LookupIntSized(envVar string, base, bitSize int) (v int, ok bool) {
+ 	assertNotInInit()
+-	val := os.Getenv(envVar)
++	val := embeddedValue(envVar)
+ 	if val == "" {
+ 		return 0, false
+ 	}
+@@ -387,7 +396,7 @@
+ // If the value isn't a valid int, it exits the program with a failure.
+ func LookupUintSized(envVar string, base, bitSize int) (v uint, ok bool) {
+ 	assertNotInInit()
+-	val := os.Getenv(envVar)
++	val := embeddedValue(envVar)
+ 	if val == "" {
+ 		return 0, false
+ 	}
+--- a/hostinfo/hostinfo.go
++++ b/hostinfo/hostinfo.go
+@@ -10,7 +10,6 @@
+ 	"bytes"
+ 	"io"
+ 	"os"
+-	"os/exec"
+ 	"runtime"
+ 	"runtime/debug"
+ 	"slices"
+@@ -501,10 +500,9 @@
+ 	if runtime.GOOS != "linux" {
+ 		return false
+ 	}
+-	cmd := exec.Command("getenforce")
+-	cmd.Env = EnvironWithoutSystemdServiceVars(nil)
+-	out, _ := cmd.Output()
+-	return string(bytes.TrimSpace(out)) == "Enforcing"
++	// Read the kernel's status directly instead of spawning getenforce.
++	out, _ := os.ReadFile("/sys/fs/selinux/enforce")
++	return string(bytes.TrimSpace(out)) == "1"
+ }
+ 
+ // systemdServiceEnvKeys are the environment variables systemd sets for
+--- a/hostinfo/hostinfo_linux.go
++++ b/hostinfo/hostinfo_linux.go
+@@ -26,7 +26,7 @@
+ 	distroVersion = distroVersionLinux
+ 	distroCodeName = distroCodeNameLinux
+ 	deviceModel = deviceModelLinux
+-	systemdLogindDesktop = hasLogindDesktop
++	// Skip loginctl in an embedded process. desktop() has a passive probe.
+ }
+ 
+ var (
+--- a/client/local/local.go
++++ b/client/local/local.go
+@@ -27,7 +27,6 @@
+ 	"net/http/httptrace"
+ 	"net/netip"
+ 	"net/url"
+-	"os/exec"
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
+@@ -1293,35 +1292,8 @@
+ 	return nil
+ }
+ 
+-// tailscaledConnectHint gives a little thing about why tailscaled (or
+-// platform equivalent) is not answering localapi connections.
+-//
+-// It ends in a punctuation. See caller.
+-func tailscaledConnectHint() string {
+-	if runtime.GOOS != "linux" {
+-		// TODO(bradfitz): flesh this out
+-		return "not running?"
+-	}
+-	out, err := exec.Command("systemctl", "show", "tailscaled.service", "--no-page", "--property", "LoadState,ActiveState,SubState").Output()
+-	if err != nil {
+-		return "not running?"
+-	}
+-	// Parse:
+-	// LoadState=loaded
+-	// ActiveState=inactive
+-	// SubState=dead
+-	st := map[string]string{}
+-	for line := range strings.SplitSeq(string(out), "\n") {
+-		if k, v, ok := strings.Cut(line, "="); ok {
+-			st[k] = strings.TrimSpace(v)
+-		}
+-	}
+-	if st["LoadState"] == "loaded" &&
+-		(st["SubState"] != "running" || st["ActiveState"] != "active") {
+-		return "systemd tailscaled.service not running."
+-	}
+-	return "not running?"
+-}
++// The embedded client uses an in-memory dialer. Do not probe systemd.
++func tailscaledConnectHint() string { return "local tsnet endpoint unavailable." }
+ 
+ type jsonReader struct {
+ 	b   *bytes.Reader
+--- a/net/dns/flush_windows.go
++++ b/net/dns/flush_windows.go
+@@ -3,78 +3,8 @@
+ 
+ package dns
+ 
+-import (
+-	"log"
+-	"os/exec"
+-	"syscall"
+-	"time"
+-
+-	"golang.org/x/sys/windows"
+-	"tailscale.com/util/coalescedop"
+-)
+-
+-var (
+-	flushDNSOp    = coalescedop.New(doFlushDNS)
+-	registerDNSOp = coalescedop.New(doRegisterDNS)
+-)
+-
+-func doFlushDNS() {
+-	t0 := time.Now()
+-	cmd := exec.Command("ipconfig", "/flushdns")
+-	cmd.SysProcAttr = &syscall.SysProcAttr{
+-		CreationFlags: windows.DETACHED_PROCESS,
+-	}
+-	err := cmd.Run()
+-	d := time.Since(t0).Round(time.Millisecond)
+-	if err != nil {
+-		log.Printf("error running ipconfig /flushdns after %v: %v", d, err)
+-	} else {
+-		log.Printf("ran ipconfig /flushdns in %v", d)
+-	}
+-}
+-
+-func doRegisterDNS() {
+-	t0 := time.Now()
+-	cmd := exec.Command("ipconfig", "/registerdns")
+-	cmd.SysProcAttr = &syscall.SysProcAttr{
+-		CreationFlags: windows.DETACHED_PROCESS,
+-	}
+-	err := cmd.Run()
+-	d := time.Since(t0).Round(time.Millisecond)
+-	if err != nil {
+-		log.Printf("error running ipconfig /registerdns after %v: %v", d, err)
+-	} else {
+-		log.Printf("ran ipconfig /registerdns in %v", d)
+-	}
+-}
+-
+-func flushCaches() error {
+-	flushDNSOp.Do()
+-	return nil
+-}
+-
+-// Flush clears the local resolver cache.
+-//
+-// Only Windows has a public dns.Flush, needed in tailscaled_windows.go.
+-// Other platforms like Linux need a different flush implementation
+-// depending on the DNS manager. There is a FlushCaches method on the manager
+-// which can be used on all platforms.
+-//
+-// Flush is non-blocking; it coalesces concurrent and rapid successive
+-// calls so that at most one ipconfig /flushdns is in flight at a time,
+-// with at most one additional execution queued.
+-func Flush() {
+-	flushDNSOp.Do()
+-}
+-
+-// registerDNS forces DNS re-registration in Active Directory. This
+-// invokes an undocumented hidden function that forces Windows to
+-// notice that adapter settings have changed, which makes the DNS
+-// settings actually take effect.
+-//
+-// registerDNS is non-blocking; it coalesces concurrent and rapid
+-// successive calls so that at most one ipconfig /registerdns is in
+-// flight at a time, with at most one additional execution queued.
+-func registerDNS() {
+-	registerDNSOp.Do()
+-}
++// Keep DNS changes inside the userspace engine. A link change in an
++// embedded tsnet server must never launch ipconfig or flush the host cache.
++func flushCaches() error { return nil }
++func Flush()             {}
++func registerDNS()       {}
+--- a/util/osuser/user.go
++++ b/util/osuser/user.go
+@@ -55,11 +55,11 @@
+ type lookupStd func(string) (*user.User, error)
+ 
+ var execGetent = func(ctx context.Context, args ...string) ([]byte, error) {
+-	return exec.CommandContext(ctx, "getent", args...).Output()
++	return nil, exec.ErrNotFound // Embedded builds use the Go lookup only.
+ }
+ 
+ var execId = func(ctx context.Context, args ...string) ([]byte, error) {
+-	return exec.CommandContext(ctx, "id", args...).CombinedOutput()
++	return nil, exec.ErrNotFound
+ }
+ 
+ var getentDoubleDashSupported = sync.OnceValue(probeGetentDoubleDashSupport)
+--- a/wgengine/netstack/netstack.go
++++ b/wgengine/netstack/netstack.go
+@@ -1545,7 +1545,9 @@
+ // process. The IP address can be different from the destination in the packet
+ // if the destination is a 4via6 address.
+ func (ns *Impl) shouldHandlePing(p *packet.Parsed) (_ netip.Addr, ok bool) {
+-	if !p.IsEchoRequest() {
++	// The tsnet instance handles its own addresses in gVisor. Never
++	// proxy subnet or 4via6 echo requests to a host ping process.
++	if ns.ProcessLocalIPs || !p.IsEchoRequest() {
+ 		return netip.Addr{}, false
+ 	}
+ 

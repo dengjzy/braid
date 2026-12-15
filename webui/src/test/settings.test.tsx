@@ -26,20 +26,22 @@ function response(data: unknown, status = 200) {
 }
 
 function services() {
-  return { config, refresh: vi.fn(async () => {}), toaster: createToaster(), onClose: vi.fn() };
+  return {
+    config, refresh: vi.fn(async () => {}), toaster: createToaster(), onClose: vi.fn(),
+    updates: null, upgradeCount: 0, updatesError: null, onUpdatesChange: vi.fn(),
+  };
 }
 
 it('saves EasyTier configuration and its credential independently', async () => {
   const fetcher = vi.fn(async () => response({ ok: true, restart_required: true }));
   vi.stubGlobal('fetch', fetcher);
-  const { refresh, toaster } = services();
+  const props = services();
+  const { refresh } = props;
   render(<Settings
-    config={config}
+    {...props}
     status={null}
     onEditExitNode={vi.fn()}
     exitNodeBusy={false}
-    refresh={refresh}
-    toaster={toaster}
     tab="drivers"
     scheme="system"
     onTabChange={() => {}}
@@ -83,13 +85,15 @@ it('saves EasyTier configuration and its credential independently', async () => 
 
 const exitStatus: ExitNodeStatus = {
   advertise: false, mode: 'tun', allow_lan: true, exit_proxy_port: 7736, proxy_active: false, os_route_active: false,
+  tun_name: 'braid0', local_proxy_listen: '127.0.0.1:7736',
 };
 
 function showExitSettings(initial: Partial<ExitNodeStatus> = {}) {
   const status: Status = {
     node: 'laptop', overlay_ip: config.overlay.ip,
     peers: {
-      nas: { ip: '10.173.0.10', can_exit: true, links: [] },
+      nas: { ip: '10.173.0.10', can_exit: true, session_ids: [1, 2], links: [{ id: 'direct/127.0.0.1:7733', state: 'up', primary: true }] },
+      sleeping: { ip: '10.173.0.41', can_exit: true, links: [{ id: 'tailscale/a', state: 'asleep' }] },
       tablet: { ip: '10.173.0.40', links: [] },
     },
   };
@@ -102,78 +106,142 @@ function showExitSettings(initial: Partial<ExitNodeStatus> = {}) {
   const view = (overrides: Partial<ExitNodeStatus>) =>
     <Settings {...props} status={{ ...status, exit_node: { ...exitStatus, ...overrides } }} />;
   const { rerender } = render(view(initial));
-  return { edit, update: (next: Partial<ExitNodeStatus>) => rerender(view(next)), section: within(screen.getByRole('region', { name: '出口节点设置' })) };
+  return { status, edit, update: (next: Partial<ExitNodeStatus>) => rerender(view(next)), section: within(screen.getByRole('region', { name: '出口节点设置' })) };
 }
 
-it('applies each exit role separately and keeps a previously selected offline node available', async () => {
+it('separates advertising from client mode, blocks inactive peers and allows abandoning a stale selection', async () => {
   const { section, edit, update } = showExitSettings();
   const advertise = section.getByRole('switch', { name: '开放本机作为出口节点' });
-  const select = section.getByRole('combobox', { name: '出口节点' });
-  expect(select).toHaveTextContent('不使用');
+  const panel = () => within(section.getByRole('region', { name: '出网方式' }));
+  expect(panel().getByRole('radio', { name: '本机出网' })).toBeChecked();
+  expect(panel().queryByRole('combobox', { name: '出口节点' })).toBeNull();
   expect(agent.snapshot()).toEqual(expect.arrayContaining([
     expect.objectContaining({ label: '开放本机作为出口节点', confirm: expect.any(String) }),
-    expect.objectContaining({ label: '出口节点', confirm: expect.any(String) }),
-    expect.objectContaining({ label: '出口模式', confirm: expect.any(String) }),
-    expect.objectContaining({ label: '允许局域网直连', confirm: expect.any(String) }),
   ]));
   fireEvent.click(advertise);
   await waitFor(() => expect(advertise).toBeEnabled());
   expect(edit).toHaveBeenCalledExactlyOnceWith({ advertise: true });
-  update({ advertise: true });
+  update({ advertise: true, os_route_active: true, proxy_active: true });
   expect(advertise).toBeChecked();
-  expect(select).toBeDisabled();
-  expect(section.getByText('本机正开放为出口，请先关闭')).toBeVisible();
+  expect(panel().getByRole('radio', { name: '指定应用' })).toBeDisabled();
+  expect(panel().getByRole('radio', { name: '全局 IPv4' })).toBeDisabled();
+  expect(panel().getByText('本机正在提供出口')).toBeVisible();
+  expect(panel().getByText(/代理端口 7736.*IPv4 转发已配置/)).toBeVisible();
+  expect(panel().queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
   fireEvent.click(advertise);
   await waitFor(() => expect(advertise).toBeEnabled());
   expect(edit).toHaveBeenLastCalledWith({ advertise: false });
   update({});
-  fireEvent.click(select);
-  const options = within(await screen.findByRole('listbox'));
-  expect(options.queryByRole('option', { name: 'tablet' })).toBeNull();
-  fireEvent.click(options.getByRole('option', { name: 'nas' }));
-  await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ use_node: 'nas' }));
-  update({ use_node: 'offline' });
+  edit.mockClear();
+  fireEvent.click(panel().getByRole('radio', { name: '指定应用' }));
+  const select = panel().getByRole('combobox', { name: '出口节点' });
+  expect(select).toHaveValue('nas');
+  expect(within(select).queryByRole('option', { name: /tablet/ })).toBeNull();
+  expect(within(select).getByRole('option', { name: /sleeping/ })).toBeDisabled();
+  expect(edit).not.toHaveBeenCalled();
+  const apply = panel().getByRole('button', { name: '应用更改' });
+  expect(apply).toHaveAttribute('data-agent-confirm', expect.stringContaining('nas'));
+  expect(agent.snapshot()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ label: '应用更改', confirm: expect.any(String) }),
+  ]));
+  fireEvent.click(apply);
+  await waitFor(() => expect(apply).toBeEnabled());
+  expect(edit).toHaveBeenCalledExactlyOnceWith({ use_node: 'nas', mode: 'proxy' });
+  update({ use_node: 'offline', mode: 'proxy' });
   expect(advertise).toBeDisabled();
   expect(section.getByText('使用远程出口时不可同时开放本机出口，防止路由环路')).toBeVisible();
-  expect(select).toHaveTextContent('offline（已配置）');
-  fireEvent.click(select);
-  fireEvent.click(within(await screen.findByRole('listbox')).getByRole('option', { name: '不使用' }));
+  const stale = panel().getByRole('combobox', { name: '出口节点' });
+  expect(stale).toHaveValue('offline');
+  expect(within(stale).getByRole('option', { name: /offline.*离线/ })).toBeDisabled();
+  fireEvent.click(panel().getByRole('radio', { name: '本机出网' }));
+  expect(edit).toHaveBeenCalledTimes(1);
+  fireEvent.click(panel().getByRole('button', { name: '应用更改' }));
   await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ clear_use_node: true }));
 });
 
-it('switches modes live, limits LAN controls to global mode and displays proxy runtime details', async () => {
+it('applies mode and LAN preference together, copies only bound proxy details and exposes errors', async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   try {
-    const { section, edit, update } = showExitSettings({ use_node: 'nas' });
-    const lan = section.getByRole('switch', { name: '允许局域网直连' });
+    const { section, edit, update } = showExitSettings({ use_node: 'nas', os_route_active: true });
+    const lan = section.getByRole('checkbox', { name: '允许局域网直连' });
     expect(lan).toBeChecked();
     fireEvent.click(lan);
+    expect(lan).not.toBeChecked();
+    expect(edit).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole('button', { name: '应用更改' }));
     await waitFor(() => expect(lan).toBeEnabled());
-    expect(edit).toHaveBeenCalledExactlyOnceWith({ allow_lan: false });
-    expect(section.getByText('未启动')).toBeVisible();
-    fireEvent.click(section.getByRole('button', { name: '复制本地代理地址' }));
-    expect(writeText).toHaveBeenCalledExactlyOnceWith('127.0.0.1:7736');
-    fireEvent.click(section.getByRole('radio', { name: '仅本地代理' }));
-    await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ mode: 'proxy' }));
-    update({ use_node: 'nas', mode: 'proxy', local_proxy_listen: '127.0.0.1:8899', proxy_active: true });
-    expect(section.queryByRole('switch', { name: '允许局域网直连' })).toBeNull();
-    expect(section.getByText('运行中')).toBeVisible();
-    expect(section.getByText('127.0.0.1:8899')).toBeVisible();
-    update({ use_node: 'nas', mode: 'proxy', local_proxy_listen: '127.0.0.1:8899', local_proxy_bound: '127.0.0.1:50123', proxy_active: true });
+    expect(edit).toHaveBeenCalledExactlyOnceWith({ use_node: 'nas', mode: 'tun', allow_lan: false });
+    update({ use_node: 'nas', os_route_active: true, allow_lan: false });
+    expect(section.queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole('radio', { name: '指定应用' }));
+    expect(section.queryByRole('checkbox', { name: '允许局域网直连' })).toBeNull();
+    expect(edit).toHaveBeenCalledTimes(1);
+    fireEvent.click(section.getByRole('button', { name: '应用更改' }));
+    await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ use_node: 'nas', mode: 'proxy' }));
+    const proxy: Partial<ExitNodeStatus> = {
+      use_node: 'nas', mode: 'proxy', local_proxy_listen: '127.0.0.1:8899', proxy_active: true,
+    };
+    update(proxy);
+    expect(section.getByText(/未检测到本地监听地址/)).toBeVisible();
+    expect(section.queryByText('127.0.0.1:8899')).toBeNull();
+    expect(section.queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+    expect(section.queryByRole('button', { name: '复制命令' })).toBeNull();
+    update({ ...proxy, local_proxy_bound: '127.0.0.1:50123' });
     expect(section.getByText('127.0.0.1:50123')).toBeVisible();
     fireEvent.click(section.getByRole('button', { name: '复制本地代理地址' }));
     expect(writeText).toHaveBeenLastCalledWith('127.0.0.1:50123');
-    fireEvent.click(section.getByRole('radio', { name: 'L3 全局' }));
-    await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ mode: 'tun' }));
+    fireEvent.click(section.getByRole('button', { name: '复制命令' }));
+    expect(writeText).toHaveBeenLastCalledWith('braid via -- curl -I --proto-default https example.com');
+    fireEvent.click(section.getByRole('radio', { name: '全局 IPv4' }));
+    expect(section.queryByRole('button', { name: '复制命令' })).toBeNull();
+    fireEvent.click(section.getByRole('button', { name: '应用更改' }));
+    await waitFor(() => expect(edit).toHaveBeenLastCalledWith({ use_node: 'nas', mode: 'tun', allow_lan: true }));
     update({ use_node: 'nas', local_proxy_listen: null, os_route_error: 'route failed', proxy_error: 'port busy' });
-    expect(section.getByText('未配置')).toBeVisible();
     expect(section.queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
     expect(section.getByText('系统路由：route failed')).toHaveAttribute('role', 'alert');
     expect(section.getByText('本地代理：port busy')).toHaveAttribute('role', 'alert');
   } finally {
     Reflect.deleteProperty(navigator, 'clipboard');
   }
+});
+
+it('prevents a global change without a TUN and explicitly enables a disabled listener for application mode', async () => {
+  const { section, edit } = showExitSettings({ tun_name: null, local_proxy_listen: null });
+  fireEvent.click(section.getByRole('radio', { name: '全局 IPv4' }));
+  expect(section.getByText(/当前未启用系统 TUN/)).toBeVisible();
+  expect(section.getByRole('checkbox', { name: '允许局域网直连' })).toBeDisabled();
+  const apply = section.getByRole('button', { name: '应用更改' });
+  expect(apply).toBeDisabled();
+  fireEvent.click(apply);
+  expect(edit).not.toHaveBeenCalled();
+  fireEvent.click(section.getByRole('radio', { name: '指定应用' }));
+  expect(section.getByText(/应用时将开启本地代理/)).toHaveTextContent('127.0.0.1:7736');
+  expect(section.queryByRole('button', { name: '复制本地代理地址' })).toBeNull();
+  expect(edit).not.toHaveBeenCalled();
+  fireEvent.click(section.getByRole('button', { name: '应用更改' }));
+  await waitFor(() => expect(edit).toHaveBeenCalledExactlyOnceWith({
+    use_node: 'nas', mode: 'proxy', local_proxy_listen: '127.0.0.1:7736',
+  }));
+});
+
+it('preserves the chosen peer if it goes offline during preview and requires another explicit choice', async () => {
+  const { section, edit, update, status } = showExitSettings();
+  fireEvent.click(section.getByRole('radio', { name: '指定应用' }));
+  const select = section.getByRole('combobox', { name: '出口节点' });
+  expect(select).toHaveValue('nas');
+  status.peers.sleeping = { ...status.peers.nas, ip: '10.173.0.41', session_ids: [5, 6] };
+  status.peers.nas.session_ids = null;
+  update({});
+  expect(select).toHaveValue('nas');
+  expect(within(select).getByRole('option', { name: /nas.*离线/ })).toBeDisabled();
+  expect(section.getByRole('button', { name: '应用更改' })).toBeDisabled();
+  expect(edit).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: 'sleeping' } });
+  expect(edit).not.toHaveBeenCalled();
+  fireEvent.click(section.getByRole('button', { name: '应用更改' }));
+  await waitFor(() => expect(edit).toHaveBeenCalledExactlyOnceWith({ use_node: 'sleeping', mode: 'proxy' }));
 });
 
 it('retains current exit settings after a rejected live edit and allows retry', async () => {
@@ -229,9 +297,10 @@ it('requires a preview of the current ticket before importing it', async () => {
 
 it('edits complete node addresses and retains the remove confirmation after an API error', async () => {
   let removeAttempts = 0;
+  const removeError = '节点配置暂时无法写入';
   const fetcher = vi.fn(async (_path: string, request?: RequestInit) => {
     if (request?.method === 'DELETE' && removeAttempts++ === 0) {
-      return response({ error: '节点配置暂时无法写入' }, 500);
+      return response({ error: removeError }, 500);
     }
     return response({ ok: true, restart_required: true });
   });
@@ -252,8 +321,20 @@ it('edits complete node addresses and retains the remove confirmation after an A
   const dialog = within(screen.getByRole('alertdialog', { name: '移除节点 nas？' }));
   const remove = dialog.getByRole('button', { name: '确认移除 nas' });
   expect(remove).toHaveAttribute('data-agent-confirm', expect.stringContaining('braid.yaml'));
-  fireEvent.click(remove);
-  expect(await dialog.findByRole('alert')).toHaveTextContent('节点配置暂时无法写入');
+  const actionWarning = "[ui-sdk] an action failed. The error is in its part's `error` state.";
+  const originalWarn = console.warn;
+  const warnings = vi.spyOn(console, 'warn').mockImplementation((...args) => {
+    const [message, error] = args;
+    if (args.length === 2 && message === actionWarning && error instanceof Error && error.message === removeError) return;
+    originalWarn(...args);
+  });
+  try {
+    fireEvent.click(remove);
+    expect(await dialog.findByRole('alert')).toHaveTextContent(removeError);
+    expect(warnings).toHaveBeenCalledExactlyOnceWith(actionWarning, new Error(removeError));
+  } finally {
+    warnings.mockRestore();
+  }
   expect(props.onClose).toHaveBeenCalledTimes(1);
 
   fireEvent.click(remove);

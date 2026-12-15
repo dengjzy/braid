@@ -1,105 +1,86 @@
 # Third-party notices
 
-Braid's own code is MIT (see [LICENSE](LICENSE)). It embeds one network engine per
-channel, and those keep their own licenses. This file records what is bundled, under
-what terms, and what that means for redistribution.
+`cargo build -p braid-cli --features embedded` produces one desktop executable,
+`braid`. It includes Direct, the [Rust engines and ZeroTier loader](crates/braid-native/Cargo.toml),
+and [one Go archive](crates/braid-go/build.rs) (`libbraid_go.a`) with both SDKs
+and one runtime. Standalone channel targets are development fixtures.
+Braid's [LICENSE](LICENSE) contains the MIT text. [Cargo.toml](Cargo.toml)
+declares `MIT OR Apache-2.0` for workspace packages.
 
-Everything below was read from the pinned source, not from memory.
+## Selected build inputs
 
-## Bundled engines
+See [Cargo.lock](Cargo.lock) and the combined [go.mod](crates/braid-go/go/go.mod)
+and [go.sum](crates/braid-go/go/go.sum) for exact sources and checksums.
 
-| Channel | Component | Pinned version | License |
-| --- | --- | --- | --- |
-| `braid-ts` | [`tailscale.com`](https://github.com/tailscale/tailscale) (tsnet) | `v1.106.4` | BSD-3-Clause |
-| `braid-nb` | [`netbirdio/netbird`](https://github.com/netbirdio/netbird) (`client/embed`) | `v0.85.0` | BSD-3-Clause |
-| `braid-et` | [`EasyTier`](https://github.com/EasyTier/EasyTier) | git `8428a89` (2.6.4) | LGPL-3.0 |
-| `braid-vnt` | [`vnt-dev/vnt`](https://github.com/vnt-dev/vnt) | git `a82933a` (1.2.17) | Apache-2.0 |
-| `braid-zt` | [`zerotier/libzt`](https://github.com/zerotier/libzt) | git `a707ea6` | BSL-1.1 |
-
-`braid` itself, the Direct channel and `braid-proto` are original work.
-
-## What each one requires
-
-### BSD-3-Clause — Tailscale, NetBird
-
-Keep the copyright notice, the conditions and the disclaimer with any redistribution.
-Do not use the project names to endorse your product. No other obligation.
-
-NetBird's `management/`, `signal/`, `relay/` and `combined/` directories are AGPL-3.0
-instead. `braid-nb` does not link them:
-
-```sh
-cd sidecars/braid-nb && GOWORK=off go list -deps . | grep -E 'netbirdio/netbird/(management|signal|relay|combined)'
-# no output
-```
-
-Re-run that after any NetBird upgrade. If it ever prints a path, the AGPL terms apply to
-the whole combined binary.
-
-### Apache-2.0 — VNT
-
-Keep the license, any `NOTICE` file and a statement of changes. Includes an express
-patent grant. Compatible with distributing Braid under MIT.
-
-### LGPL-3.0 — EasyTier
-
-The one that constrains binary distribution. LGPL §4 permits combining it with an MIT
-work, but the recipient must be able to relink against a modified EasyTier. Because the
-Rust crate is statically linked into `braid-et`, publishing that binary requires shipping
-one of:
-
-- the object files / `.rlib` for `braid-et` plus a build script, or
-- building `braid-et` as a shared library that loads EasyTier, or
-- distributing `braid-et` as source that the user builds.
-
-Shipping the license text and stating that EasyTier is used unmodified is necessary but
-not sufficient on its own.
-
-### BSL-1.1 — ZeroTier libzt
-
-Source-available, not OSI-open, and it converts to a permissive license on its change
-date. Its Additional Use Grant forbids three things; the relevant one:
-
-> (2) Link or directly include the Licensed Work in a commercial or for-profit application
-> or other product **not distributed under an Open Source Initiative (OSI) compliant
-> license**.
-
-Braid is distributed under MIT, which is OSI-compliant, so this condition is satisfied.
-The other prohibitions still apply: no selling hosted ZeroTier services, no rebranding of
-the licensed work, and the government-use restriction.
-
-libzt is not statically linked: `braid-zt` `dlopen`s `libzt.dylib` / `libzt.so` beside
-itself, so it ships as a separate file.
-
-## Transitive dependencies
-
-Both toolchains bring hundreds of crates and Go modules, each with its own license. To
-enumerate them for a release:
-
-```sh
-cargo metadata --format-version 1 --all-features \
-  | jq -r '.packages[] | "\(.name) \(.version) \(.license // "UNKNOWN")"' | sort -u
-
-# per Go module
-for d in sidecars/braid-ts sidecars/braid-nb; do
-  (cd "$d" && GOWORK=off go list -m -f '{{.Path}} {{.Version}}' all)
-done | sort -u
-```
-
-Anything reported as `UNKNOWN` needs a manual look before a public binary release.
-
-## Scope
-
-Using Braid privately imposes nothing: no distribution means no notice obligations. These
-terms matter when you hand someone a binary or a bundle from `bundle/build.sh`.
-
-## Embedded WebUI
-
-| Component | Pinned version | License |
+| Component | Version or revision | License evidence |
 | --- | --- | --- |
-| `@ui-sdk/react`, `@ui-sdk/core` | `0.1.0-beta.24` | [Apache-2.0](webui/licenses/ui-sdk.txt) |
-| React, React DOM | `19.1.0` | [MIT](webui/licenses/react.txt) |
+| [EasyTier](crates/braid-et/Cargo.toml) | 2.6.4 · `8428a89` | LGPLv3 in `easytier/LICENSE` (links to root `LICENSE`) |
+| [VNT](crates/braid-vnt/Cargo.toml) and `packet` | 1.2.16 and 0.1.0 · `a82933a` | Apache-2.0 in `LICENSE` and `vnt/LICENSE`. Both Cargo license fields are absent. |
+| `tailscale.com/tsnet` | v1.106.4 | BSD-3-Clause in module `LICENSE` · © 2020 Tailscale Inc & contributors |
+| `github.com/netbirdio/netbird/client/embed` | v0.85.0 | BSD-3-Clause with exceptions in root `LICENSE` · © 2022–2026 NetBird GmbH & AUTHORS |
+| Go runtime | go1.27.5 in checked archives | BSD-style `$GOROOT/LICENSE` · © 2009 The Go Authors |
+| Windows `windivert` and `windivert-sys` | 0.6.0 and 0.10.0 · `adcc56d` | Manifests declare LGPL-3.0-or-later. Vendored C code has separate terms in `windivert-sys/vendor/LICENSE` (LGPLv3 or GPLv2). |
 
-The WebUI bundles these libraries into the HTML embedded in `braid`. The
-upstream library sources are used unmodified. Include the linked license texts
-with binary redistributions.
+The build patches private SDK copies in `OUT_DIR/go` and selects them via
+`replace`. [Tailscale changes](crates/braid-go/patches/tailscale.patch) isolate
+credentials and environment settings and reject control-plane exit requests.
+[NetBird changes](crates/braid-go/patches/netbird.patch) enforce userspace
+networking, omit the SOCKS proxy and support login cancellation.
+`github.com/cloudflare/circl` resolves to `codeberg.org/cunicu/circl`
+`v0.0.0-20230801113412-fec58fc7b5f6`.
+
+NetBird's root license names `management/`, `signal/`, `relay/` and `combined/`
+as AGPLv3. `proxy/` and `tools/idp-migrate/` also contain AGPLv3 license files.
+The Linux and Windows amd64 package checks found no imports under those six
+paths. They did find distinct packages under `shared/`. Recheck each build.
+
+## Embedded WebUI and external libraries
+
+The [WebUI](webui/pnpm-lock.yaml) includes `@ui-sdk/core` and `@ui-sdk/react`
+0.1.0-beta.24 ([Apache-2.0](webui/licenses/ui-sdk.txt)), React and React DOM
+19.1.0 and Scheduler 0.26.0 ([MIT](webui/licenses/react.txt)). [Vite](webui/vite.config.ts)
+rewrites React DOM's error formatter for the [embedded page](crates/braid-core/src/webui.rs).
+
+**libzt and wintun.dll are not bundled.** Live ZeroTier [loads](crates/braid-zt/src/driver/native.rs)
+`libzt.so` or `libzt.dll` beside the executable. The [staging helper](crates/braid-zt/scripts/build-libzt.sh)
+pins `a707ea6` for source builds. Windows system TUN needs `wintun.dll`.
+[tun-rs](crates/braid-core/Cargo.toml) 2.8.20 builds without `wintun-embed`.
+Go's Wintun bindings are separate from the DLL. Review the actual runtime
+binaries and their dependencies separately.
+
+## Redistribution review
+
+Check copyrights, license texts, conditions, disclaimers, BSD non-endorsement
+terms, change notices and applicable `NOTICE` files.
+
+The `braid` executable statically links EasyTier. LGPLv3 §4 covers prominent
+use notices, GPLv3 and LGPLv3 texts, modification and reverse engineering for
+debugging, and applicable installation information. For §4(d)(0), verify that
+the Minimal Corresponding Source and Corresponding Application Code let a
+recipient relink `braid` with a modified library. Test with matching sources
+or relinkable objects, patches, lockfiles, Go archive or rebuild inputs, WebUI
+assets, toolchains, flags and scripts. Review static WinDivert inputs on Windows.
+
+## Recheck a build
+
+From the repository root, use the build's toolchain and populated caches. Set
+`OUT_DIR` to the `braid-go` build script's absolute `out_dir` from Cargo's
+`--message-format=json` output. For Windows use `x86_64-pc-windows-gnu`,
+`GOOS=windows` and the build's MinGW `CC`.
+
+```sh
+target=x86_64-unknown-linux-gnu
+cargo tree --frozen -p braid-cli --features embedded --target "$target" -e normal,build -f '{p} {f}'
+cargo metadata --frozen --format-version 1 --features braid-cli/embedded --filter-platform "$target" \
+  | jq -r '.packages[] | [.name, .version, .source, (.license // .license_file // "CHECK")] | @tsv'
+tags=$(sed -n 's/.*"-tags=\([^"]*\)".*/\1/p' crates/braid-go/build.rs)
+test -n "$tags" && (
+  cd "${OUT_DIR:?}/go" || exit 1
+  GOWORK=off GOPROXY=off CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+    go list -deps -mod=readonly -buildmode=c-archive -buildvcs=false -trimpath -tags="$tags" \
+      -f '{{.ImportPath}} {{with .Module}}{{.}}{{end}}' .
+)
+```
+
+These commands show build inputs. Final artifact contents, complete transitive
+notices and the relinking procedure remain unverified.

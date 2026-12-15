@@ -6,6 +6,8 @@ members = [
     "crates/braid-cli",
 ]
 exclude = [
+    "crates/braid-go",
+    "crates/braid-native",
     "crates/braid-et",
     "crates/braid-vnt",
     "crates/braid-zt",

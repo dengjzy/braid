@@ -241,6 +241,18 @@ svg { display: inline-block; vertical-align: middle; }
   font-weight: 620;
 }
 
+.nav-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.125rem;
+  padding-inline: 4px;
+  border-radius: 1rem;
+  background: var(--braid-warn-soft);
+  color: var(--braid-warn);
+  font-size: 0.72rem;
+  line-height: 1.125rem;
+}
+
 .top-actions {
   display: flex;
   align-items: center;
@@ -495,18 +507,29 @@ button.icon-button svg { width: 15px; height: 15px; }
 }
 
 .command-dialog [data-slot="command"] {
-  display: grid;
-  gap: 8px;
+  width: 100%;
+  min-height: 0;
+}
+
+.command-dialog [data-slot="command-input"] {
+  flex-shrink: 0;
+}
+
+.command-dialog [data-slot="command-input"]:focus-visible {
+  outline-offset: -2px;
 }
 
 .command-dialog [data-slot="command-list"] {
-  max-height: min(55vh, 22rem);
-  overflow: auto;
+  max-height: min(55dvh, 22rem);
+  overflow-wrap: anywhere;
 }
 
-.agent-confirm-dialog { width: min(100vw - 24px, 32rem); }
+.agent-confirm-dialog {
+  width: min(100vw - 24px, 32rem);
+  overflow-wrap: anywhere;
+}
 
-.agent-confirm-details {
+.agent-confirm-dialog dl {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 6px 14px;
@@ -517,8 +540,7 @@ button.icon-button svg { width: 15px; height: 15px; }
   font-size: 0.82rem;
 }
 
-.agent-confirm-details dt { color: var(--braid-muted); }
-.agent-confirm-details dd { overflow-wrap: anywhere; }
+.agent-confirm-dialog dt { color: var(--braid-muted); }
 
 .meta-dialog {
   width: min(100vw - 24px, 30rem);
@@ -641,7 +663,7 @@ button.icon-button svg { width: 15px; height: 15px; }
   }
 
   .main-tabs { width: 100%; }
-  .main-tabs [data-slot="tabs-tab"] { flex: 1; text-align: center; }
+  .main-tabs [data-slot="tabs-tab"] { flex: 1; justify-content: center; }
   .command-trigger kbd { display: none; }
   .canvas { padding-top: 14px; }
 }

@@ -36,5 +36,5 @@ fn main() {
     assert!(status.success(), "{dlltool} failed ({status})");
 
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-arg=-ldelayimp");
+    println!("cargo:rustc-link-lib=delayimp");
 }

@@ -16,6 +16,8 @@ export const STATES: Record<string, string> = {
   handshaking: '连接中',
   down: '断开',
   idle: '待机',
+  asleep: '按需休眠',
+  sleeping: '按需休眠',
 };
 
 export const REASONS: Record<string, string> = {
@@ -23,6 +25,7 @@ export const REASONS: Record<string, string> = {
   better_cost: '切至更优线路',
   probe_timeout: '心跳超时',
   sidecar_offline: '通道离线',
+  sidecar_sleeping: '通道按需休眠',
 };
 
 export interface Link {
@@ -40,6 +43,7 @@ export interface Link {
 }
 
 export interface Peer {
+  explanation?: import('./RouteExplanation').RouteExplanationData;
   ip: string;
   can_exit?: boolean;
   exit_proxy_port?: number;
@@ -63,6 +67,7 @@ export interface ExitNodeConfig {
 }
 
 export interface ExitNodeStatus extends ExitNodeConfig {
+  tun_name?: string | null;
   local_proxy_bound?: string | null;
   os_route_active: boolean;
   os_route_error?: string | null;
@@ -80,14 +85,11 @@ export interface ExitNodeEdit {
   local_proxy_listen?: string | null;
 }
 
-export function localProxyAddress({
-  local_proxy_bound, local_proxy_listen = '127.0.0.1:7736',
-}: Pick<ExitNodeStatus, 'local_proxy_bound' | 'local_proxy_listen'>): string | null {
-  return local_proxy_bound ?? local_proxy_listen;
-}
-
 export interface Status {
   node: string;
+  embedded?: boolean;
+  pid?: number | null;
+  rss_bytes?: number | null;
   exit_node?: ExitNodeStatus;
   overlay_ip: string;
   note?: string | null;
@@ -113,19 +115,147 @@ export interface Driver {
   options?: Record<string, unknown>;
 }
 
+export interface ChannelStats {
+  tx_enqueued: number;
+  tx_packets: number;
+  tx_bytes: number;
+  tx_errors: number;
+  tx_dropped: number;
+  rx_packets: number;
+  rx_bytes: number;
+  rx_errors: number;
+  rx_dropped: number;
+  poll_errors: number;
+  tx_queue: number;
+  rx_queue: number;
+  queue_capacity: number;
+}
+
 export interface Component {
   driver: string;
+  embedded?: boolean;
+  online?: boolean | null;
+  generation?: number;
+  peer_count?: number;
+  restart_required?: boolean;
+  last_error?: string | null;
+  stats?: ChannelStats | null;
+  state?: 'disabled' | 'sleeping' | 'starting' | 'running' | 'stopping';
+  residency?: string[];
+  pinned_by?: string[];
   binary?: string | null;
   direct_addr?: string | null;
   sidecar?: {
     pid?: number | null;
-    start?: { self_underlay_ip?: string | null } | null;
+    start?: { self_underlay_ip?: string | null; listen_port?: number | null } | null;
     restart_count?: number;
     restart_delay_ms?: number | null;
     key_expiry?: string | null;
     sha256?: string | null;
     last_error?: string | null;
   } | null;
+}
+
+export function componentStatus(live?: Component, enabled = false) {
+  const state = live?.state;
+  if (live?.restart_required) return { label: '需重启 Braid', tone: 'bad' };
+  if (state === 'sleeping') return { label: STATES.sleeping, tone: 'neutral' };
+  if (state === 'disabled') return { label: '未开启', tone: 'neutral' };
+  if (state === 'stopping') return { label: '停止中', tone: 'warn' };
+  if (state === 'running' && live?.online === false) return { label: '运行中 · 离线', tone: 'warn' };
+  if (state === 'running' || (!state && !live?.embedded && (live?.driver === 'direct' || live?.sidecar?.pid != null))) {
+    return { label: '运行中', tone: 'ok' };
+  }
+  if (live?.last_error || live?.sidecar?.last_error) return { label: '启动异常', tone: 'bad' };
+  if (state === 'starting') return { label: '启动中', tone: 'warn' };
+  return { label: enabled ? '暂无运行信息' : '未开启', tone: 'neutral' };
+}
+
+export type ComponentKind = 'core' | 'tailscale' | 'netbird' | 'easytier' | 'zerotier' | 'vnt';
+
+export interface InstalledComponentRecord {
+  target: string;
+  semver: string;
+  rank: number;
+  proto_abi: number;
+  sha256: string;
+  updated_ms: number;
+}
+
+export interface AvailableRelease {
+  component: ComponentKind;
+  target: string;
+  semver: string;
+  rank: number;
+  proto_abi: number;
+  sha256: string;
+  size: number;
+  signer_pubkey: string;
+  created_ms: number;
+  notes?: string | null;
+  signature: string;
+  sources: string[];
+  local_cached: boolean;
+  compatible: boolean;
+  incompatible_reason?: string | null;
+  is_upgrade: boolean;
+}
+
+export interface ComponentUpdateStatus {
+  component: ComponentKind;
+  binary?: string | null;
+  installed: InstalledComponentRecord | null;
+  available: AvailableRelease | null;
+}
+
+export interface UpdateConfig {
+  enabled: boolean;
+  trusted_signers: string[];
+  serve_port: number;
+  store_dir?: string | null;
+}
+
+export type UpdateConfigEdit = Partial<Pick<UpdateConfig, 'enabled' | 'trusted_signers' | 'serve_port'>>;
+
+export interface UpdatesStatus extends UpdateConfig {
+  embedded?: boolean;
+  target: string;
+  store_dir: string;
+  managed: boolean;
+  pending_core_upgrade: boolean;
+  serve_active: boolean;
+  serve_error?: string | null;
+  components: ComponentUpdateStatus[];
+  staged_releases: AvailableRelease[];
+}
+
+// Status, channels and updates arrive independently. A legacy config path may
+// still be present even when there is no separately runnable channel.
+export function isEmbedded(status: Status | null, components: Component[], updates?: UpdatesStatus | null) {
+  return Boolean(status?.embedded || updates?.embedded || components.some(item => item.embedded));
+}
+
+export function visibleUpdates(updates: UpdatesStatus, embedded = updates.embedded): UpdatesStatus {
+  if (!embedded) return updates;
+  return {
+    ...updates,
+    embedded: true,
+    components: updates.components.filter(item => item.component === 'core').map(item => ({
+      ...item,
+      available: item.available?.component === 'core' ? item.available : null,
+    })),
+    staged_releases: updates.staged_releases.filter(release => release.component === 'core'),
+  };
+}
+
+export interface ApplyUpdateResult {
+  ok: true;
+  component: ComponentKind;
+  semver: string;
+  rank: number;
+  hot_reloaded: boolean;
+  restart_triggered: boolean;
+  restart_required: boolean;
 }
 
 export interface PeerConfig {
@@ -146,6 +276,7 @@ export interface MeshConfig {
 
 export interface Config {
   node: string;
+  update?: UpdateConfig;
   exit_node?: ExitNodeConfig;
   note?: string | null;
   tags?: string[];
@@ -179,7 +310,11 @@ export interface RouterEvent {
 
 export interface PingResult {
   peer: string;
-  rounds: { links: Record<string, number | null>; fused_ms?: number | null }[];
+  rounds: {
+    links: Record<string, number | null>;
+    skipped?: Record<string, string>;
+    fused_ms?: number | null;
+  }[];
 }
 
 export interface PingState {
@@ -243,14 +378,35 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { cache: 'no-store', ...init });
+async function readJson<T>(response: Response): Promise<T> {
   const data: unknown = await response.json().catch(() => null);
   if (data && typeof data === 'object' && 'error' in data && typeof data.error === 'string') {
     throw new Error(data.error);
   }
   if (!response.ok || data === null) throw new Error(`HTTP ${response.status}`);
   return data as T;
+}
+
+export async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
+  return readJson<T>(await fetch(path, { cache: 'no-store', ...init }));
+}
+
+export async function getUpdates(init?: RequestInit): Promise<UpdatesStatus | null> {
+  const response = await fetch('/api/updates', { cache: 'no-store', ...init });
+  if (response.status === 404 || response.status === 405) return null;
+  return readJson<UpdatesStatus>(response);
+}
+
+export function configureUpdates(edit: UpdateConfigEdit) {
+  return post<{ ok: true; restart_required: false; updates: UpdatesStatus }>('/api/updates/config', edit);
+}
+
+export function scanUpdates() {
+  return post<{ ok: true; updates: UpdatesStatus }>('/api/updates/scan', {});
+}
+
+export function applyUpdate(component: ComponentKind, sha256?: string) {
+  return post<ApplyUpdateResult>('/api/updates/apply', { component, sha256 });
 }
 
 export function post<T = unknown>(path: string, body?: unknown, init?: RequestInit): Promise<T> {

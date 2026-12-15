@@ -215,16 +215,23 @@ fn mock() -> Value {
 
 #[test]
 fn self_test_does_not_connect_to_control_socket() {
-    let output = Command::new(BIN)
+    // A fixture built with the real loader must report the missing bundle.
+    // Run a copy in an empty directory so no real node can start in this test.
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("braid-zt");
+    std::fs::copy(BIN, &fixture).unwrap();
+    let output = Command::new(fixture)
         .args(["--control-sock", "/nonexistent/braid.sock", "--self-test"])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("loopback IPC OK"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    if cfg!(feature = "libzt") {
+        assert!(!output.status.success());
+        assert!(error.contains("libzt is unavailable"), "{error}");
+    } else {
+        assert!(output.status.success(), "{error}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("loopback IPC OK"));
+    }
 }
 
 #[test]

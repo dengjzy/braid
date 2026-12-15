@@ -1,8 +1,14 @@
-//! UDP underlays and the local sidecar control and data planes.
+//! Direct UDP and transport configuration. The source-only supervisor and all
+//! channel IPC are excluded from the single-process build.
 
+use braid_proto::rpc::StartResult;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use tokio::net::UdpSocket;
 
@@ -120,12 +126,38 @@ pub(crate) async fn read_ndjson_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(any(unix, windows))]
-pub use sidecar::{SidecarOptions, SidecarSnapshot, SidecarSupervisor};
+/// Compatibility options. Embedded channels use only their node, state,
+/// port and driver settings. An executable pin cannot be honored in-process.
+#[derive(Clone)]
+pub struct SidecarOptions {
+    pub binary: PathBuf,
+    pub sha256: Option<String>,
+    pub socket_dir: PathBuf,
+    pub node_name: String,
+    pub state_dir: PathBuf,
+    pub listen_port: u16,
+    pub driver_config: Map<String, Value>,
+    pub env: BTreeMap<String, String>,
+}
 
-#[cfg(any(unix, windows))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SidecarSnapshot {
+    pub pid: Option<u32>,
+    pub start: Option<StartResult>,
+    pub restart_count: u64,
+    pub restart_delay_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub sha256: Option<String>,
+    /// Credential expiry reported by the engine (RFC 3339), when it has one.
+    pub key_expiry: Option<String>,
+}
+
+#[cfg(not(feature = "embedded"))]
+pub use sidecar::SidecarSupervisor;
+
+#[cfg(not(feature = "embedded"))]
 mod sidecar {
-    use super::{io, read_ndjson_line, SocketAddr, UdpSocket};
+    use super::{io, read_ndjson_line, SidecarOptions, SidecarSnapshot, SocketAddr, UdpSocket};
     use anyhow::{anyhow, bail, ensure, Context, Result};
     use braid_proto::ipc::{IpcDatagram, IPC_TOKEN_LEN, IPV6_HEADER_LEN, MAX_IPC_PAYLOAD};
     use braid_proto::rpc::{
@@ -133,12 +165,11 @@ mod sidecar {
         Request, Response, StartParams, StartResult, StatusResult, StopResult,
     };
     use rand::{rngs::OsRng, RngCore};
-    use serde::{de::DeserializeOwned, Deserialize, Serialize};
-    use serde_json::{Map, Value};
+    use serde::de::DeserializeOwned;
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
     use std::future::Future;
     use std::net::Ipv4Addr;
+    use std::ops::ControlFlow;
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     #[cfg(windows)]
@@ -165,30 +196,6 @@ mod sidecar {
     const MIN_RESTART_DELAY: Duration = Duration::from_secs(1);
     const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
 
-    #[derive(Clone)]
-    pub struct SidecarOptions {
-        pub binary: PathBuf,
-        pub sha256: Option<String>,
-        pub socket_dir: PathBuf,
-        pub node_name: String,
-        pub state_dir: PathBuf,
-        pub listen_port: u16,
-        pub driver_config: Map<String, Value>,
-        pub env: BTreeMap<String, String>,
-    }
-
-    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-    pub struct SidecarSnapshot {
-        pub pid: Option<u32>,
-        pub start: Option<StartResult>,
-        pub restart_count: u64,
-        pub restart_delay_ms: Option<u64>,
-        pub last_error: Option<String>,
-        pub sha256: Option<String>,
-        /// Credential expiry reported by the engine (RFC 3339), when it has one.
-        pub key_expiry: Option<String>,
-    }
-
     struct SidecarState {
         info: SidecarSnapshot,
         data: Option<DataEndpoint>,
@@ -207,7 +214,7 @@ mod sidecar {
         notices: Mutex<broadcast::Receiver<Notification>>,
         requests: mpsc::Sender<Call>,
         next_id: AtomicU64,
-        stop: watch::Sender<bool>,
+        commands: mpsc::UnboundedSender<SupervisorCommand>,
         completion: watch::Receiver<Option<Result<(), String>>>,
     }
 
@@ -249,7 +256,7 @@ mod sidecar {
             });
             let (notices_tx, notices) = broadcast::channel(128);
             let (requests, requests_rx) = mpsc::channel(32);
-            let (stop, stop_rx) = watch::channel(false);
+            let (commands, commands_rx) = mpsc::unbounded_channel();
             let (completion_tx, completion) = watch::channel(None);
             let task = SupervisorTask {
                 options,
@@ -261,7 +268,7 @@ mod sidecar {
                 state: state_tx,
                 notices: notices_tx,
                 requests: requests_rx,
-                stop: stop_rx,
+                commands: commands_rx,
             };
             tokio::spawn(async move {
                 let result = task.run().await.map_err(|err| format!("{err:#}"));
@@ -273,7 +280,7 @@ mod sidecar {
                 notices: Mutex::new(notices),
                 requests,
                 next_id: AtomicU64::new(2),
-                stop,
+                commands,
                 completion,
             })
         }
@@ -296,8 +303,24 @@ mod sidecar {
             self.call(Request::peers(id)).await
         }
 
+        /// Restart immediately and acknowledge only this launch's completed start RPC.
+        pub async fn reload(
+            &self,
+            new_sha256: Option<String>,
+            ready_timeout: Duration,
+        ) -> Result<SidecarSnapshot> {
+            let (ready, result) = oneshot::channel();
+            self.commands
+                .send(SupervisorCommand::Reload { new_sha256, ready })
+                .map_err(|_| anyhow!("sidecar supervisor exited"))?;
+            timeout(ready_timeout, result)
+                .await
+                .context("sidecar reload timed out")?
+                .context("sidecar reload interrupted")?
+        }
+
         pub async fn stop(&self) -> Result<()> {
-            self.stop.send_replace(true);
+            let _ = self.commands.send(SupervisorCommand::Stop);
             let mut completion = self.completion.clone();
             loop {
                 if let Some(result) = completion.borrow_and_update().clone() {
@@ -380,13 +403,21 @@ mod sidecar {
 
     impl Drop for SidecarSupervisor {
         fn drop(&mut self) {
-            self.stop.send_replace(true);
+            let _ = self.commands.send(SupervisorCommand::Stop);
         }
     }
 
     struct Call {
         request: Request,
         reply: oneshot::Sender<Result<Response>>,
+    }
+
+    enum SupervisorCommand {
+        Stop,
+        Reload {
+            new_sha256: Option<String>,
+            ready: oneshot::Sender<Result<SidecarSnapshot>>,
+        },
     }
 
     struct SupervisorTask {
@@ -399,13 +430,14 @@ mod sidecar {
         state: watch::Sender<SidecarState>,
         notices: broadcast::Sender<Notification>,
         requests: mpsc::Receiver<Call>,
-        stop: watch::Receiver<bool>,
+        commands: mpsc::UnboundedReceiver<SupervisorCommand>,
     }
 
     impl SupervisorTask {
         async fn run(mut self) -> Result<()> {
             let mut delay = MIN_RESTART_DELAY;
-            while !*self.stop.borrow() {
+            let mut awaiting_start: Option<oneshot::Sender<Result<SidecarSnapshot>>> = None;
+            loop {
                 let launch = Launch {
                     options: &self.options,
                     #[cfg(unix)]
@@ -416,52 +448,90 @@ mod sidecar {
                     state: &self.state,
                     notices: &self.notices,
                 };
-                let error = match launch.run(&mut self.stop).await {
-                    Ok(Some((mut child, mut control))) => {
+                let outcome = match launch.run(&mut self.commands).await {
+                    Ok(ControlFlow::Continue((mut child, mut control))) => {
+                        if let Some(reply) = awaiting_start.take() {
+                            let _ = reply.send(Ok(self.state.borrow().info.clone()));
+                        }
                         let running_since = Instant::now();
                         match self.serve(&mut child, &mut control).await {
-                            Ok(()) => {
+                            Ok(command) => {
                                 self.state.send_modify(|state| state.data = None);
-                                let result =
+                                let stopped =
                                     stop_child(&mut child, &mut control, &self.notices).await;
                                 self.clear_child();
-                                return result;
+                                if matches!(command, SupervisorCommand::Stop) {
+                                    return stopped;
+                                }
+                                // stop_child force-terminates after a failed graceful stop.
+                                if let Err(error) = stopped {
+                                    ensure!(
+                                        child.try_wait()?.is_some(),
+                                        "could not stop sidecar for reload: {error:#}"
+                                    );
+                                    tracing::warn!(%error, "sidecar graceful stop during reload failed");
+                                }
+                                Ok(command)
                             }
                             Err(err) => {
                                 let _ = child.kill().await;
                                 if running_since.elapsed() >= MAX_RESTART_DELAY {
                                     delay = MIN_RESTART_DELAY;
                                 }
-                                err
+                                Err(err)
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(err) => err,
+                    Ok(ControlFlow::Break(command)) => Ok(command),
+                    Err(err) => Err(err),
                 };
-                let message = format!("{error:#}");
-                self.state.send_modify(|state| {
-                    state.data = None;
-                    state.info.start = None;
-                    state.info.pid = None;
-                    state.info.restart_delay_ms = Some(delay.as_secs() * 1_000);
-                    state.info.last_error = Some(message.clone());
-                });
-                let _ = self.notices.send(Notification::event(EventNotification {
-                    kind: EventKind::Offline,
-                    message,
-                    peers: vec![],
-                }));
-                tokio::select! {
-                    biased;
-                    _ = self.stop.changed() => break,
-                    _ = sleep(delay) => {}
+                let command = match outcome {
+                    Ok(command) => command,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        self.state.send_modify(|state| {
+                            state.data = None;
+                            state.info.start = None;
+                            state.info.pid = None;
+                            state.info.restart_delay_ms = Some(delay.as_millis() as u64);
+                            state.info.last_error = Some(message.clone());
+                        });
+                        if let Some(reply) = awaiting_start.take() {
+                            let _ = reply.send(Err(error));
+                        }
+                        let _ = self.notices.send(Notification::event(EventNotification {
+                            kind: EventKind::Offline,
+                            message,
+                            peers: vec![],
+                        }));
+                        tokio::select! {
+                            biased;
+                            command = self.commands.recv() => command.unwrap_or(SupervisorCommand::Stop),
+                            _ = sleep(delay) => {
+                                self.state.send_modify(|state| {
+                                    state.info.restart_count += 1;
+                                    state.info.restart_delay_ms = None;
+                                });
+                                delay = (delay * 2).min(MAX_RESTART_DELAY);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let SupervisorCommand::Reload { new_sha256, ready } = command else {
+                    break;
+                };
+                if let Some(sha256) = new_sha256 {
+                    self.options.sha256 = Some(sha256);
                 }
+                self.clear_child();
                 self.state.send_modify(|state| {
+                    state.info.sha256.clone_from(&self.options.sha256);
+                    state.info.last_error = None;
                     state.info.restart_count += 1;
-                    state.info.restart_delay_ms = None;
                 });
-                delay = (delay * 2).min(MAX_RESTART_DELAY);
+                awaiting_start = Some(ready);
+                delay = MIN_RESTART_DELAY;
             }
             self.clear_child();
             Ok(())
@@ -471,11 +541,11 @@ mod sidecar {
             &mut self,
             child: &mut Child,
             control: &mut ControlConnection,
-        ) -> Result<()> {
+        ) -> Result<SupervisorCommand> {
             loop {
                 tokio::select! {
                     biased;
-                    _ = self.stop.changed() => return Ok(()),
+                    command = self.commands.recv() => return Ok(command.unwrap_or(SupervisorCommand::Stop)),
                     exited = child.wait() => bail!("sidecar exited with {}", exited?),
                     Some(call) = self.requests.recv() => {
                         if call.reply.is_closed() {
@@ -483,7 +553,7 @@ mod sidecar {
                         }
                         let response = tokio::select! {
                             biased;
-                            _ = self.stop.changed() => return Ok(()),
+                            command = self.commands.recv() => return Ok(command.unwrap_or(SupervisorCommand::Stop)),
                             response = timeout(RPC_TIMEOUT, control.call(call.request, &self.notices)) => response,
                         };
                         match response {
@@ -541,11 +611,11 @@ mod sidecar {
 
         async fn run(
             self,
-            stop: &mut watch::Receiver<bool>,
-        ) -> Result<Option<(Child, ControlConnection)>> {
+            commands: &mut mpsc::UnboundedReceiver<SupervisorCommand>,
+        ) -> Result<ControlFlow<SupervisorCommand, (Child, ControlConnection)>> {
             let binary = tokio::select! {
                 biased;
-                _ = stop.changed() => return Ok(None),
+                command = commands.recv() => return Ok(ControlFlow::Break(command.unwrap_or(SupervisorCommand::Stop))),
                 binary = self.binary() => binary?,
             };
             // Discard connections queued by a previous child before accepting a new one.
@@ -579,22 +649,18 @@ mod sidecar {
             let accept = async { Ok(self.listener.accept().await?.0) };
             #[cfg(windows)]
             let accept = connect_control_pipe(pipe, child.id().context("missing sidecar PID")?);
-            let control = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = stop.changed() => None,
-                result = self.start(&mut child, accept) => Some(result),
-            };
-            match control {
-                Some(Ok(control)) => Ok(Some((child, control))),
-                Some(Err(error)) => {
-                    let _ = child.kill().await;
-                    Err(error)
+                command = commands.recv() => {
+                    terminate_child(&mut child).await.context("stopping sidecar during startup")?;
+                    Ok(ControlFlow::Break(command.unwrap_or(SupervisorCommand::Stop)))
                 }
-                None => {
-                    terminate_child(&mut child)
-                        .await
-                        .context("stopping sidecar during startup")?;
-                    Ok(None)
+                result = self.start(&mut child, accept) => match result {
+                    Ok(control) => Ok(ControlFlow::Continue((child, control))),
+                    Err(error) => {
+                        let _ = child.kill().await;
+                        Err(error)
+                    }
                 }
             }
         }

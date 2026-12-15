@@ -8,7 +8,7 @@ type ModelTool = {
   execute: (input: object) => unknown;
 };
 
-it('registers live status and the WebMCP controls with their approval gate', async () => {
+it('registers live status, component updates and the WebMCP controls with their approval gate', async () => {
   const tools = new Map<string, ModelTool>();
   const modelContext = new EventTarget();
   const registerTool = vi.fn(async (tool: ModelTool, { signal }: { signal: AbortSignal }) => {
@@ -24,8 +24,8 @@ it('registers live status and the WebMCP controls with their approval gate', asy
     expect(window.__braidAgent).toMatchObject({
       agent, tools: agent.tools, webmcpSupported: true, webmcpRegistered: true,
     });
-    expect([...tools.keys()].sort()).toEqual(['act', 'braid_status', 'query', 'snapshot']);
-    expect(registerTool).toHaveBeenCalledTimes(4);
+    expect([...tools.keys()].sort()).toEqual(['act', 'braid_status', 'braid_updates', 'query', 'snapshot']);
+    expect(registerTool).toHaveBeenCalledTimes(5);
     const status = { node: 'laptop', peers: {}, exit_node: { use_node: 'nas', os_route_active: true } };
     const fetcher = vi.fn().mockResolvedValue(Response.json(status));
     vi.stubGlobal('fetch', fetcher);
@@ -33,6 +33,25 @@ it('registers live status and the WebMCP controls with their approval gate', asy
     expect(readStatus.annotations).toMatchObject({ readOnlyHint: true, untrustedContentHint: true });
     expect(await readStatus.execute({})).toEqual(status);
     expect(fetcher).toHaveBeenCalledWith('/api/status', expect.objectContaining({ cache: 'no-store' }));
+    const readUpdates = tools.get('braid_updates')!;
+    expect(readUpdates.annotations).toMatchObject({ readOnlyHint: true, untrustedContentHint: true });
+    for (const rank of [2, 3]) {
+      const updates = {
+        trusted_signers: ['ed25519:release-key'],
+        components: [{ component: 'core', installed: { rank: 1 }, available: { rank, is_upgrade: true } }],
+      };
+      fetcher.mockResolvedValueOnce(Response.json(updates));
+      expect(await readUpdates.execute({})).toEqual(updates);
+      expect(fetcher).toHaveBeenLastCalledWith('/api/updates', expect.objectContaining({ cache: 'no-store' }));
+    }
+    const core = { component: 'core', available: null };
+    const old = { component: 'vnt', binary: 'braid-vnt', available: { component: 'vnt', is_upgrade: true } };
+    fetcher.mockResolvedValueOnce(Response.json({
+      embedded: true, components: [core, old], staged_releases: [{ component: 'core' }, old.available],
+    }));
+    expect(await readUpdates.execute({})).toEqual({
+      embedded: true, components: [core], staged_releases: [{ component: 'core' }],
+    });
     expect(tools.get('act')!.annotations).toMatchObject({ consequentialHint: true, untrustedContentHint: true });
     expect(tools.get('snapshot')!.annotations).toMatchObject({ readOnlyHint: true, untrustedContentHint: true });
     expect(tools.get('query')!.annotations).toMatchObject({ untrustedContentHint: true });

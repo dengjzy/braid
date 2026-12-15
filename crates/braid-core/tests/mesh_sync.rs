@@ -46,7 +46,7 @@ impl NodeHarness {
         let options = EngineOptions {
             sidecars: BTreeMap::new(),
             config_path: Some(config_path.clone()),
-            tun_name: None,
+            ..EngineOptions::default()
         };
         let engine = BraidEngine::start(config, identity.clone(), Arc::new(device), options)
             .await
@@ -292,4 +292,48 @@ async fn joining_new_node_propagates_to_existing_mesh_and_establishes_direct_tun
     node_a.engine.shutdown().await.unwrap();
     node_b.engine.shutdown().await.unwrap();
     node_c.engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_discovery_respects_metadata_opt_out() {
+    // Keep the advertised node offline so only the hub's membership and
+    // metadata messages can introduce it. Exercise each end independently.
+    let off = "mesh: {sync_peers: true, sync_metadata: false}\n";
+    for (hub_mesh, laptop_mesh) in [(off, ""), ("", off), (off, off)] {
+        let hub = NodeHarness::start(
+            "hub", "10.173.0.1", 31,
+            &format!(
+                "peers:\n  laptop:\n    ip: 10.173.0.2\n    pubkey: \"{}\"\n  nas:\n    ip: 10.173.0.3\n    pubkey: \"{}\"\n    note: local-only\n    tags: [test-label]\n    meta_updated_ms: 42\n",
+                Identity::from_seed([32; 32]).public_key_string(),
+                Identity::from_seed([33; 32]).public_key_string()
+            ), hub_mesh
+        ).await;
+        let laptop = NodeHarness::start(
+            "laptop", "10.173.0.2", 32,
+            &format!(
+                "peers:\n  hub:\n    ip: 10.173.0.1\n    pubkey: \"{}\"\n    static_direct: [\"{}\"]\n",
+                hub.identity.public_key_string(), hub.addr
+            ), laptop_mesh
+        ).await;
+        let handle = laptop.engine.handle();
+        wait_until(Duration::from_secs(8), || async {
+            handle.status().await.unwrap().peers.contains_key("nas")
+        })
+        .await;
+        let status = handle.status().await.unwrap();
+        let live = &status.peers["nas"];
+        let config = laptop.config();
+        let saved = &config.peers["nas"];
+        assert_eq!(live.ip, "10.173.0.3".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(saved.ip, live.ip);
+        assert!(live.note.is_none() && live.tags.is_empty());
+        assert!(saved.note.is_none() && saved.tags.is_empty());
+        assert_eq!((live.meta_updated_ms, saved.meta_updated_ms), (0, 0));
+        assert_eq!(
+            hub.config().peers["nas"].note.as_deref(),
+            Some("local-only")
+        );
+        laptop.engine.shutdown().await.unwrap();
+        hub.engine.shutdown().await.unwrap();
+    }
 }

@@ -1,0 +1,405 @@
+--- a/client/embed/embed.go
++++ b/client/embed/embed.go
+@@ -8,13 +8,11 @@
+ 	"net"
+ 	"net/http"
+ 	"net/netip"
+-	"os"
+ 	"sync"
+ 
+ 	"github.com/sirupsen/logrus"
+ 
+ 	"github.com/netbirdio/netbird/client/iface"
+-	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/client/iface/wgbackend"
+ 	"github.com/netbirdio/netbird/client/internal"
+ 	"github.com/netbirdio/netbird/client/internal/auth"
+@@ -52,6 +50,7 @@
+ 	setupKey   string
+ 	jwtToken   string
+ 	connect    *internal.ConnectClient
++	exited     <-chan struct{}
+ 	recorder   *peer.Status
+ 	// inMemoryState is set when no StatePath was given in netstack mode,
+ 	// where the client changes nothing on the host that needs restoring.
+@@ -189,19 +188,9 @@
+ 		logrus.SetLevel(level)
+ 	}
+ 
+-	if !opts.NoUserspace {
+-		if err := os.Setenv(netstack.EnvUseNetstackMode, "true"); err != nil {
+-			return nil, fmt.Errorf("setenv: %w", err)
+-		}
+-		if err := os.Setenv(netstack.EnvSkipProxy, "true"); err != nil {
+-			return nil, fmt.Errorf("setenv: %w", err)
+-		}
+-	}
+-
+-	if opts.StatePath != "" {
+-		if err := os.Setenv("NB_DNS_STATE_FILE", opts.StatePath); err != nil {
+-			return nil, fmt.Errorf("setenv: %w", err)
+-		}
++	// Braid always uses the userspace stack without a host state file.
++	if opts.NoUserspace || opts.StatePath != "" {
++		return nil, errors.New("embedded client requires userspace and in-memory host state")
+ 	}
+ 
+ 	var err error
+@@ -210,13 +199,18 @@
+ 		return nil, fmt.Errorf("invalid dns labels: %w", err)
+ 	}
+ 
+-	t := true
++	t, off := true, false
+ 	var config *profilemanager.Config
+ 	input := profilemanager.ConfigInput{
+ 		ConfigPath:          opts.ConfigPath,
+ 		ManagementURL:       opts.ManagementURL,
+ 		PreSharedKey:        &opts.PreSharedKey,
+ 		DisableServerRoutes: &t,
++		ServerSSHAllowed:    &off,
++		ServerVNCAllowed:    &off,
++		RemoteJobsAllowed:   &off,
++		DisableDNS:          &t,
++		DisableFirewall:     &off,
+ 		DisableClientRoutes: &opts.DisableClientRoutes,
+ 		DisableIPv6:         &opts.DisableIPv6,
+ 		BlockInbound:        &opts.BlockInbound,
+@@ -240,6 +234,12 @@
+ 	// MDM policy explicitly so a forced ManagementURL / PSK / other
+ 	// managed key takes effect on this embedded engine instance.
+ 	config.ApplyMDMPolicy(mdm.NewLoader(nil).Load())
++	if !config.DisableServerRoutes || !config.DisableClientRoutes || !config.BlockLANAccess || !config.DisableDNS || config.DisableFirewall ||
++		(config.ServerSSHAllowed != nil && *config.ServerSSHAllowed) ||
++		(config.ServerVNCAllowed != nil && *config.ServerVNCAllowed) ||
++		(config.RemoteJobsAllowed != nil && *config.RemoteJobsAllowed) {
++		return nil, errors.New("host policy conflicts with embedded userspace mode")
++	}
+ 
+ 	if opts.PrivateKey != "" && opts.PrivateKey != config.PrivateKey {
+ 		config.PrivateKey = opts.PrivateKey
+@@ -297,13 +297,19 @@
+ 	//nolint:staticcheck
+ 	ctx = context.WithValue(ctx, system.DeviceNameCtxKey, c.deviceName)
+ 
+-	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
++	// The login retry loop must respect the start deadline and cancellation.
++	// The connection itself uses the independent, longer-lived ctx.
++	loginCtx, stopLogin := context.WithCancel(ctx)
++	defer stopLogin()
++	detach := context.AfterFunc(startCtx, stopLogin)
++	defer detach()
++	authClient, err := auth.NewAuth(loginCtx, c.config.PrivateKey, c.config.ManagementURL, c.config)
+ 	if err != nil {
+ 		return fmt.Errorf("create auth client: %w", err)
+ 	}
+ 	defer authClient.Close()
+ 
+-	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
++	if err, _ := authClient.Login(loginCtx, c.setupKey, c.jwtToken); err != nil {
+ 		return fmt.Errorf("login: %w", err)
+ 	}
+ 	var connectOpts []internal.ConnectClientOption
+@@ -313,14 +319,19 @@
+ 	client := internal.NewConnectClient(ctx, c.config, c.recorder, connectOpts...)
+ 	client.SetSyncResponsePersistence(true)
+ 
+-	// either startup error (permanent backoff err) or nil err (successful engine up)
+-	// TODO: make after-startup backoff err available
++	// Observe the whole run lifetime, including cancellation racing the
++	// goroutine's first instruction, and never propagate a panic into Braid.
+ 	run := make(chan struct{})
+-	clientErr := make(chan error, 1)
++	exited := make(chan struct{})
++	var runErr error
+ 	go func() {
+-		if err := client.Run(run, ""); err != nil {
+-			clientErr <- err
+-		}
++		defer close(exited)
++		defer func() {
++			if recover() != nil {
++				runErr = errors.New("embedded run loop failed")
++			}
++		}()
++		runErr = client.Run(run, "")
+ 	}()
+ 
+ 	select {
+@@ -331,16 +342,22 @@
+ 		// defensive belt-and-suspenders: cancelling the parent context first
+ 		// guarantees the run loop is unblocked even if Stop's contract regresses.
+ 		cancel()
+-		if stopErr := client.Stop(); stopErr != nil {
++		stopErr := client.Stop()
++		<-exited
++		if stopErr != nil {
+ 			return fmt.Errorf("stop error after context done. Stop error: %w. Context done: %w", stopErr, startCtx.Err())
+ 		}
+ 		return startCtx.Err()
+-	case err := <-clientErr:
+-		return fmt.Errorf("startup: %w", err)
++	case <-exited:
++		if runErr == nil {
++			return errors.New("engine exited before startup")
++		}
++		return fmt.Errorf("startup: %w", runErr)
+ 	case <-run:
+ 	}
+ 
+ 	c.connect = client
++	c.exited = exited
+ 	c.cancel = cancel
+ 
+ 	return nil
+@@ -363,8 +380,16 @@
+ 
+ 	done := make(chan error, 1)
+ 	connect := c.connect
++	exited := c.exited
+ 	go func() {
+-		done <- connect.Stop()
++		defer func() {
++			if recover() != nil {
++				done <- errors.New("embedded stop failed")
++			}
++		}()
++		err := connect.Stop()
++		<-exited
++		done <- err
+ 	}()
+ 
+ 	select {
+@@ -510,6 +535,12 @@
+ // Status returns the current status of the client.
+ func (c *Client) Status() (peer.FullStatus, error) {
+ 	c.mu.Lock()
++	select {
++	case <-c.exited:
++		c.mu.Unlock()
++		return peer.FullStatus{}, ErrEngineNotStarted
++	default:
++	}
+ 	connect := c.connect
+ 	c.mu.Unlock()
+ 
+--- a/client/iface/netstack/env.go
++++ b/client/iface/netstack/env.go
+@@ -31,7 +31,7 @@
+ 
+ // IsEnabled todo: move these function to cmd layer
+ func IsEnabled() bool {
+-	return os.Getenv(EnvUseNetstackMode) == "true"
++	return true // Braid has no host-interface mode.
+ }
+ 
+ func ListenAddr() string {
+--- a/client/iface/netstack/tun.go
++++ b/client/iface/netstack/tun.go
+@@ -2,8 +2,6 @@
+ 
+ import (
+ 	"net/netip"
+-	"os"
+-	"strconv"
+ 
+ 	log "github.com/sirupsen/logrus"
+ 
+@@ -41,32 +39,8 @@
+ 	}
+ 	t.tundev = nsTunDev
+ 
+-	var skipProxy bool
+-	if val := os.Getenv(EnvSkipProxy); val != "" {
+-		skipProxy, err = strconv.ParseBool(val)
+-		if err != nil {
+-			log.Errorf("failed to parse %s: %s", EnvSkipProxy, err)
+-		}
+-	}
+-	if skipProxy {
+-		return nsTunDev, tunNet, nil
+-	}
+-
+-	dialer := NewNSDialer(tunNet)
+-	t.proxy, err = NewSocks5(dialer)
+-	if err != nil {
+-		_ = t.tundev.Close()
+-		return nil, nil, err
+-	}
+-
+-	go func() {
+-		err := t.proxy.ListenAndServe(t.listenAddress)
+-		if err != nil {
+-			log.Errorf("error in socks5 proxy serving: %s", err)
+-		}
+-	}()
+-
+-	return t.tundev, tunNet, nil
++	// Braid never exposes a SOCKS proxy.
++	return nsTunDev, tunNet, nil
+ }
+ 
+ func (t *NetStackTun) Close() error {
+--- a/client/internal/connect.go
++++ b/client/internal/connect.go
+@@ -241,7 +241,9 @@
+ 
+ 	log.Infof("starting NetBird client version %s on %s/%s", version.NetbirdVersion(), runtime.GOOS, runtime.GOARCH)
+ 
+-	nbnet.Init()
++	if !netstack.IsEnabled() {
++		nbnet.Init()
++	}
+ 	if c.netMgrWhenUsed {
+ 		c.netMgr = NetEventsFor(c.config, c.netMgr)
+ 	}
+@@ -258,7 +260,7 @@
+ 		log.Debugf("initialized client metrics")
+ 
+ 		// Start metrics push if enabled (uses daemon context, persists across engine restarts)
+-		if metrics.IsMetricsPushEnabled() {
++		if !netstack.IsEnabled() && metrics.IsMetricsPushEnabled() {
+ 			c.clientMetrics.StartPush(c.ctx, metrics.PushConfigFromEnv())
+ 		}
+ 	}
+@@ -327,9 +329,13 @@
+ 		c.updateManager.CheckUpdateSuccess(c.ctx)
+ 	}
+ 
+-	inst := installer.New()
+-	if err := inst.CleanUpInstallerFiles(); err != nil {
+-		log.Errorf("failed to clean up temporary installer file: %v", err)
++	// Embedded clients have no installer and must leave the installed
++	// NetBird application's files alone.
++	if !netstack.IsEnabled() {
++		inst := installer.New()
++		if err := inst.CleanUpInstallerFiles(); err != nil {
++			log.Errorf("failed to clean up temporary installer file: %v", err)
++		}
+ 	}
+ 
+ 	defer func() {
+@@ -421,7 +427,7 @@
+ 		localPeerState := peer.LocalPeerState{
+ 			IP:              loginResp.GetPeerConfig().GetAddress(),
+ 			PubKey:          myPrivateKey.PublicKey().String(),
+-			KernelInterface: device.WireGuardModuleIsLoaded() && !netstack.IsEnabled(),
++			KernelInterface: !netstack.IsEnabled() && device.WireGuardModuleIsLoaded(),
+ 			FQDN:            loginResp.GetPeerConfig().GetFqdn(),
+ 		}
+ 		c.statusRecorder.UpdateLocalPeerState(localPeerState)
+@@ -784,6 +790,9 @@
+ // config fields that once held them are ignored, and a value left there is reported
+ // once, so a setup relying on it does not silently stop proving.
+ func certStoreConfig(config *profilemanager.Config) certproof.Config {
++	if netstack.IsEnabled() {
++		return certproof.Config{}
++	}
+ 	if config.CertStoreDir != "" || config.CertPKCS11URI != "" {
+ 		legacyCertConfigOnce.Do(func() {
+ 			log.Warnf("certificate posture: CertStoreDir and CertPKCS11URI in the profile config are ignored, set %s and %s in the daemon's environment instead",
+--- a/client/internal/engine_certposture.go
++++ b/client/internal/engine_certposture.go
+@@ -14,6 +14,7 @@
+ 
+ 	log "github.com/sirupsen/logrus"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/client/internal/certproof"
+ 	cProto "github.com/netbirdio/netbird/client/proto"
+ 	"github.com/netbirdio/netbird/client/system"
+@@ -202,7 +203,9 @@
+ // about to be sent on the sync stream, which resends it on every reconnect, so its proofs
+ // count as delivered. The watcher is woken to collect when the cache is out of date.
+ func (e *Engine) attachCertificateProofs(info *system.Info, checks []*mgmProto.Checks) {
+-	if !certproof.HasChallenges(checks) {
++	// No host certificate access or user-session helper in Braid. A policy
++	// requiring device proofs receives none and remains unsatisfied.
++	if netstack.IsEnabled() || !certproof.HasChallenges(checks) {
+ 		info.CertificateProofs = nil
+ 		return
+ 	}
+@@ -308,7 +311,7 @@
+ // it holds. It holds no engine lock while collecting.
+ func (e *Engine) refreshCertificateProofs() error {
+ 	checks := e.appliedChecks()
+-	if e.stopping() || !certproof.HasChallenges(checks) {
++	if netstack.IsEnabled() || e.stopping() || !certproof.HasChallenges(checks) {
+ 		return nil
+ 	}
+ 	key := challengesKey(checks)
+--- a/client/firewall/allower_windows.go
++++ b/client/firewall/allower_windows.go
+@@ -2,9 +2,16 @@
+ 
+ package firewall
+ 
+-import "github.com/netbirdio/netbird/client/firewall/uspfilter"
++import (
++	"github.com/netbirdio/netbird/client/firewall/uspfilter"
++	"github.com/netbirdio/netbird/client/iface/netstack"
++)
+ 
+ // interfaceAllower returns the Windows netsh-based interface allower.
+ func interfaceAllower(iface IFaceMapper, _ uint16) uspfilter.InterfaceAllower {
++	// No kernel interface exists in embedded mode. Never invoke netsh.
++	if netstack.IsEnabled() {
++		return nil
++	}
+ 	return uspfilter.NewWindowsInterfaceAllower(iface)
+ }
+--- a/client/firewall/uspfilter/filter.go
++++ b/client/firewall/uspfilter/filter.go
+@@ -315,6 +315,11 @@
+ 
+ func Create(cfg Config) (_ *Manager, err error) {
+ 	disableConntrack, enableLocalForwarding, disableMSSClamping := parseCreateEnv()
++	if netstack.IsEnabled() {
++		// Never forward overlay traffic to native host services via inherited
++		// daemon environment settings. Preserve stateful userspace filtering.
++		enableLocalForwarding, disableConntrack = false, false
++	}
+ 
+ 	m := &Manager{
+ 		decoders: sync.Pool{
+--- a/client/internal/engine_vnc.go
++++ b/client/internal/engine_vnc.go
+@@ -11,6 +11,7 @@
+ 	log "github.com/sirupsen/logrus"
+ 
+ 	firewallManager "github.com/netbirdio/netbird/client/firewall/manager"
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/client/internal/approval"
+ 	"github.com/netbirdio/netbird/client/internal/metrics"
+ 	nftypes "github.com/netbirdio/netbird/client/internal/netflow/types"
+@@ -83,7 +84,7 @@
+ 
+ // updateVNC handles starting/stopping the VNC server based on the config flag.
+ func (e *Engine) updateVNC() error {
+-	if !e.config.ServerVNCAllowed {
++	if netstack.IsEnabled() || !e.config.ServerVNCAllowed {
+ 		if e.vncSrv != nil {
+ 			log.Info("VNC server disabled, stopping")
+ 		}
+--- a/client/internal/engine_ssh.go
++++ b/client/internal/engine_ssh.go
+@@ -60,7 +60,7 @@
+ 		return e.stopSSHServer()
+ 	}
+ 
+-	if !e.config.ServerSSHAllowed {
++	if netstack.IsEnabled() || !e.config.ServerSSHAllowed {
+ 		log.Info("SSH server is disabled in config")
+ 		return e.stopSSHServer()
+ 	}
+--- a/client/internal/engine.go
++++ b/client/internal/engine.go
+@@ -1624,7 +1624,7 @@
+ 			}
+ 			// Remote jobs are an explicit opt-in. When not enabled on this
+ 			// peer, every job is refused before any work is done.
+-			if !e.config.RemoteJobsAllowed {
++			if nbnetstack.IsEnabled() || !e.config.RemoteJobsAllowed {
+ 				log.Warnf("refusing remote job: remote jobs are not enabled on this peer (enable with --allow-remote-jobs)")
+ 				resp.Reason = []byte("remote jobs are not enabled on this peer")
+ 				return &resp

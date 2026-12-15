@@ -1,8 +1,17 @@
 //! Coordinates packet I/O, authenticated peer sessions, and per-link routing.
 
+mod channel;
+mod updates;
+pub use channel::ChannelStats;
+use channel::{Channel, Event as ChannelEvent};
+#[cfg(not(feature = "embedded"))]
+use updates::DriverUpdate;
+pub use updates::{ApplyUpdateResult, AvailableRelease, ComponentUpdateStatus, UpdatesStatus};
+use updates::{ReleaseDiscovery, UpdateManager, UpdateRequest};
+
 use crate::config::{
     valid_node_name, BraidConfig, DriverKind, ExitMode, ExitNodeConfig, LazyMode, PeerConfig,
-    DEFAULT_EXIT_PROXY_PORT,
+    UpdateConfig, DEFAULT_EXIT_PROXY_PORT,
 };
 use crate::crypto::{unix_time_ms, PeerCrypto};
 use crate::exit_node::ExitRouteManager;
@@ -11,18 +20,21 @@ use crate::identity::{format_public_key, Identity};
 use crate::lazy::{
     wake_window, DriverInput, DriverLifecycle, LazyController, LazySnapshot, PeerInput,
 };
-use crate::link_router::{LinkAction, LinkRouter, LinkState, LinkStatus, RouterEvent};
-use crate::sync::{
-    is_meta_newer, normalize_meta, ControlMessage, SignedExitCap, SignedMeta, SignedPeer,
-    MAX_SYNCED_PEERS,
+use crate::link_router::{
+    LinkAction, LinkRouter, LinkState, LinkStatus, RouteExplanation, RouterEvent,
 };
-use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot, SidecarSupervisor};
+use crate::sync::{
+    is_meta_newer, normalize_meta, ControlMessage, ReleaseOffer, SignedExitCap, SignedMeta,
+    SignedPeer, MAX_SYNCED_PEERS,
+};
+use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot};
 use crate::tun::{clamp_packet_mss, PacketDevice};
+use crate::update::ComponentKind;
 use anyhow::{ensure, Context, Result};
 use braid_proto::control::{ControlMessage as LazyControlMessage, CONTROL_VERSION};
 use braid_proto::ipc::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK};
 use braid_proto::packet::{classify_ipv4_packet, PacketClass};
-use braid_proto::rpc::{EventKind, NotificationMethod, PathKind, PeerEndpoint};
+use braid_proto::rpc::{PathKind, PeerEndpoint};
 use braid_proto::wire::{
     glare_is_local_initiator, EncryptedHeader, FrameType, HandshakeInit, HandshakeResp,
     ProbePayload, ENCRYPTED_HEADER_LEN,
@@ -38,7 +50,7 @@ use tokio::task::JoinHandle;
 
 /// A peer that roams (or whose kernel picks a different source address) may appear on
 /// addresses we never configured; keep the list bounded.
-const MAX_PATHS_PER_PEER: usize = 16;
+pub(crate) const MAX_PATHS_PER_PEER: usize = 16;
 
 const TICK: Duration = Duration::from_millis(25);
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
@@ -51,17 +63,29 @@ const QUEUE_CAPACITY: usize = 256;
 pub struct EngineOptions {
     /// OS interface managed by the packet device, absent for in-memory devices.
     pub tun_name: Option<String>,
-    /// Identifies a local sidecar from the configured driver name.
+    /// Per-driver settings. The name is retained for callers of the original API.
     pub sidecars: BTreeMap<DriverKind, SidecarOptions>,
     /// Optional path to `braid.yaml` so synced notes/tags and peers persist automatically.
     pub config_path: Option<PathBuf>,
+    /// Root for release artifacts, installed component state and default binary paths.
+    pub base_dir: Option<PathBuf>,
+    /// Loopback-only listener override for an in-memory test mesh.
+    pub update_bind_addr: Option<SocketAddr>,
 }
 
 impl EngineOptions {
-    /// Resolve sidecar executables, credentials, and state relative to the configuration.
+    /// Resolve credentials and state relative to the configuration directory.
     pub fn from_config(config: &BraidConfig, base: &FsPath) -> Result<Self> {
-        let mut options = Self::default();
+        #[cfg(feature = "embedded")]
+        config.drivers.validate_embedded()?;
+        let mut options = Self {
+            base_dir: Some(base.to_path_buf()),
+            ..Self::default()
+        };
         for (driver, sidecar) in config.drivers.sidecars() {
+            #[cfg(feature = "embedded")]
+            let binary = PathBuf::new();
+            #[cfg(not(feature = "embedded"))]
             let binary = sidecar.binary.as_ref().map_or_else(
                 || base.join("bin").join(driver.binary_name()),
                 |path| base.join(path),
@@ -76,16 +100,58 @@ impl EngineOptions {
                     state_dir: base.join("state").join(driver.as_str()),
                     listen_port: sidecar.listen_port,
                     driver_config: config.drivers.driver_options(driver, base)?,
-                    env: config.lazy.sidecar_env(driver),
+                    env: BTreeMap::new(),
                 },
             );
         }
         Ok(options)
     }
+
+    fn prepare(&mut self, config: &BraidConfig) -> Result<()> {
+        // Programmatic callers must not silently omit a configured channel
+        // or enable an unconfigured one via stale options.
+        #[cfg(feature = "embedded")]
+        for (driver, _) in config.drivers.sidecars() {
+            ensure!(
+                self.sidecars.contains_key(&driver),
+                "missing {driver} settings. Resolve the node with EngineOptions::from_config"
+            );
+        }
+        for (&driver, options) in &mut self.sidecars {
+            ensure!(
+                driver != DriverKind::Direct,
+                "Direct uses its own UDP transport"
+            );
+            #[cfg(feature = "embedded")]
+            {
+                ensure!(
+                    config
+                        .drivers
+                        .sidecars()
+                        .any(|(enabled, _)| enabled == driver),
+                    "unexpected settings for disabled channel {driver}"
+                );
+                ensure!(
+                    options.sha256.is_none(),
+                    crate::config::IncompatiblePin(driver)
+                );
+            }
+            #[cfg(not(feature = "embedded"))]
+            options.env.extend(config.lazy.sidecar_env(driver));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EngineStatus {
+    /// PID and resident memory refer to this node process as a whole.
+    #[serde(default)]
+    pub embedded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
     pub node: String,
     pub overlay_ip: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,8 +171,13 @@ pub struct EngineStatus {
 pub struct ExitNodeStatus {
     #[serde(flatten)]
     pub config: ExitNodeConfig,
+    /// System interface, absent when running without an OS TUN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_name: Option<String>,
     pub os_route_active: bool,
     pub os_route_error: Option<String>,
+    /// Server listening, or a local forwarder with a reachable, advertising peer.
+    /// This does not establish an end-to-end connection to an upstream service.
     pub proxy_active: bool,
     /// Actual local forwarder socket, including any automatically selected port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +204,8 @@ pub struct PeerStatus {
     /// The receiver session IDs for this node and the remote node, respectively.
     pub session_ids: Option<(u32, u32)>,
     pub links: Vec<LinkStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<RouteExplanation>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,10 +220,32 @@ pub struct NodeMetaSnapshot {
 pub struct PingRound {
     pub links: BTreeMap<String, Option<f64>>,
     pub fused_ms: Option<f64>,
+    /// Paths (or "fused") for which no probe was sent. Other null samples timed out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ComponentStatus {
+    #[serde(default)]
+    pub embedded: bool,
+    #[serde(default)]
+    pub mock_loopback: bool,
+    /// Non-secret state description from the in-process SDK, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub peer_count: usize,
+    #[serde(default)]
+    pub stats: ChannelStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub driver: DriverKind,
     pub binary: Option<PathBuf>,
     pub direct_addr: Option<SocketAddr>,
@@ -171,6 +266,7 @@ fn running_state() -> DriverLifecycle {
 pub struct EngineHandle {
     shutdown: watch::Sender<bool>,
     commands: mpsc::Sender<Command>,
+    updates: mpsc::Sender<UpdateRequest>,
 }
 
 impl EngineHandle {
@@ -196,6 +292,51 @@ impl EngineHandle {
     pub async fn ping(&self, peer: &str) -> Result<PingRound> {
         self.request(|reply| Command::Ping(peer.to_owned(), reply))
             .await?
+    }
+
+    pub async fn updates_status(&self) -> Result<UpdatesStatus> {
+        self.update_request(UpdateRequest::Status).await
+    }
+
+    pub async fn update_config(&self, cfg: UpdateConfig) -> Result<UpdatesStatus> {
+        self.update_request(|reply| UpdateRequest::Configure(cfg, reply))
+            .await
+    }
+
+    pub async fn scan_updates(&self) -> Result<UpdatesStatus> {
+        self.update_request(UpdateRequest::Scan).await
+    }
+
+    pub async fn apply_update(
+        &self,
+        component: ComponentKind,
+        sha256: Option<String>,
+        config_path: Option<PathBuf>,
+        core_exe_override: Option<PathBuf>,
+    ) -> Result<ApplyUpdateResult> {
+        component.require_independent_update()?;
+        self.update_request(|reply| UpdateRequest::Apply {
+            component,
+            sha256,
+            config_path,
+            core_exe_override,
+            reply,
+        })
+        .await
+    }
+
+    async fn update_request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T>>) -> UpdateRequest,
+    ) -> Result<T> {
+        let (reply, response) = oneshot::channel();
+        self.updates
+            .send(build(reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("update manager stopped"))?;
+        response
+            .await
+            .context("update manager closed the request")?
     }
 
     pub async fn update_exit_node(&self, cfg: ExitNodeConfig) -> Result<ExitNodeStatus> {
@@ -254,6 +395,7 @@ pub struct BraidEngine {
     direct_addr: Option<SocketAddr>,
     tasks: Vec<JoinHandle<()>>,
     actor: Option<JoinHandle<Result<()>>>,
+    update_task: Option<JoinHandle<()>>,
 }
 
 impl BraidEngine {
@@ -264,6 +406,7 @@ impl BraidEngine {
         mut options: EngineOptions,
     ) -> Result<Self> {
         config.validate()?;
+        options.prepare(&config)?;
         ensure!(
             device.mtu() == config.overlay.mtu,
             "packet device MTU differs from overlay MTU"
@@ -295,14 +438,6 @@ impl BraidEngine {
             .map(|transport| transport.local_addr())
             .transpose()?;
 
-        for (&driver, sidecar_options) in &mut options.sidecars {
-            ensure!(
-                driver != DriverKind::Direct,
-                "Direct uses its own UDP transport"
-            );
-            sidecar_options.env.extend(config.lazy.sidecar_env(driver));
-        }
-
         let local_exit_cap = SignedExitCap::sign(
             &identity,
             config.exit_node.advertise,
@@ -316,9 +451,41 @@ impl BraidEngine {
             Vec::new(),
             started,
         );
+        let (update_tx, update_rx) = mpsc::channel(64);
+        let handle = EngineHandle {
+            commands: command_tx,
+            shutdown,
+            updates: update_tx,
+        };
+        let updater = UpdateManager::new(&config, &options, handle.clone())?;
+        let mut channels: BTreeMap<_, _> = options
+            .sidecars
+            .into_iter()
+            .map(|(driver, settings)| {
+                (
+                    driver,
+                    Channel::new(
+                        driver,
+                        Some(settings),
+                        None,
+                        config.lazy.mode == LazyMode::Off,
+                    ),
+                )
+            })
+            .collect();
+        if let Some(addr) = direct_addr {
+            channels.insert(
+                DriverKind::Direct,
+                Channel::new(DriverKind::Direct, None, Some(addr), true),
+            );
+        }
         let mut actor = EngineActor {
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
             _device: device.clone(),
+            release_discovery: updater.discovery.clone(),
+            local_offers: Vec::new(),
+            #[cfg(not(feature = "embedded"))]
+            updating_driver: None,
             local_exit_cap,
             exit_proxies: ExitProxies::default(),
             underlay_ips: BTreeSet::new(),
@@ -335,15 +502,7 @@ impl BraidEngine {
             peers: BTreeMap::new(),
             overlay_peers: HashMap::new(),
             public_peers: HashMap::new(),
-            direct,
-            direct_addr,
-            sidecar_options: options.sidecars,
-            sidecars: BTreeMap::new(),
-            next_generation: 0,
-            start_retry: BTreeMap::new(),
-            sidecar_online: BTreeMap::new(),
-            sidecar_endpoints: BTreeMap::new(),
-            expiries: BTreeMap::new(),
+            channels,
             lazy,
             pinned_by: BTreeMap::new(),
             probe_active: BTreeSet::new(),
@@ -360,36 +519,28 @@ impl BraidEngine {
             peer_synced_gen: HashMap::new(),
             next_sync_check: Instant::now() + SYNC_CHECK_INTERVAL,
         };
-        actor.configure_peers();
-        actor.init_sync_records();
-        if actor.config.lazy.mode == LazyMode::Off {
-            let drivers: Vec<_> = actor.sidecar_options.keys().copied().collect();
-            for driver in drivers {
-                if let Err(error) = actor.start_sidecar(driver, started).await {
-                    let _ = actor.stop_sidecars().await;
-                    return Err(error);
-                }
+        // Bind Direct before making the address public. Library login and packet
+        // I/O each run independently of the actor from this point on.
+        for channel in actor.channels.values_mut().filter(|c| c.desired) {
+            if let Err(error) = channel.start(&input_tx, direct.clone()).await {
+                let _ = actor.stop_channels().await;
+                return Err(error);
             }
         }
+        drop(direct);
+        actor.configure_peers();
+        actor.init_sync_records();
         actor.reconcile_exit_node().await;
 
-        let mut tasks = vec![
+        let tasks = vec![
             tokio::spawn(read_device(device.clone(), input_tx.clone(), stop.clone())),
             tokio::spawn(write_device(device, tun_rx, input_tx.clone(), stop.clone())),
         ];
-        if let Some(transport) = &actor.direct {
-            tasks.push(tokio::spawn(read_direct(
-                transport.clone(),
-                input_tx.clone(),
-                stop.clone(),
-            )));
-        }
+        let update_task = tokio::spawn(updater.run(update_rx, stop.clone()));
         let actor = tokio::spawn(actor.run(input, commands, stop));
         Ok(Self {
-            handle: EngineHandle {
-                commands: command_tx,
-                shutdown,
-            },
+            handle,
+            update_task: Some(update_task),
             direct_addr,
             tasks,
             actor: Some(actor),
@@ -405,12 +556,17 @@ impl BraidEngine {
     }
 
     pub async fn wait(&mut self) -> Result<()> {
-        let Some(actor) = &mut self.actor else {
-            return Ok(());
+        let result = match &mut self.actor {
+            Some(actor) => actor.await.context("engine actor failed"),
+            None => Ok(Ok(())),
         };
-        let result = actor.await;
         self.actor = None;
-        result.context("engine actor failed")?
+        self.handle.shutdown.send_replace(true);
+        if let Some(task) = &mut self.update_task {
+            task.await.context("update manager failed")?;
+            self.update_task = None;
+        }
+        result?
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
@@ -429,13 +585,22 @@ impl Drop for BraidEngine {
         for task in &self.tasks {
             task.abort();
         }
-        if let Some(actor) = &self.actor {
-            actor.abort();
-        }
+        // The detached actor observes shutdown and closes its channels and
+        // route guards. Aborting it would skip asynchronous bridge teardown.
     }
 }
 
 enum Command {
+    PublishReleases {
+        offers: Vec<ReleaseOffer>,
+        force: bool,
+        request_sync: bool,
+        reply: oneshot::Sender<()>,
+    },
+    #[cfg(not(feature = "embedded"))]
+    BeginDriverUpdate(DriverKind, oneshot::Sender<Result<DriverUpdate>>),
+    #[cfg(not(feature = "embedded"))]
+    EndDriverUpdate(DriverKind, Option<String>, oneshot::Sender<()>),
     Status(oneshot::Sender<EngineStatus>),
     UpdateExitNode(ExitNodeConfig, oneshot::Sender<Result<ExitNodeStatus>>),
     Events(usize, oneshot::Sender<Vec<RouterEvent>>),
@@ -459,16 +624,8 @@ enum Command {
 
 enum Input {
     Packet(Vec<u8>),
-    Underlay(Path, u8, Vec<u8>),
-    Sidecar(DriverKind, u64, SidecarInput),
+    Channel(DriverKind, u64, ChannelEvent),
     DeviceError(std::io::Error),
-}
-
-enum SidecarInput {
-    Underlay(SocketAddr, u8, Vec<u8>),
-    Online(bool),
-    Expiry(Option<String>),
-    Peers(Vec<PeerEndpoint>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -477,14 +634,23 @@ struct Path {
     addr: SocketAddr,
 }
 
+/// Count IPv4 and its mapped IPv6 representation as the same Direct endpoint.
+pub(crate) fn canonical_direct(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |ip| SocketAddr::from((ip, v6.port()))),
+        _ => addr,
+    }
+}
+
 impl Path {
     fn new(driver: DriverKind, addr: SocketAddr) -> Self {
-        let addr = match addr {
-            SocketAddr::V6(v6) if driver == DriverKind::Direct => v6
-                .ip()
-                .to_ipv4_mapped()
-                .map_or(addr, |ip| SocketAddr::from((ip, v6.port()))),
-            _ => addr,
+        let addr = if driver == DriverKind::Direct {
+            canonical_direct(addr)
+        } else {
+            addr
         };
         Self { driver, addr }
     }
@@ -500,6 +666,9 @@ struct Peer {
     ip: Ipv4Addr,
     crypto: PeerCrypto,
     paths: BTreeMap<String, Path>,
+    // Lazy-only endpoints may change port on every wake. Retain the authenticated
+    // session and sequence so an older in-flight probe cannot revert a move.
+    lazy_endpoints: BTreeMap<String, (u32, u64)>,
     next_rekey_attempt: Instant,
     control_session: Option<u32>,
     primary: Option<String>,
@@ -585,42 +754,16 @@ struct PendingPing {
     reply: oneshot::Sender<Result<PingRound>>,
 }
 
-struct RunningSidecar {
-    generation: u64,
-    supervisor: Arc<SidecarSupervisor>,
-    stop: watch::Sender<bool>,
-    tasks: [JoinHandle<()>; 2],
-    stopping: Option<JoinHandle<Result<()>>>,
-}
-
-impl RunningSidecar {
-    fn stop(&mut self) {
-        self.stop.send_replace(true);
-        for task in &self.tasks {
-            task.abort();
-        }
-        if self.stopping.is_none() {
-            let supervisor = Arc::clone(&self.supervisor);
-            self.stopping = Some(tokio::spawn(async move { supervisor.stop().await }));
-        }
-    }
-}
-
-impl Drop for RunningSidecar {
-    fn drop(&mut self) {
-        self.stop.send_replace(true);
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
 struct PendingWakeAck {
     nonce: u64,
     expires: Instant,
 }
 
 struct EngineActor {
+    release_discovery: Arc<std::sync::Mutex<ReleaseDiscovery>>,
+    local_offers: Vec<ReleaseOffer>,
+    #[cfg(not(feature = "embedded"))]
+    updating_driver: Option<DriverKind>,
     exit_routes: ExitRouteManager,
     // Keep the TUN alive through route cleanup, even if the packet I/O tasks stop first.
     _device: Arc<dyn PacketDevice>,
@@ -636,15 +779,7 @@ struct EngineActor {
     peers: BTreeMap<String, Peer>,
     overlay_peers: HashMap<Ipv4Addr, String>,
     public_peers: HashMap<[u8; 32], String>,
-    direct: Option<Arc<DirectTransport>>,
-    direct_addr: Option<SocketAddr>,
-    sidecar_options: BTreeMap<DriverKind, SidecarOptions>,
-    sidecars: BTreeMap<DriverKind, RunningSidecar>,
-    next_generation: u64,
-    start_retry: BTreeMap<DriverKind, Instant>,
-    sidecar_online: BTreeMap<DriverKind, bool>,
-    sidecar_endpoints: BTreeMap<DriverKind, Vec<PeerEndpoint>>,
-    expiries: BTreeMap<DriverKind, Option<String>>,
+    channels: BTreeMap<DriverKind, Channel>,
     lazy: LazyController,
     pinned_by: BTreeMap<DriverKind, Vec<String>>,
     probe_active: BTreeSet<DriverKind>,
@@ -692,6 +827,7 @@ impl EngineActor {
                 ip: peer.ip,
                 crypto: PeerCrypto::new(peer.pubkey),
                 paths: BTreeMap::new(),
+                lazy_endpoints: BTreeMap::new(),
                 next_rekey_attempt: now,
                 control_session: None,
                 primary: None,
@@ -713,14 +849,15 @@ impl EngineActor {
         for (driver, addr) in static_direct.chain(underlay) {
             self.attach_peer_endpoint(&name, driver, addr, now);
         }
-        // Replay any already-discovered sidecar endpoints for this hostname.
-        let cached: Vec<(DriverKind, Vec<PeerEndpoint>)> = self
-            .sidecar_endpoints
+        // Replay endpoints already discovered for this hostname.
+        let cached: Vec<_> = self
+            .channels
             .iter()
-            .map(|(&driver, list)| (driver, list.clone()))
+            .filter(|(_, channel)| !channel.endpoints.is_empty())
+            .map(|(&driver, channel)| (driver, channel.endpoints.clone()))
             .collect();
         for (driver, endpoints) in cached {
-            self.apply_sidecar_endpoints_for_peer(&name, driver, &endpoints, now);
+            self.apply_channel_endpoints_for_peer(&name, driver, &endpoints, now);
         }
     }
 
@@ -732,12 +869,7 @@ impl EngineActor {
         now: Instant,
     ) -> bool {
         self.remember_endpoint(Path::new(driver, addr));
-        let usable = if driver == DriverKind::Direct {
-            self.direct.is_some()
-        } else {
-            self.sidecar_options.contains_key(&driver)
-        };
-        if !usable {
+        if !self.channels.contains_key(&driver) {
             return false;
         }
         let path = Path::new(driver, addr);
@@ -745,14 +877,14 @@ impl EngineActor {
         let Some(remote) = self.peers.get_mut(name) else {
             return false;
         };
+        // An explicit configuration or a signed peer record takes precedence.
+        remote.lazy_endpoints.remove(&link);
         if remote.paths.contains_key(&link) || remote.paths.len() >= MAX_PATHS_PER_PEER {
             return false;
         }
         remote.paths.insert(link.clone(), path);
         self.router.add_link(name, &link, false, false, now);
-        if driver != DriverKind::Direct {
-            self.update_sidecar_link(name, &link, driver, true, now);
-        }
+        self.update_channel_link(name, &link, driver, true, now);
         if self.probe_active.contains(&driver) {
             self.router.set_probe_active(name, &link, true, now);
         }
@@ -850,7 +982,17 @@ impl EngineActor {
                 }
             }
         }
-        let updated_ms = cfg.meta_updated_ms.max(1);
+        // A membership-only announcement carries no metadata version, even
+        // when the local address book has a private annotation for this peer.
+        let (note, tags, updated_ms) = if self.config.mesh.sync_metadata {
+            (
+                cfg.note.as_deref(),
+                cfg.tags.as_slice(),
+                cfg.meta_updated_ms,
+            )
+        } else {
+            (None, &[][..], 0)
+        };
         SignedPeer::sign(
             &self.identity,
             name.to_owned(),
@@ -858,93 +1000,115 @@ impl EngineActor {
             cfg.pubkey,
             static_direct,
             underlay,
-            cfg.note.as_deref(),
-            &cfg.tags,
+            note,
+            tags,
             updated_ms,
         )
         .ok()
     }
 
-    async fn start_sidecar(&mut self, driver: DriverKind, now: Instant) -> Result<()> {
-        let supervisor = Arc::new(
-            SidecarSupervisor::spawn(self.sidecar_options[&driver].clone())
-                .await
-                .with_context(|| format!("set up {driver} supervisor"))?,
-        );
-        self.next_generation += 1;
-        let generation = self.next_generation;
-        let (stop, stopped) = watch::channel(false);
-        let endpoint = SidecarEvents {
-            driver,
-            generation,
-            input: self.input_tx.clone(),
-        };
-        let tasks = [
-            tokio::spawn(read_sidecar(
-                supervisor.clone(),
-                endpoint.clone(),
-                stopped.clone(),
-            )),
-            tokio::spawn(poll_sidecar(supervisor.clone(), endpoint, stopped)),
-        ];
-        self.sidecars.insert(
-            driver,
-            RunningSidecar {
-                generation,
-                supervisor,
-                stop,
-                tasks,
-                stopping: None,
-            },
-        );
+    fn mark_channel(&mut self, driver: DriverKind, now: Instant) {
+        let channel = &self.channels[&driver];
         for (name, peer) in &self.peers {
             for (link, path) in &peer.paths {
-                if path.driver == driver {
+                if path.driver != driver {
+                    continue;
+                }
+                if channel.sleeping() {
+                    self.router.mark_sleeping(name, link, now);
+                } else {
                     self.router.mark_waking(name, link, now);
+                    if channel.online {
+                        self.router.mark_online(name, link, now);
+                    } else {
+                        self.router.mark_offline(name, link, now);
+                    }
                     if self.probe_active.contains(&driver) {
                         self.router.set_probe_active(name, link, true, now);
                     }
                 }
             }
         }
-        Ok(())
+        self.update_proxy_target();
     }
 
-    fn begin_sleep(&mut self, driver: DriverKind, now: Instant) {
-        self.sidecars
-            .get_mut(&driver)
-            .expect("running driver")
-            .stop();
-        self.sidecar_online.remove(&driver);
-        self.expiries.remove(&driver);
-        for (name, peer) in &self.peers {
-            for (link, path) in &peer.paths {
-                if path.driver == driver {
-                    self.router.mark_sleeping(name, link, now);
+    async fn maintain_channels(&mut self, now: Instant) {
+        let mut changed = Vec::new();
+        for (&driver, channel) in &mut self.channels {
+            #[cfg(not(feature = "embedded"))]
+            if self.updating_driver == Some(driver) {
+                continue;
+            }
+            let mut refresh = channel.reap(now).await;
+            if !channel.desired && !channel.sleeping() {
+                channel.stop(now);
+                refresh = true;
+            }
+            if channel.needs_start(now) {
+                if let Err(error) = channel.start(&self.input_tx, None).await {
+                    channel.retry(error, now);
                 }
+                refresh = true;
             }
+            if refresh {
+                changed.push(driver);
+            }
+        }
+        for driver in changed {
+            self.mark_channel(driver, now);
         }
     }
 
-    async fn stop_sidecars(&mut self) -> Result<()> {
-        let tasks: Vec<_> = std::mem::take(&mut self.sidecars)
-            .into_values()
-            .map(|mut sidecar| {
-                sidecar.stop();
-                sidecar.stopping.take().expect("stop task started")
-            })
-            .collect();
-        let mut outcome = Ok(());
-        for task in tasks {
-            if let Err(error) = task
-                .await
-                .context("sidecar stop task failed")
-                .and_then(|result| result)
-            {
-                outcome = Err(error);
+    async fn stop_channels(&mut self) -> Result<()> {
+        let now = Instant::now();
+        for channel in self.channels.values_mut() {
+            channel.stop(now);
+        }
+        let mut result = Ok(());
+        for (&driver, channel) in &mut self.channels {
+            if let Err(error) = channel.finish().await {
+                tracing::error!(%driver, %error, "channel stop failed");
+                result = Err(error.context(format!("stop {driver}")));
             }
         }
-        outcome
+        result
+    }
+
+    async fn channel_event(&mut self, driver: DriverKind, generation: u64, event: ChannelEvent) {
+        let Some(channel) = self
+            .channels
+            .get_mut(&driver)
+            .filter(|c| c.accepts(generation))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        match event {
+            ChannelEvent::Packet(packet) => {
+                self.inbound(
+                    Path::new(driver, packet.peer_addr),
+                    packet.flags,
+                    &packet.payload,
+                    now,
+                )
+                .await;
+            }
+            #[cfg(feature = "embedded")]
+            ChannelEvent::Ready(start) => channel.ready(start),
+            ChannelEvent::Status(status) => {
+                let online = status.online;
+                channel.status(status);
+                self.channel_online(driver, online, now);
+            }
+            #[cfg(feature = "embedded")]
+            ChannelEvent::StatusUnavailable => {
+                channel.status_unavailable();
+                self.channel_online(driver, false, now);
+            }
+            #[cfg(not(feature = "embedded"))]
+            ChannelEvent::Online(online) => self.channel_online(driver, online, now),
+            ChannelEvent::Peers(peers) => self.channel_peers(driver, peers, now),
+        }
     }
 
     async fn run(
@@ -962,21 +1126,8 @@ impl EngineActor {
                 Some(command) = commands.recv() => self.command(command).await,
                 Some(message) = input.recv() => match message {
                     Input::Packet(packet) => self.outbound(packet, Instant::now()).await,
-                    Input::Underlay(path, flags, bytes) => self.inbound(path, flags, &bytes, Instant::now()).await,
-                    Input::Sidecar(driver, generation, message) => {
-                        if self.sidecars.get(&driver).is_some_and(|sidecar| {
-                            sidecar.generation == generation && sidecar.stopping.is_none()
-                        }) {
-                            let now = Instant::now();
-                            match message {
-                                SidecarInput::Underlay(addr, flags, bytes) => {
-                                    self.inbound(Path::new(driver, addr), flags, &bytes, now).await;
-                                }
-                                SidecarInput::Online(online) => self.sidecar_online(driver, online, now),
-                                SidecarInput::Expiry(expiry) => { self.expiries.insert(driver, expiry); }
-                                SidecarInput::Peers(peers) => self.sidecar_peers(driver, peers, now),
-                            }
-                        }
+                    Input::Channel(driver, generation, event) => {
+                        self.channel_event(driver, generation, event).await;
                     }
                     Input::DeviceError(error) => break Err(error).context("packet device I/O"),
                 },
@@ -984,7 +1135,7 @@ impl EngineActor {
         };
         self.exit_routes.disable();
         self.exit_proxies.stop().await;
-        let result = result.and(self.stop_sidecars().await);
+        let result = result.and(self.stop_channels().await);
         if let Some(error) = &self.exit_routes.os_route_error {
             return result.and(Err(anyhow::anyhow!("exit route cleanup: {error}")));
         }
@@ -1003,8 +1154,7 @@ impl EngineActor {
                                 .crypto
                                 .begin_handshake(&self.identity, now, unix_time_ms())
                         {
-                            self.send(remote_path(&self.peers, &peer, &link), &frame)
-                                .await;
+                            self.send(remote_path(&self.peers, &peer, &link), &frame);
                         }
                     }
                 }
@@ -1015,8 +1165,7 @@ impl EngineActor {
                 } => {
                     let payload = self.probe_payload(sequence, now).encode();
                     if let Some(frame) = self.encrypt(&peer, FrameType::ProbeReq, &payload) {
-                        self.send(remote_path(&self.peers, &peer, &link), &frame)
-                            .await;
+                        self.send(remote_path(&self.peers, &peer, &link), &frame);
                     }
                 }
             }
@@ -1042,7 +1191,7 @@ impl EngineActor {
         }
         for (paths, frame) in rekeys {
             for path in paths {
-                self.send(path, &frame).await;
+                self.send(path, &frame);
             }
         }
         if now >= self.next_exit_check {
@@ -1063,6 +1212,10 @@ impl EngineActor {
         if self.config.lazy.mode != LazyMode::Off {
             self.tick_lazy(now).await;
         }
+        self.maintain_channels(now).await;
+        // Probe timeouts and sleeping drivers can remove the last route while
+        // the signed exit announcement and the cryptographic session remain.
+        self.update_proxy_target();
     }
 
     fn lazy_peer(&self, name: &str, now: Instant) -> PeerInput {
@@ -1099,39 +1252,17 @@ impl EngineActor {
     }
 
     async fn tick_lazy(&mut self, now: Instant) {
-        let stopped: Vec<_> = self
-            .sidecars
-            .iter()
-            .filter(|(_, sidecar)| {
-                sidecar
-                    .stopping
-                    .as_ref()
-                    .is_some_and(JoinHandle::is_finished)
-            })
-            .map(|(&driver, _)| driver)
-            .collect();
-        for driver in stopped {
-            let stopping = self
-                .sidecars
-                .remove(&driver)
-                .and_then(|mut sidecar| sidecar.stopping.take());
-            if let Some(task) = stopping {
-                if let Err(error) = task
-                    .await
-                    .context("sidecar stop task failed")
-                    .and_then(|result| result)
-                {
-                    tracing::warn!(%driver, %error, "stopping lazy sidecar");
-                }
-            }
-        }
-
         let peers: Vec<_> = self
             .peers
             .keys()
             .map(|name| self.lazy_peer(name, now))
             .collect();
-        let running = self.sidecars.keys().copied().collect();
+        let running = self
+            .channels
+            .iter()
+            .filter(|(driver, c)| **driver != DriverKind::Direct && !c.sleeping())
+            .map(|(&driver, _)| driver)
+            .collect();
         let plan = self.lazy.tick(&peers, &running, now, unix_time_ms() / 1000);
         self.pinned_by = plan.desired;
         for (name, peer) in &self.peers {
@@ -1147,30 +1278,9 @@ impl EngineActor {
         }
         self.probe_active = plan.probe_active;
 
-        for driver in running {
-            if !self.pinned_by.contains_key(&driver) && self.sidecars[&driver].stopping.is_none() {
-                self.begin_sleep(driver, now);
-            }
-        }
-        let starting: Vec<_> = self
-            .pinned_by
-            .keys()
-            .copied()
-            .filter(|driver| {
-                !self.sidecars.contains_key(driver)
-                    && self
-                        .start_retry
-                        .get(driver)
-                        .is_none_or(|&retry| now >= retry)
-            })
-            .collect();
-        for driver in starting {
-            if let Err(error) = self.start_sidecar(driver, now).await {
-                tracing::warn!(%driver, %error, "starting lazy sidecar");
-                self.start_retry
-                    .insert(driver, now + Duration::from_secs(1));
-            } else {
-                self.start_retry.remove(&driver);
+        for (&driver, channel) in &mut self.channels {
+            if driver != DriverKind::Direct {
+                channel.desired = self.pinned_by.contains_key(&driver);
             }
         }
         for (peer, message) in plan.messages {
@@ -1197,10 +1307,11 @@ impl EngineActor {
         else {
             return false;
         };
+        let mut sent = false;
         for path in paths {
-            self.send(path, &frame).await;
+            sent |= self.send(path, &frame);
         }
-        true
+        sent
     }
 
     async fn flush_wake_acks(&mut self, now: Instant) {
@@ -1208,7 +1319,7 @@ impl EngineActor {
             if now >= ack.expires {
                 continue;
             }
-            if let Some(addr) = self.ready_sidecar_addr(driver) {
+            if let Some(addr) = self.channels.get(&driver).and_then(Channel::ready_addr) {
                 let message = LazyControlMessage::WakeAck {
                     nonce: ack.nonce,
                     driver: driver.into(),
@@ -1222,23 +1333,14 @@ impl EngineActor {
         }
     }
 
-    fn ready_sidecar_addr(&self, driver: DriverKind) -> Option<SocketAddr> {
-        let sidecar = self.sidecars.get(&driver)?;
-        if sidecar.stopping.is_some()
-            || !self
-                .sidecar_online
-                .get(&driver)
-                .copied()
-                .unwrap_or_default()
-        {
-            return None;
-        }
-        let start = sidecar.supervisor.snapshot().start?;
-        (!start.self_underlay_ip.is_unspecified() && start.listen_port != 0)
-            .then(|| SocketAddr::new(start.self_underlay_ip, start.listen_port))
-    }
-
-    fn receive_lazy_control(&mut self, name: &str, session: u32, payload: &[u8], now: Instant) {
+    fn receive_lazy_control(
+        &mut self,
+        name: &str,
+        header: EncryptedHeader,
+        payload: &[u8],
+        now: Instant,
+    ) {
+        let session = header.session_id;
         if self.config.lazy.mode != LazyMode::Symmetric {
             return;
         }
@@ -1265,7 +1367,7 @@ impl EngineActor {
             | LazyControlMessage::ProbeSync { nonce, drivers, .. } => {
                 let hold = wake_window(&self.config.lazy);
                 for driver in drivers.into_iter().map(DriverKind::from) {
-                    if self.sidecar_options.contains_key(&driver) {
+                    if driver != DriverKind::Direct && self.channels.contains_key(&driver) {
                         self.wake_acks.insert(
                             (name.to_owned(), driver),
                             PendingWakeAck {
@@ -1278,9 +1380,9 @@ impl EngineActor {
             }
             LazyControlMessage::WakeAck { driver, addrs, .. } => {
                 let driver = DriverKind::from(driver);
-                for addr in addrs {
+                for &addr in &addrs {
                     if !addr.ip().is_unspecified() && addr.port() != 0 {
-                        self.adopt_path(name, &Path::new(driver, addr), now);
+                        self.learn_lazy_path(name, Path::new(driver, addr), header, &addrs, now);
                     }
                 }
             }
@@ -1305,6 +1407,14 @@ impl EngineActor {
             peer.clone()
         } else {
             let Some(peer) = &exit.use_node else { return };
+            // A signed revocation stops Internet forwarding immediately. Keep
+            // the selected exit and OS routes in place to avoid a direct fallback.
+            let Some(remote) = self.peers.get(peer) else {
+                return;
+            };
+            if remote.exit_cap.as_ref().is_some_and(|cap| !cap.advertise) {
+                return;
+            }
             // Classification above verified the complete IPv4 header, including TTL.
             if exit.advertise
                 || exit.mode != ExitMode::Tun
@@ -1326,10 +1436,63 @@ impl EngineActor {
         clamp_packet_mss(&mut packet, self.config.overlay.mtu);
         if let Some(frame) = self.encrypt(&peer, FrameType::Data, &packet) {
             for link in links {
-                self.send(remote_path(&self.peers, &peer, &link), &frame)
-                    .await;
+                self.send(remote_path(&self.peers, &peer, &link), &frame);
             }
         }
+    }
+
+    /// Learn a port from an authenticated WakeAck or the waker's first probe.
+    /// Only supersede a temporary endpoint on the same driver and IP. Preserve
+    /// configured and SDK paths and any siblings in the same announcement.
+    fn learn_lazy_path(
+        &mut self,
+        name: &str,
+        path: Path,
+        header: EncryptedHeader,
+        announced: &[SocketAddr],
+        now: Instant,
+    ) -> bool {
+        let link = path.id();
+        let peer = self.peers.get_mut(name).expect("authenticated peer");
+        if peer.paths.contains_key(&link) {
+            return true;
+        }
+        if path.driver == DriverKind::Direct
+            || !peer
+                .crypto
+                .session_ids()
+                .is_some_and(|(id, _)| id == header.session_id)
+        {
+            return false;
+        }
+        let mut expired = Vec::new();
+        for (id, &(session, seq)) in &peer.lazy_endpoints {
+            let old = peer.paths[id];
+            if old.driver != path.driver
+                || old.addr.ip() != path.addr.ip()
+                || announced.contains(&old.addr)
+            {
+                continue;
+            }
+            if session == header.session_id && header.seq <= seq {
+                return false;
+            }
+            expired.push(id.clone());
+        }
+        for id in expired {
+            self.router.forget_link(name, &id, now);
+            peer.paths.remove(&id);
+            peer.lazy_endpoints.remove(&id);
+        }
+        if !self.adopt_path(name, &path, now) {
+            return false;
+        }
+        self.peers
+            .get_mut(name)
+            .unwrap()
+            .lazy_endpoints
+            .insert(link, (header.session_id, header.seq));
+        true
     }
 
     /// Adopt an address a configured peer is speaking from but we never listed.
@@ -1355,22 +1518,7 @@ impl EngineActor {
         }
         self.remember_endpoint(path);
         self.router.add_link(name, &link, false, false, now);
-        if path.driver != DriverKind::Direct && self.config.lazy.mode != LazyMode::Off {
-            if self
-                .sidecars
-                .get(&path.driver)
-                .is_none_or(|sidecar| sidecar.stopping.is_some())
-            {
-                self.router.mark_sleeping(name, &link, now);
-            } else if !self
-                .sidecar_online
-                .get(&path.driver)
-                .copied()
-                .unwrap_or_default()
-            {
-                self.router.mark_offline(name, &link, now);
-            }
-        }
+        self.update_channel_link(name, &link, path.driver, true, now);
         if self.probe_active.contains(&path.driver) {
             self.router.set_probe_active(name, &link, true, now);
         }
@@ -1409,7 +1557,7 @@ impl EngineActor {
                         return;
                     }
                     self.path_flags(&name, &link, path, flags, now);
-                    self.send(path, &response).await;
+                    self.send(path, &response);
                 }
             }
             FrameType::HandshakeResp => {
@@ -1428,6 +1576,7 @@ impl EngineActor {
                 {
                     self.path_flags(&name, &link, path, flags, now);
                     self.router.mark_established(&name, &link, now);
+                    self.update_proxy_target();
                     self.peer_synced_gen.remove(&name);
                     self.send_control_on(&name, path, &ControlMessage::SyncReq)
                         .await;
@@ -1435,7 +1584,7 @@ impl EngineActor {
                 }
             }
             _ => {
-                // A peer whose sidecar has no discovery API learns the waker's address
+                // A peer whose channel has no discovery API learns the waker's address
                 // from its first authenticated probe on the newly announced path.
                 let discover = self.config.lazy.mode == LazyMode::Symmetric
                     && kind == FrameType::ProbeReq
@@ -1461,7 +1610,13 @@ impl EngineActor {
                 let Some((name, header, mut payload)) = frame else {
                     return;
                 };
-                if !self.adopt_path(&name, &path, now) {
+                if discover && !self.peers[&name].paths.contains_key(&link) {
+                    if ProbePayload::decode(&payload).is_err()
+                        || !self.learn_lazy_path(&name, path, header, &[], now)
+                    {
+                        return;
+                    }
+                } else if !self.adopt_path(&name, &path, now) {
                     return;
                 }
                 self.path_flags(&name, &link, path, flags, now);
@@ -1484,7 +1639,7 @@ impl EngineActor {
                     }
                     FrameType::ProbeReq if ProbePayload::decode(&payload).is_ok() => {
                         if let Some(frame) = self.encrypt(&name, FrameType::ProbeResp, &payload) {
-                            self.send(path, &frame).await;
+                            self.send(path, &frame);
                         }
                     }
                     FrameType::ProbeResp => {
@@ -1493,13 +1648,16 @@ impl EngineActor {
                                 self.ping_ack(&name, &link, payload, now);
                             } else {
                                 self.router.probe_ack(&name, &link, payload.probe_seq, now);
+                                if self.config.exit_node.use_node.as_ref() == Some(&name) {
+                                    self.update_proxy_target();
+                                }
                             }
                         }
                     }
                     FrameType::Control => match payload.first() {
                         Some(b'{') => self.handle_control(&name, path, &payload, now).await,
                         Some(&CONTROL_VERSION) => {
-                            self.receive_lazy_control(&name, header.session_id, &payload, now);
+                            self.receive_lazy_control(&name, header, &payload, now);
                         }
                         _ => {}
                     },
@@ -1536,26 +1694,11 @@ impl EngineActor {
         remote.crypto.encrypt(kind, remote.link_epoch, bytes).ok()
     }
 
-    async fn send(&self, path: Path, bytes: &[u8]) {
-        let result = if path.driver == DriverKind::Direct {
-            match &self.direct {
-                Some(transport) => transport
-                    .send_to(bytes, path.addr)
-                    .await
-                    .map_err(Into::into),
-                None => return,
-            }
-        } else {
-            match self.sidecars.get(&path.driver) {
-                Some(sidecar) if sidecar.stopping.is_none() => {
-                    sidecar.supervisor.send_to(bytes, path.addr, 0).await
-                }
-                _ => return,
-            }
-        };
-        if let Err(error) = result {
-            tracing::debug!(link = %path.id(), %error, "underlay send failed");
-        }
+    /// Admission only. The transport counts completed writes independently.
+    fn send(&self, path: Path, bytes: &[u8]) -> bool {
+        self.channels
+            .get(&path.driver)
+            .is_some_and(|c| c.try_send(bytes, path.addr, 0))
     }
 
     fn path_flags(&mut self, peer: &str, link: &str, path: Path, flags: u8, now: Instant) {
@@ -1572,37 +1715,36 @@ impl EngineActor {
         }
     }
 
-    fn sidecar_online(&mut self, driver: DriverKind, online: bool, now: Instant) {
-        let online = online
-            && self
-                .sidecars
-                .get(&driver)
-                .is_some_and(|sidecar| sidecar.supervisor.snapshot().start.is_some());
-        if self.sidecar_online.insert(driver, online) == Some(online) {
+    fn channel_online(&mut self, driver: DriverKind, online: bool, now: Instant) {
+        let Some(channel) = self.channels.get_mut(&driver) else {
             return;
-        }
-        for (name, peer) in &self.peers {
-            for (link, path) in &peer.paths {
-                if path.driver == driver {
-                    if online {
-                        self.router.mark_online(name, link, now);
-                    } else {
-                        self.router.mark_offline(name, link, now);
-                    }
-                }
+        };
+        #[cfg(not(feature = "embedded"))]
+        let online = online
+            && channel
+                .supervisor()
+                .is_some_and(|s| s.snapshot().start.is_some());
+        if channel.online != online {
+            channel.online = online;
+            if !online {
+                channel.endpoints.clear();
             }
+            self.mark_channel(driver, now);
         }
     }
 
-    fn sidecar_peers(&mut self, driver: DriverKind, endpoints: Vec<PeerEndpoint>, now: Instant) {
-        self.sidecar_endpoints.insert(driver, endpoints.clone());
+    fn channel_peers(&mut self, driver: DriverKind, endpoints: Vec<PeerEndpoint>, now: Instant) {
         let names: Vec<String> = self.peers.keys().cloned().collect();
         for name in names {
-            self.apply_sidecar_endpoints_for_peer(&name, driver, &endpoints, now);
+            self.apply_channel_endpoints_for_peer(&name, driver, &endpoints, now);
         }
+        if let Some(channel) = self.channels.get_mut(&driver) {
+            channel.endpoints = endpoints;
+        }
+        self.update_proxy_target();
     }
 
-    fn apply_sidecar_endpoints_for_peer(
+    fn apply_channel_endpoints_for_peer(
         &mut self,
         name: &str,
         driver: DriverKind,
@@ -1619,10 +1761,15 @@ impl EngineActor {
                 continue;
             };
             let is_configured = peer.paths.contains_key(&link);
-            if !is_configured && name != endpoint.hostname {
+            if endpoint.port == 0
+                || endpoint.underlay_ip.is_unspecified()
+                || (!is_configured
+                    && (name != endpoint.hostname || peer.paths.len() >= MAX_PATHS_PER_PEER))
+            {
                 continue;
             }
             let relay = endpoint.path == PathKind::Relay;
+            peer.lazy_endpoints.remove(&link);
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 peer.paths.entry(link.clone())
             {
@@ -1635,12 +1782,12 @@ impl EngineActor {
             if endpoint.path != PathKind::Unknown {
                 self.router.set_link_path(name, &link, relay, false, now);
             }
-            self.update_sidecar_link(name, &link, driver, endpoint.online, now);
+            self.update_channel_link(name, &link, driver, endpoint.online, now);
             self.remember_endpoint(path);
         }
     }
 
-    fn update_sidecar_link(
+    fn update_channel_link(
         &mut self,
         peer: &str,
         link: &str,
@@ -1648,14 +1795,12 @@ impl EngineActor {
         endpoint_online: bool,
         now: Instant,
     ) {
-        if self.config.lazy.mode != LazyMode::Off
-            && self
-                .sidecars
-                .get(&driver)
-                .is_none_or(|sidecar| sidecar.stopping.is_some())
-        {
+        let Some(channel) = self.channels.get(&driver) else {
+            return;
+        };
+        if channel.sleeping() {
             self.router.mark_sleeping(peer, link, now);
-        } else if endpoint_online && self.sidecar_online.get(&driver).copied().unwrap_or(false) {
+        } else if endpoint_online && channel.online {
             self.router.mark_online(peer, link, now);
         } else {
             self.router.mark_offline(peer, link, now);
@@ -1667,7 +1812,7 @@ impl EngineActor {
             return;
         };
         if let Some(frame) = self.encrypt(peer, FrameType::Control, &payload) {
-            self.send(path, &frame).await;
+            self.send(path, &frame);
         }
     }
 
@@ -1757,6 +1902,10 @@ impl EngineActor {
             self.send_control_on(peer, path, &ControlMessage::ExitCap(cap))
                 .await;
         }
+        for offer in self.local_offers.clone() {
+            self.send_control_on(peer, path, &ControlMessage::ReleaseAnnounce(offer))
+                .await;
+        }
         self.peer_synced_gen
             .insert(peer.to_owned(), self.sync_generation);
     }
@@ -1782,6 +1931,14 @@ impl EngineActor {
             return;
         };
         match msg {
+            ControlMessage::ReleaseAnnounce(offer) => {
+                if let Some(peer) = self.peers.get(sender) {
+                    self.release_discovery
+                        .lock()
+                        .expect("release discovery")
+                        .record(sender, peer.ip, offer);
+                }
+            }
             ControlMessage::ExitCap(cap) => self.apply_exit_cap(sender, cap).await,
             ControlMessage::SyncReq => {
                 self.send_full_sync(sender, Some(path)).await;
@@ -1919,6 +2076,30 @@ impl EngineActor {
             return;
         }
 
+        // Verify the original before discarding metadata. Its signature covers
+        // the annotations, so sign a membership-only record for storage,
+        // forwarding and subsequent full-sync retries.
+        let signed = if !self.config.mesh.sync_metadata
+            && (signed.updated_ms != 0 || !signed.note.is_empty() || !signed.tags.is_empty())
+        {
+            let Ok(membership) = SignedPeer::sign(
+                &self.identity,
+                signed.name,
+                signed.ip,
+                peer_key,
+                signed.static_direct,
+                signed.underlay,
+                None,
+                &[],
+                0,
+            ) else {
+                return;
+            };
+            membership
+        } else {
+            signed
+        };
+
         let mut changed = false;
         if let Some(existing_name) = self.public_peers.get(&peer_bytes).cloned() {
             // Known peer by pubkey: merge any newly discovered endpoints & newer metadata.
@@ -2025,7 +2206,68 @@ impl EngineActor {
 
     async fn command(&mut self, command: Command) {
         match command {
+            Command::PublishReleases {
+                offers,
+                force,
+                request_sync,
+                reply,
+            } => {
+                for offer in &offers {
+                    if force || !self.local_offers.contains(offer) {
+                        self.broadcast_control(
+                            None,
+                            &ControlMessage::ReleaseAnnounce(offer.clone()),
+                        )
+                        .await;
+                    }
+                }
+                self.local_offers = offers;
+                if request_sync {
+                    self.broadcast_control(None, &ControlMessage::SyncReq).await;
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(not(feature = "embedded"))]
+            Command::BeginDriverUpdate(driver, reply) => {
+                let result = if self.updating_driver.is_some()
+                    || self
+                        .channels
+                        .get(&driver)
+                        .is_some_and(|c| c.state == DriverLifecycle::Stopping)
+                {
+                    Err(anyhow::anyhow!(
+                        "{driver} is changing state, retry the update"
+                    ))
+                } else {
+                    self.updating_driver = Some(driver);
+                    Ok(DriverUpdate {
+                        supervisor: self
+                            .channels
+                            .get(&driver)
+                            .and_then(Channel::supervisor)
+                            .cloned(),
+                        pin: self
+                            .channels
+                            .get(&driver)
+                            .and_then(|c| c.options.as_ref()?.sha256.clone()),
+                    })
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(not(feature = "embedded"))]
+            Command::EndDriverUpdate(driver, pin, reply) => {
+                if let Some(options) = self
+                    .channels
+                    .get_mut(&driver)
+                    .and_then(|c| c.options.as_mut())
+                {
+                    options.sha256 = pin;
+                }
+                self.updating_driver = None;
+                let _ = reply.send(());
+            }
             Command::Status(reply) => {
+                let now = Instant::now();
                 let peers = self
                     .peers
                     .iter()
@@ -2051,11 +2293,15 @@ impl EngineActor {
                                     .map_or(0, |cap| cap.updated_ms),
                                 session_ids: peer.crypto.session_ids(),
                                 links: self.router.links(name),
+                                explanation: Some(self.router.explain(name, now)),
                             },
                         )
                     })
                     .collect();
                 let _ = reply.send(EngineStatus {
+                    embedded: cfg!(feature = "embedded"),
+                    pid: Some(std::process::id()),
+                    rss_bytes: process_rss(std::process::id()),
                     node: self.config.node.clone(),
                     overlay_ip: self.config.overlay.ip,
                     exit_node: self.exit_status(),
@@ -2074,45 +2320,13 @@ impl EngineActor {
                 let _ = reply.send(self.router.events(limit));
             }
             Command::Components(reply) => {
-                let mut components = Vec::new();
-                if self.direct.is_some() {
-                    components.push(ComponentStatus {
-                        driver: DriverKind::Direct,
-                        binary: None,
-                        direct_addr: self.direct_addr,
-                        sidecar: None,
-                        state: DriverLifecycle::Running,
-                        rss_bytes: None,
-                        pinned_by: Vec::new(),
-                    });
-                }
-                for (&driver, options) in &self.sidecar_options {
-                    let mut state = DriverLifecycle::Sleeping;
-                    let sidecar = self.sidecars.get(&driver).map(|sidecar| {
-                        let mut snapshot = sidecar.supervisor.snapshot();
-                        snapshot.key_expiry = self.expiries.get(&driver).cloned().flatten();
-                        state = if sidecar.stopping.is_some() {
-                            DriverLifecycle::Stopping
-                        } else if snapshot.start.is_some() {
-                            DriverLifecycle::Running
-                        } else {
-                            DriverLifecycle::Starting
-                        };
-                        snapshot
-                    });
-                    components.push(ComponentStatus {
-                        driver,
-                        binary: Some(options.binary.clone()),
-                        direct_addr: None,
-                        rss_bytes: sidecar
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.pid)
-                            .and_then(process_rss),
-                        sidecar,
-                        state,
-                        pinned_by: self.pinned_by.get(&driver).cloned().unwrap_or_default(),
-                    });
-                }
+                let components = self
+                    .channels
+                    .iter()
+                    .map(|(driver, channel)| {
+                        channel.component(self.pinned_by.get(driver).cloned().unwrap_or_default())
+                    })
+                    .collect();
                 let _ = reply.send(components);
             }
             Command::Ping(name, reply) => self.start_ping(name, reply, Instant::now()).await,
@@ -2135,25 +2349,48 @@ impl EngineActor {
                 let _ = reply.send(self.lazy.trigger_probe_all());
             }
             Command::Wake(driver, reply) => {
-                let _ = reply.send(self.lazy.wake_driver(driver));
+                let _ = reply.send(self.set_residency(driver, true).await);
             }
             Command::Sleep(driver, reply) => {
-                let _ = reply.send(self.lazy.sleep_driver(driver));
+                let _ = reply.send(self.set_residency(driver, false).await);
             }
+        }
+    }
+
+    async fn set_residency(&mut self, driver: DriverKind, awake: bool) -> Result<()> {
+        let channel = self
+            .channels
+            .get_mut(&driver)
+            .with_context(|| format!("{driver} is not enabled"))?;
+        channel.can_wake()?;
+        #[cfg(feature = "embedded")]
+        if driver == DriverKind::Direct || self.config.lazy.mode == LazyMode::Off {
+            ensure!(
+                awake || !self.config.lazy.always_on.contains(&driver),
+                "{driver} is pinned by always_on"
+            );
+            channel.desired = awake;
+            self.maintain_channels(Instant::now()).await;
+            return Ok(());
+        }
+        if awake {
+            self.lazy.wake_driver(driver)
+        } else {
+            self.lazy.sleep_driver(driver)
         }
     }
 
     fn exit_status(&self) -> ExitNodeStatus {
         ExitNodeStatus {
             config: self.config.exit_node.clone(),
+            tun_name: self.exit_routes.tun_name().map(str::to_owned),
             os_route_active: self.exit_routes.os_route_active,
             os_route_error: self.exit_routes.os_route_error.clone(),
             proxy_active: self.exit_proxies.server.is_some()
-                || self
-                    .exit_proxies
-                    .forwarder
-                    .as_ref()
-                    .is_some_and(|f| f.target.borrow().is_some()),
+                || self.exit_proxies.forwarder.as_ref().is_some_and(|f| {
+                    self.exit_proxy_target()
+                        .is_some_and(|target| *f.target.borrow() == Some(target))
+                }),
             local_proxy_bound: self
                 .exit_proxies
                 .forwarder
@@ -2164,15 +2401,23 @@ impl EngineActor {
     }
 
     fn exit_proxy_target(&self) -> Option<SocketAddr> {
-        let peer = self.peers.get(self.config.exit_node.use_node.as_ref()?)?;
+        let name = self.config.exit_node.use_node.as_ref()?;
+        let peer = self.peers.get(name)?;
         let cap = peer.exit_cap.as_ref()?;
-        cap.advertise
+        // A signed capability can arrive via another peer and outlive a link.
+        // The router elects a primary only among online paths.
+        (cap.advertise && peer.crypto.has_session() && self.router.primary(name).is_some())
             .then(|| SocketAddr::from((peer.ip, cap.exit_proxy_port)))
     }
 
     fn update_proxy_target(&self) {
         if let Some(forwarder) = &self.exit_proxies.forwarder {
-            forwarder.target.send_replace(self.exit_proxy_target());
+            let target = self.exit_proxy_target();
+            if *forwarder.target.borrow() != target {
+                // Only new connections take the new target. Keep the listener
+                // and previously accepted streams alive across route changes.
+                forwarder.target.send_replace(target);
+            }
         }
     }
 
@@ -2312,6 +2557,10 @@ impl EngineActor {
         );
         let pbytes = peer.pubkey.to_bytes();
         if let Some(existing_name) = self.public_peers.get(&pbytes).cloned() {
+            ensure!(
+                existing_name == name && self.peers[&existing_name].ip == peer.ip,
+                "existing peer {existing_name} has a different name or overlay IP"
+            );
             // Already known: merge any newly added static endpoints.
             for &addr in &peer.static_direct {
                 self.attach_peer_endpoint(&existing_name, DriverKind::Direct, addr, now);
@@ -2381,26 +2630,56 @@ impl EngineActor {
             result: PingRound {
                 links: paths.keys().map(|name| (name.clone(), None)).collect(),
                 fused_ms: None,
+                skipped: BTreeMap::new(),
             },
             reply,
         };
         for (link, path) in &paths {
             if sleeping.contains(link) {
-                continue;
-            }
-            if let Some((sequence, frame)) = self.admin_probe(&name, now) {
-                pending.awaiting.insert(sequence, Some(link.clone()));
-                self.send(*path, &frame).await;
+                pending
+                    .result
+                    .skipped
+                    .insert(link.clone(), "sleeping".into());
+            } else if let Some((sequence, frame)) = self.admin_probe(&name, now) {
+                if self.send(*path, &frame) {
+                    pending.awaiting.insert(sequence, Some(link.clone()));
+                } else {
+                    pending
+                        .result
+                        .skipped
+                        .insert(link.clone(), "send_failed".into());
+                }
+            } else {
+                pending
+                    .result
+                    .skipped
+                    .insert(link.clone(), "no_session".into());
             }
         }
         let fused = self.router.plan(&name, PacketClass::Icmp, 0, now);
-        if !fused.is_empty() {
-            if let Some((sequence, frame)) = self.admin_probe(&name, now) {
-                pending.awaiting.insert(sequence, None);
-                for link in fused {
-                    self.send(paths[&link], &frame).await;
-                }
+        if fused.is_empty() {
+            pending
+                .result
+                .skipped
+                .insert("fused".into(), "no_route".into());
+        } else if let Some((sequence, frame)) = self.admin_probe(&name, now) {
+            let mut sent = false;
+            for link in fused {
+                sent |= self.send(paths[&link], &frame);
             }
+            if sent {
+                pending.awaiting.insert(sequence, None);
+            } else {
+                pending
+                    .result
+                    .skipped
+                    .insert("fused".into(), "send_failed".into());
+            }
+        } else {
+            pending
+                .result
+                .skipped
+                .insert("fused".into(), "no_session".into());
         }
         self.pings.push(pending);
         self.complete_pings(Instant::now());
@@ -2566,133 +2845,6 @@ async fn write_device(
         if let Err(error) = result {
             let _ = input.send(Input::DeviceError(error)).await;
             return;
-        }
-    }
-}
-
-async fn read_direct(
-    transport: Arc<DirectTransport>,
-    input: mpsc::Sender<Input>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut buffer = [0; 2048];
-    loop {
-        let result = tokio::select! {
-            _ = stop.changed() => return,
-            result = transport.recv_from(&mut buffer) => result,
-        };
-        match result {
-            Ok((size, addr)) => {
-                let path = Path {
-                    driver: DriverKind::Direct,
-                    addr,
-                };
-                if input
-                    .send(Input::Underlay(path, 0, buffer[..size].to_vec()))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(error) => {
-                tracing::debug!(%error, "direct UDP receive failed");
-                tokio::time::sleep(TICK).await;
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-struct SidecarEvents {
-    driver: DriverKind,
-    generation: u64,
-    input: mpsc::Sender<Input>,
-}
-
-impl SidecarEvents {
-    async fn send(&self, message: SidecarInput) -> Result<(), mpsc::error::SendError<Input>> {
-        self.input
-            .send(Input::Sidecar(self.driver, self.generation, message))
-            .await
-    }
-}
-
-async fn read_sidecar(
-    supervisor: Arc<SidecarSupervisor>,
-    events: SidecarEvents,
-    mut stop: watch::Receiver<bool>,
-) {
-    let driver = events.driver;
-    loop {
-        let message = tokio::select! {
-            _ = stop.changed() => return,
-            result = supervisor.recv() => match result {
-                Ok(packet) => Some(SidecarInput::Underlay(packet.peer_addr, packet.flags, packet.payload)),
-                Err(error) => {
-                    tracing::debug!(%driver, %error, "sidecar receive failed");
-                    tokio::time::sleep(TICK).await;
-                    None
-                }
-            },
-            notification = supervisor.recv_notification() => {
-                let Some(notification) = notification else { return };
-                match notification.method {
-                    NotificationMethod::Event(event) => {
-                        let online = match event.kind {
-                            EventKind::Offline => Some(false),
-                            EventKind::Ready | EventKind::Online => Some(true),
-                            _ => None,
-                        };
-                        if let Some(online) = online {
-                            if events.send(SidecarInput::Online(online)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Some(SidecarInput::Peers(event.peers))
-                    }
-                    NotificationMethod::Log(log) => {
-                        tracing::debug!(%driver, level = log.level, "{}", log.message);
-                        None
-                    }
-                }
-            }
-        };
-        if let Some(message) = message {
-            if events.send(message).await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
-async fn poll_sidecar(
-    supervisor: Arc<SidecarSupervisor>,
-    events: SidecarEvents,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut timer = tokio::time::interval(Duration::from_secs(2));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = stop.changed() => return,
-            _ = timer.tick() => {}
-        }
-        let poll = async {
-            if let Ok(status) = supervisor.status().await {
-                events.send(SidecarInput::Expiry(status.key_expiry)).await?;
-                events.send(SidecarInput::Online(status.online)).await?;
-                if status.online {
-                    if let Ok(peers) = supervisor.peers().await {
-                        events.send(SidecarInput::Peers(peers.peers)).await?;
-                    }
-                }
-            }
-            Ok::<_, mpsc::error::SendError<Input>>(())
-        };
-        tokio::select! {
-            _ = stop.changed() => return,
-            result = poll => if result.is_err() { return; },
         }
     }
 }

@@ -1,8 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Button } from '@ui-sdk/react/button';
 import { Dialog, DialogContent } from '@ui-sdk/react/dialog';
-import { driverLabel, fmtMs, localProxyAddress, type ExitNodeStatus, type Peer } from './api';
+import { driverLabel, fmtMs, type ExitNodeStatus, type Peer } from './api';
 import { card, fitCamera, makeScene, maxZoom, minZoom, zoomAt, type Box, type Camera, type Offsets, type Point } from './topology-layout';
+import { exitProblem, useInspection } from './ExitHealth';
 import { TopologyMinimap } from './TopologyMinimap';
 
 export interface TopologyNode {
@@ -68,7 +69,7 @@ function Braid({ hub, box, node, detailed, activeExit, stacked, highlight }: {
       {detailed && candidates.map((link, i) => <path key={link.id} d={curve((i % 2 ? -1 : 1) * (26 + i * 7))} className="strand-cand" />)}
       {detailed && backup && <path d={curve(-18)} className="strand-backup" />}
       <path d={curve(0)} className={activeExit ? 'strand-primary topo-exit-link' : primary ? 'strand-primary' : 'strand-down'} />
-      {(activeExit || (detailed && primary)) && <path d={curve(0)} className={activeExit ? 'strand-flow topo-exit-flow' : 'strand-flow'} />}
+      {!activeExit && detailed && primary && <path d={curve(0)} className="strand-flow" />}
       {stacked && primary && horizontal && Math.abs(ex - sx) > 128 && (
         <g transform={`translate(${mx} ${my - (dy > 0 ? -16 : 16)})`}>
           <rect x="-55" y="-10" width="110" height="20" rx="3" className="topo-pill-bg" />
@@ -107,14 +108,19 @@ export function Topology({
   const gesture = useRef<Gesture | null>(null);
   const suppressClick = useRef(false);
   const height = nodes.length > 4 ? 452 : Math.max(218, nodes.length * 90 + 44);
-  const scene = useMemo(() => makeScene(localName, nodes, exitNode?.use_node, size.width, offsets),
-    [localName, nodes, exitNode?.use_node, size.width, offsets]);
+  const selected = exitNode?.use_node;
+  const inspection = useInspection();
+  const endpoint = !inspection?.warning && selected && exitNode && !exitProblem(exitNode, nodes.find(n => n.name === selected)?.peer) ? selected : null;
+  const systemExit = exitNode?.mode === 'tun' ? endpoint : null;
+  const scene = useMemo(() => makeScene(localName, nodes, systemExit, size.width, offsets),
+    [localName, nodes, systemExit, size.width, offsets]);
   const fitted = fitCamera(scene, size);
   const camera = manualCamera ?? fitted;
   const { tx, ty, zoom, unit } = camera;
   const center = { x: size.width / 2, y: size.height / 2 };
   const hub = scene.positions.get(localName)!;
-  const showMap = nodes.length > 4 || Math.abs(zoom - 1) > 0.02 || Math.abs(tx) > 8 || Math.abs(ty) > 8 || fullscreen;
+  const showMap = nodes.length > 4 || fullscreen || (manualCamera != null
+    && (Math.abs(zoom - 1) > 0.02 || Math.abs(tx) > 8 || Math.abs(ty) > 8));
 
   useLayoutEffect(() => {
     if (!svg) return;
@@ -240,17 +246,17 @@ export function Topology({
     { name: localName, ip: localIp, note: localNote, tags: localTags, visible: true, peer: null },
     ...nodes,
   ];
-  const proxy = exitNode ? localProxyAddress(exitNode) : null;
+  const proxy = exitNode?.local_proxy_bound;
 
   const content = (<>
-      <div className="topo-bar">
-        <div className="topo-legend mono">
+      <div className={`topo-bar${collapsed ? ' collapsed' : ''}`}>
+        {!collapsed && <div className="topo-legend mono">
           <span className="topo-legend-item"><i className="legend-primary" aria-hidden="true" />主线</span>
           <span className="topo-legend-item"><i className="legend-backup" aria-hidden="true" />备线</span>
           <span className="topo-legend-item"><i className="legend-cand" aria-hidden="true" />候选</span>
-        </div>
-        <span className="topo-summary mono">
-          {String(nodes.length).padStart(2, '0')} NODES · {totalUpLinks}/{totalLinks} UP{bestRtt != null ? ` · BEST ${bestRtt.toFixed(1)} MS` : ''}
+        </div>}
+        <span className="topo-summary">
+          {nodes.length} 台节点 · {totalUpLinks}/{totalLinks} 条路径在线{bestRtt != null ? ` · 最快 ${bestRtt.toFixed(1)} ms` : ''}
         </span>
         <div className="topo-controls" role="group" aria-label="拓扑画布工具">
           {!collapsed && <>
@@ -286,7 +292,7 @@ export function Topology({
                 <text x={cluster.x + 12} y={cluster.y + 17} className="mono">#{cluster.tag.slice(0, 19)}</text>
               </g>)}
               {nodes.map(node => {
-                const activeExit = exitNode?.use_node === node.name;
+                const activeExit = endpoint === node.name;
                 const highlight = activeExit || node.name === hovered || node.name === focusedNode;
                 return <Braid key={node.name} hub={hub} box={scene.positions.get(node.name)!} node={node}
                   detailed={nodes.length <= 5 || highlight} activeExit={activeExit} stacked={nodes.length <= 4} highlight={highlight} />;
@@ -298,19 +304,22 @@ export function Topology({
                 const path = `M ${x} ${y} H ${pill.x - 3}`;
                 return <g className="topo-egress">
                   <path d={path} className="strand-primary topo-exit-link" />
-                  <path d={path} className="strand-flow topo-exit-flow" />
                   <path d={`M ${pill.x - 9} ${y - 4} l 6 4 -6 4`} className="topo-egress-arrow" />
                   <rect {...pill} rx="4" className="topo-egress-box" />
-                  <text x={pill.x + 12} y={pill.y + 18} className="topo-egress-title mono">Internet / 出口</text>
-                  <text x={pill.x + 12} y={pill.y + 34} className="topo-node-sub mono">{exitNode.mode === 'tun' ? 'L3 全局' : proxy ? `代理 ${proxy.split(':').pop()}` : '仅代理'}</text>
+                  <text x={pill.x + 12} y={pill.y + 18} className="topo-egress-title mono">系统路由</text>
+                  <text x={pill.x + 12} y={pill.y + 34} className="topo-node-sub mono">IPv4 已安装</text>
                 </g>;
               })()}
               {nodeCards.map(node => {
                 const { x, y } = scene.positions.get(node.name)!;
-                const isExit = node.name === exitNode?.use_node;
+                const isExit = node.name === endpoint;
                 const up = node.peer?.links.filter(link => link.state === 'up').length ?? 0;
                 const pending = node.peer?.links.some(link => link.state === 'handshaking' || link.state === 'suspect');
-                const badge = node.peer ? (node.peer.can_exit ? 'EXIT' : '') : (exitNode?.advertise ? 'EXIT 出口中' : '');
+                const viaProxy = endpoint && exitNode?.mode === 'proxy';
+                const badge = node.peer
+                  ? (isExit && viaProxy ? '应用代理' : node.peer.can_exit ? 'EXIT' : '')
+                  : exitNode?.advertise ? '提供出口' : viaProxy && proxy ? `代理 ${proxy.split(':').pop()}` : '';
+                const compactBadge = badge === 'EXIT';
                 const activate = () => node.peer ? onFocusNode(node.name) : onEditLocalMeta();
                 return <g key={node.name} data-node={node.name} transform={`translate(${x} ${y})`}
                   opacity={node.visible || isExit ? 1 : 0.25} className="topo-node-btn" role="button" tabIndex={0}
@@ -324,12 +333,12 @@ export function Topology({
                   <text x="25" y="24" className="topo-node-name mono" clipPath={`url(#${canvasId}-name)`}>{node.name}</text>
                   <text x={card.width - 13} y="23" textAnchor="end" className={node.peer ? 'topo-node-ratio mono' : 'topo-local-badge-text'}>{node.peer ? `${up}/${node.peer.links.length}` : '本机'}</text>
                   <text x="14" y="44" className={`topo-node-note${node.note ? ' has-note' : ''}`}
-                    clipPath={`url(#${canvasId}-${badge ? (node.peer ? 'peer-badge' : 'local-badge') : 'detail'})`}>
-                    {ellipsizeNote(node.note || (node.peer ? '未设备注' : '点击添加本机备注'), badge ? (node.peer ? 21 : 15) : 28)}
+                    clipPath={`url(#${canvasId}-${badge ? (compactBadge ? 'peer-badge' : 'local-badge') : 'detail'})`}>
+                    {ellipsizeNote(node.note || (node.peer ? '未设备注' : '点击添加本机备注'), badge ? (compactBadge ? 21 : 15) : 28)}
                   </text>
                   {badge && <g className="topo-exit-badge">
-                    <rect x={card.width - (node.peer ? 49 : 84)} y="30" width={node.peer ? 36 : 71} height="18" rx="2" />
-                    <text x={card.width - (node.peer ? 31 : 48.5)} y="43" textAnchor="middle" className="mono">{badge}</text>
+                    <rect x={card.width - (compactBadge ? 49 : 84)} y="30" width={compactBadge ? 36 : 71} height="18" rx="2" />
+                    <text x={card.width - (compactBadge ? 31 : 48.5)} y="43" textAnchor="middle" className="mono">{badge}</text>
                   </g>}
                   <text x="14" y="63" className="topo-node-sub mono" clipPath={`url(#${canvasId}-detail)`}>{[node.ip, ...node.tags.slice(0, 2).map(t => `#${t}`)].join(' · ')}</text>
                 </g>;
@@ -338,7 +347,7 @@ export function Topology({
           </g>
         </svg>
         {showMap && <TopologyMinimap positions={scene.positions} bounds={scene.bounds} camera={camera} size={size}
-          localName={localName} exitName={exitNode?.use_node}
+          localName={localName} exitName={endpoint}
           onCenter={point => setCamera({ ...camera, tx: center.x - (center.x + point.x * unit) * zoom, ty: center.y - (center.y + point.y * unit) * zoom })} />}
       </div>}
     </>

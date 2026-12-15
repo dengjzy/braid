@@ -1,0 +1,137 @@
+.egress-overview { padding: 14px 18px; }
+.egress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  container-type: inline-size;
+  scroll-margin-block: 78px 20px;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.egress-head, .egress-options, .egress-command, .egress-actions, .egress-service, .egress-address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.egress-head, .egress-command { justify-content: space-between; }
+.egress-current {
+  max-width: 100%;
+  color: var(--braid-muted);
+  font-size: 0.78rem;
+  font-weight: 530;
+}
+
+.egress-current[data-warning="true"] { color: var(--braid-warn); }
+.egress-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.egress-choices label {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: var(--braid-radius);
+  border: 1px solid var(--braid-line);
+  color: var(--braid-text);
+}
+
+.egress-choices label:hover { background: var(--braid-surface-subtle); }
+.egress-choices label:has(:disabled) { opacity: 0.55; cursor: not-allowed; }
+.egress-choices label:has(:checked) {
+  background: var(--braid-primary-strand-soft);
+  border-color: var(--braid-primary-strand);
+}
+
+.egress-choices label:has(:focus-visible) { outline: 2px solid var(--braid-backup); outline-offset: 2px; }
+.egress-choices input, .egress-lan input {
+  accent-color: var(--braid-primary-strand);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: inherit;
+  flex: none;
+}
+
+.egress-choices input { order: 1; margin-inline-start: auto; }
+.egress-choices svg {
+  width: 23px;
+  height: 23px;
+  stroke: var(--braid-muted);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.65;
+  fill: none;
+  flex: none;
+}
+
+.egress-choices :checked + svg { stroke: var(--braid-primary-strand); }
+.egress-choices strong { font-size: 0.88rem; font-weight: 600; }
+.egress-choices small { display: block; margin-top: 2px; font-size: 0.76rem; color: var(--braid-muted); }
+.egress-options { column-gap: 22px; }
+.egress-peer, .egress-lan { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.egress-peer select {
+  color: var(--braid-text);
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-line-strong);
+  border-radius: var(--braid-radius);
+  font: inherit;
+  padding: 4px 8px;
+  min-height: 32px;
+  width: min(14rem, 60cqi);
+  cursor: pointer;
+}
+
+.egress-peer select:disabled { cursor: not-allowed; }
+.egress-lan { cursor: pointer; }
+.egress-description, .egress-service, .egress-address span { color: var(--braid-muted); line-height: 1.6; }
+.egress-description span { color: var(--braid-warn); }
+.egress-service strong { color: var(--braid-text); }
+.egress-command {
+  background: var(--braid-surface-subtle);
+  border-radius: var(--braid-radius);
+  padding: 5px 6px 5px 12px;
+  font-size: 0.79rem;
+}
+
+.egress [data-slot="button"] { min-height: 30px; padding: 4px 10px; font-size: 0.8rem; }
+.egress-command [data-slot="button"], .egress-address [data-slot="button"] { color: var(--braid-backup); }
+.egress-actions { justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--braid-line); }
+.egress-actions > span { margin-right: auto; font-size: 0.78rem; }
+.egress .exit-warning { padding: 7px 10px; }
+.egress .exit-check { margin: 0; padding: 10px 0 0; }
+.egress .exit-check [data-slot="button"] { border: 1px solid var(--braid-line-strong); }
+
+@container (width < 760px) {
+  .egress-choices { gap: 6px; }
+  .egress-choices label { gap: 7px; padding: 10px; }
+  .egress-choices svg { display: none; }
+}
+
+@container (width < 540px) {
+  .egress-choices label { position: relative; flex-direction: column; gap: 5px; padding: 10px 2px 8px; }
+  .egress-choices svg { display: block; width: 21px; height: 21px; }
+  .egress-choices small { display: none; }
+  .egress-choices strong { font-size: 0.8rem; }
+  .egress-choices input { position: absolute; inset: 7px 6px auto auto; width: 11px; height: 11px; }
+  .egress [data-slot="button"], .egress-peer select { min-height: 36px; }
+  .egress-address { gap: 4px 8px; }
+  .egress-command { padding: 9px 10px 4px; }
+  .egress-command code { width: 100%; }
+  .egress-command [data-slot="button"] { margin-left: auto; }
+  .egress-head { column-gap: 5px; }
+}
+
+@media (width < 640px) {
+  .egress-overview { padding: 12px; }
+}
+
+.egress-actions .primary:disabled { background: var(--braid-surface-subtle); color: var(--braid-muted); border-color: var(--braid-line); }
+.exit-result[data-warning="true"] { color: var(--braid-warn); border-left: 3px solid currentColor; padding-left: 10px; }

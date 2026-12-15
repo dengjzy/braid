@@ -1,38 +1,194 @@
 # Braid
 
-Multi-underlay P2P overlay network in **Rust + Go**: combines Direct (LAN/IPv6), Tailscale, NetBird, EasyTier, VNT, and ZeroTier into a single unified IP (`10.173.0.0/16`) with L3 packet-level multipath routing, 2048-bit sliding-window deduplication, and seamless failover for SSH and ping.
+Braid gives each node one overlay IP and runs **one long-lived networking
+process per desktop node**. Direct, Tailscale, NetBird, EasyTier, VNT and
+ZeroTier are channels inside that process. Each can start, sleep and stop
+independently. Braid can duplicate selected packets over two paths, discard
+duplicates and switch paths when another route is usable. A process failure
+can affect every channel.
 
-## Architecture
+## Build the desktop release
 
-- **Design Spec**: [docs/DESIGN.md](docs/DESIGN.md)
-- **Sidecar & Wire Protocol Contract**: [docs/SIDECAR_PROTOCOL.md](docs/SIDECAR_PROTOCOL.md)
-
-## Repository Layout
-
-- `crates/braid-proto`: Shared Sidecar JSON-RPC schemas, loopback UDP IPC framing, Braid wire frames, replay window, IPv4/TCP MSS clamping & packet classifier
-- `crates/braid-core`: Rust daemon core (`braid0` TUN, Ed25519+X25519 handshake, ChaCha20-Poly1305 transport, adaptive link probing & scoring, Top-2 duplication, Direct driver, Sidecar supervisor, hosts sync)
-- `crates/braid-cli`: `braid` binary (daemon runner + CLI management commands)
-- `crates/braid-et` / `crates/braid-vnt` / `crates/braid-zt`: Independent Rust Sidecar packages (isolated `Cargo.lock` to avoid upstream dependency clashes)
-- `sidecars/braid-ts` / `sidecars/braid-nb`: Independent Go Sidecar modules (`tsnet` and NetBird `client/embed`)
-- `bundle/`: Component manifest and packaging scripts
-- `lab/`: Fault-injection and failover verification scripts
-
-## Running a node
+From this directory on x86-64 GNU/Linux, build the CLI with its linked engines
+or assemble a release directory for Linux or Windows x64.
 
 ```sh
-braid keygen --out identity.key            # prints the public key
-braid invite --config braid.yaml           # ticket another node consumes
-braid join <ticket> --config braid.yaml --ip 10.173.0.40 --name laptop
-sudo braid install --config braid.yaml     # systemd / launchd, starts at boot
-braid status                               # peer × channel matrix
+cargo build -p braid-cli --features embedded
+bundle/build.sh
+bundle/build.sh --target x86_64-pc-windows-gnu
 ```
 
-`braid up` serves a read-only panel on `127.0.0.1:7735`; `--no-ui` disables it and
-`--no-open` keeps it from opening a browser.
+The build needs Rust, Go with cgo, a C toolchain, GNU patch and `protoc`.
+Packaging also uses Bash, binutils and Python 3. The Windows build needs the
+Rust GNU target and MinGW-w64 POSIX. Both bundle commands honor
+`CARGO_TARGET_DIR` and write `dist/braid-<version>-<os>-amd64/`. The only
+executable is `bin/braid` or `bin/braid.exe`. Check its size and SHA-256
+against `manifest.lock`. Check glibc compatibility on the target Linux host.
+Windows system TUN needs Wintun. Live ZeroTier needs a target-matched
+`libzt.so` or `libzt.dll` with the [Braid shutdown patch](crates/braid-zt/scripts/joined-stop.patch)
+beside the executable. The loader rejects stock libzt because rapid restarts
+can crash the process. The bundle script does not supply these libraries or
+install a service.
+
+**Upgrading an existing node?** Keep the original configuration names and
+state. Verify the whole Braid release before removing old
+`drivers.<name>.sha256` pins. An enabled channel with such a pin is rejected.
+Old `binary` paths are unused. Install updates as `core` and plan for a
+restart that can briefly interrupt all channels.
+
+See [Single-process desktop guide](docs/SINGLE_PROCESS.md) for migration,
+platform limits and diagnostics. The older [design](docs/DESIGN.md) and
+[sidecar protocol](docs/SIDECAR_PROTOCOL.md) describe the original process
+layout. Source-only builds without `embedded` remain for development and
+baseline tests. There is no runtime switch or channel worker fallback.
+
+## Repository layout
+
+- `crates/braid-proto` defines the wire frames, shared driver models, replay window and packet classifier.
+- `crates/braid-core` owns the packet device, encryption, sessions, routing, channel lifecycle, local panel and exit policy.
+- `crates/braid-go` builds Tailscale and NetBird together in one Go archive.
+- `crates/braid-native` uses the EasyTier, VNT and ZeroTier libraries in `crates/braid-{et,vnt,zt}`.
+- `crates/braid-cli` provides the node runner and management commands in one executable.
+- `webui/` builds the HTML included in the executable. `bundle/` contains the release script and manifest template.
+
+## Connect two new nodes
+
+Use a separate, empty directory on each machine. The example assumes a Direct
+UDP address on the first host that the second host can reach. Substitute that
+address for `192.0.2.10` and use unused overlay IPs.
+
+On **nas**, save this minimal `braid.yaml` beside the identity file.
+
+```yaml
+node: nas
+overlay:
+  cidr: 10.173.0.0/16
+  ip: 10.173.0.10
+```
+
+```sh
+braid keygen --out identity.key
+braid doctor --config braid.yaml
+braid invite --config braid.yaml --endpoint 192.0.2.10:7733
+```
+
+On **laptop**, replace the quoted placeholder with the ticket from nas.
+The first join creates a configuration and key, then prints a reply ticket.
+
+```sh
+braid join '<ticket-from-nas>' --config braid.yaml --name laptop --ip 10.173.0.40
+braid doctor --config braid.yaml
+```
+
+Back on **nas**, import the reply to complete the exchange. Exchange tickets
+only with the intended peer. Keep both private key files local.
+
+```sh
+braid join '<reply-from-laptop>' --config braid.yaml
+```
+
+On each node, run `braid up --config braid.yaml` with permission to create
+the system TUN and manage the configured network settings.
+Restart a running node to load CLI edits. Importing a ticket again adds
+new Direct addresses and preserves existing addresses, other underlays,
+notes and tags. Remove obsolete endpoints in the management panel.
+
+## Check reachability and backup paths
+
+Run these commands on laptop with access to the running daemon's admin socket.
+
+```sh
+braid status
+braid components --json
+braid ping nas --count 3
+braid explain nas
+braid explain nas --json
+```
+
+- `braid doctor --config braid.yaml --json` checks settings, identity and enabled
+  channels offline. It returns 1 on failed checks and 0 for success or warnings.
+- `braid status --json` reports the process PID and, when available, resident
+  memory. `braid components --json` reports channel lifecycle, local counters
+  and errors. A running channel alone does not establish peer reachability.
+- `ping` measures individual paths and the fused probe. A sleeping path, missing
+  session, local send failure or missing route is excluded from the reply count.
+- `explain` predicts the next 96-byte IPv4 packet assuming it is classified as
+  small interactive traffic. The simulation sends nothing. It reports the
+  candidate backup, RTT difference, loss and per-peer egress limit. A transfer
+  to the same peer can suppress interactive duplication while probes still work.
+  Measure SSH separately if that is the workload you need to protect.
+
+The example enables Direct only. Configure another reachable path on both
+machines and check that two paths are online before testing failover. Two
+addresses can share an underlying network or process and fail together.
+
+`braid up` serves a local management panel at `127.0.0.1:7735`. It can change
+configuration and credentials. `--no-ui` disables the panel and `--no-open`
+keeps it from opening a browser. To keep notes and tags local while still
+discovering peers, set `mesh.sync_metadata` to `false` and restart the node.
+Previously shared copies remain on other machines.
+
+## Check which traffic uses an exit node
+
+The overview and network settings share one exit selector. Choose a mode
+and, where applicable, a peer. Selecting a peer on its card opens a preview.
+**Apply changes** sends the whole selection in one request. The current path
+stays visible while editing. Changes to the live selection discard the draft.
+
+- **本机出网 (local)** removes the Braid exit. Other VPNs and system proxies
+  keep their settings. Remove any Braid proxy address you entered in an app.
+- **指定应用 (application proxy)** leaves system routes and proxies alone.
+  Set the app's HTTP or SOCKS5 proxy to the *bound* address shown in the
+  panel. A busy port can cause this to differ from the configured address.
+- **全局 IPv4 (system IPv4)** changes IPv4 routing and leaves IPv6 alone.
+  This mode requires a system TUN device. The LAN setting and peer are
+  applied together. Other VPNs and more specific routes can take priority.
+
+Sharing your own node as an exit is controlled separately in network
+settings. Turn sharing off before choosing a remote exit. Of the two desktop
+targets, only Linux supports Braid's system IPv4 exit routes and exit
+sharing. Installing Wintun on Windows does not add exit routing.
+
+To start one proxy-aware program in application mode, run this on the
+machine running the Braid daemon.
+
+```sh
+braid via -- curl -I https://example.com
+```
+
+Use `braid via --admin-sock PATH -- PROGRAM [ARGS...]` for a custom admin
+socket. The launcher checks for an advertised exit, a live session, an
+active primary path and a bound loopback proxy before starting the program.
+It sets HTTP_PROXY and HTTPS_PROXY to the HTTP proxy and ALL_PROXY to
+SOCKS5 with remote DNS, including lowercase variants. It removes NO_PROXY
+and no_proxy for that process and its descendants. The parent shell keeps
+its environment. Apps that ignore proxy variables can bypass the proxy.
+This startup check does not test Internet reachability or enforce traffic
+routing for the lifetime of the process.
+
+The panel's manual proxy check opens HTTP CONNECT to `example.com:443` through
+that listener. It checks TCP reachability, without sending an HTTP request
+to the destination. Check the app's own settings, bypass rules and automatic
+proxy selection separately.
+
+In **system IPv4** mode, the manual check queries the OS route for `1.1.1.1`
+without sending traffic. The result concerns this destination only. It does
+not check DNS, public connectivity, IPv6, or rules specific to an application.
+
+Results are shared across the two panels. A failed probe, conflicting route
+or stale status hides the highlighted exit path. Changing the active session,
+primary link, or proxy address invalidates the old result. A working proxy
+and a different system proxy are reported separately.
+
+If the selected peer goes offline, the proxy stops accepting new tunnels to
+that peer. The selection and installed IPv4 routes stay in place until the
+peer returns or you disconnect. Disconnect explicitly to remove the Braid
+exit routes. Other VPNs and system proxy settings are left unchanged.
 
 ## Licensing
 
-MIT, see [LICENSE](LICENSE). The bundled channel engines keep their own licenses — one of
-them (EasyTier, LGPL-3.0) constrains binary redistribution. Read
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before shipping a bundle from
-`bundle/build.sh`.
+See [LICENSE](LICENSE) for Braid's code. Before redistributing a desktop
+binary, review [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), including
+the linked EasyTier code, Go SDK patches, WebUI and any native libraries you
+supply separately. The build script alone does not assemble a complete
+redistribution kit.

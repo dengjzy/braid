@@ -5,11 +5,12 @@
 
 use crate::config::{
     BraidConfig, DriverEdit, DriverKind, DriversConfig, EditError, ExitNodeConfig, ExitNodeEdit,
-    LazyConfig, MeshConfig, OverlayEdit, PeerEdit, RoutingEdit,
+    LazyConfig, MeshConfig, OverlayEdit, PeerEdit, RoutingEdit, UpdateConfig, UpdateConfigEdit,
 };
 use crate::engine::{ComponentStatus, EngineHandle};
 use crate::identity::Identity;
 use crate::ticket::{self, Ticket};
+use crate::update::{valid_sha256, ComponentKind};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+
+mod exit_check;
 
 const PAGE: &str = include_str!("webui_page.html");
 const MAX_REQUEST_BYTES: usize = 65_536;
@@ -54,8 +57,10 @@ impl WebUi {
                 base,
                 config_path,
             ))?),
+            mesh: config.mesh.clone(),
             hot_added_peers: std::sync::Mutex::new(std::collections::HashSet::new()),
             exit_node_edits: tokio::sync::Mutex::new(()),
+            update_edits: tokio::sync::Mutex::new(()),
             base: base.to_path_buf(),
             config_path: config_path.to_path_buf(),
             managed: std::env::var_os("INVOCATION_ID").is_some()
@@ -90,6 +95,7 @@ struct SettingsView {
     direct_endpoints: Vec<String>,
     overlay: OverlayView,
     mesh: MeshConfig,
+    update: UpdateConfig,
     exit_node: ExitNodeConfig,
     drivers: Vec<DriverView>,
     peers: Vec<PeerView>,
@@ -222,6 +228,7 @@ impl SettingsView {
                 split_dns: config.overlay.split_dns,
             },
             mesh: config.mesh.clone(),
+            update: config.update.clone(),
             exit_node: config.exit_node.clone(),
             drivers: views,
             peers: config
@@ -340,10 +347,14 @@ fn format_public_key(bytes: &[u8; 32]) -> String {
 struct Panel {
     /// Restart-sensitive portion of the configuration as it looked at startup.
     startup: Value,
+    /// The running engine keeps these settings until restart.
+    mesh: MeshConfig,
     /// Peers hot-added live into the engine without requiring a daemon restart.
     hot_added_peers: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Commit exit-node YAML and the corresponding engine command in the same order.
     exit_node_edits: tokio::sync::Mutex<()>,
+    /// Keep update configuration edits ordered on disk and in the engine.
+    update_edits: tokio::sync::Mutex<()>,
     base: PathBuf,
     config_path: PathBuf,
     managed: bool,
@@ -371,6 +382,7 @@ fn restart_fingerprint(view: &Value) -> Value {
         root.remove("tags");
         root.remove("meta_updated_ms");
         root.remove("exit_node");
+        root.remove("update");
         if let Some(peers) = root.get_mut("peers").and_then(Value::as_array_mut) {
             for peer in peers {
                 if let Some(obj) = peer.as_object_mut() {
@@ -576,14 +588,27 @@ async fn api(
         }
         ("GET", "/api/events") => events(engine, query).await,
         ("GET", "/api/config") => config_view(panel, engine).await,
+        ("GET", "/api/updates") => {
+            let mut updates = engine.updates_status().await?;
+            updates.managed = panel.managed;
+            Ok(serde_json::to_value(updates)?)
+        }
+        ("POST", "/api/updates/config") => update_config(panel, engine, body).await,
+        ("POST", "/api/updates/scan") => {
+            let mut updates = engine.scan_updates().await?;
+            updates.managed = panel.managed;
+            Ok(json!({ "ok": true, "updates": updates }))
+        }
+        ("POST", "/api/updates/apply") => apply_update(panel, engine, body).await,
         ("GET", "/api/invite") => invite(panel),
         ("POST", "/api/overlay") => overlay(panel, body),
         ("POST", "/api/credential") => credential(panel, body),
         ("POST", "/api/driver") => driver(panel, body),
         ("POST", "/api/routing") => routing(panel, body),
+        ("POST", "/api/exit-node/check") => exit_check::check(engine, body).await,
         ("POST", "/api/exit-node") => exit_node(panel, engine, body).await,
         ("POST", "/api/join") => join(panel, engine, body).await,
-        ("POST", "/api/ticket/preview") => preview(panel, body),
+        ("POST", "/api/ticket/preview") => preview(panel, engine, body).await,
         ("POST", "/api/ping") => ping(engine, body).await,
         ("POST", "/api/restart") => restart(panel, engine),
         (_, _) => {
@@ -612,7 +637,7 @@ async fn api(
 fn allowed_methods(path: &str) -> Option<&'static str> {
     Some(match path {
         "/" | "/index.html" | "/api/status" | "/api/components" | "/api/config" | "/api/invite"
-        | "/api/events" => "GET",
+        | "/api/events" | "/api/updates" => "GET",
         "/api/overlay"
         | "/api/credential"
         | "/api/join"
@@ -621,11 +646,67 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/api/driver"
         | "/api/routing"
         | "/api/exit-node"
+        | "/api/exit-node/check"
+        | "/api/updates/config"
+        | "/api/updates/scan"
+        | "/api/updates/apply"
         | "/api/ticket/preview" => "POST",
         _ if node_meta_name(path).is_some() => "PUT",
         _ if peer_name(path).is_some() => "DELETE, PUT",
         _ => return None,
     })
+}
+
+async fn update_config(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
+    let edit: UpdateConfigEdit = parse_body(body)?;
+    let _guard = panel.update_edits.lock().await;
+    let previous = BraidConfig::load(&panel.config_path)?.update;
+    let next = BraidConfig::apply_update_config_edit(&panel.config_path, &edit)?.update;
+    match engine.update_config(next).await {
+        Ok(mut updates) => {
+            updates.managed = panel.managed;
+            Ok(json!({ "ok": true, "restart_required": false, "updates": updates }))
+        }
+        Err(error) => {
+            BraidConfig::apply_update_config_edit(&panel.config_path, &previous.into())?;
+            Err(ApiError::internal(error))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyRequest {
+    component: ComponentKind,
+    sha256: Option<String>,
+}
+
+async fn apply_update(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
+    let request: ApplyRequest = parse_body(body)?;
+    if request
+        .sha256
+        .as_deref()
+        .is_some_and(|hash| !valid_sha256(hash))
+    {
+        return Err(ApiError::bad(
+            "sha256 must contain 64 lowercase hexadecimal digits",
+        ));
+    }
+    let mut result = engine
+        .apply_update(
+            request.component,
+            request.sha256,
+            Some(panel.config_path.clone()),
+            None,
+        )
+        .await
+        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    if request.component == ComponentKind::Core && panel.managed {
+        schedule_restart(engine);
+        result.restart_triggered = true;
+        result.restart_required = false;
+    }
+    Ok(serde_json::to_value(result)?)
 }
 
 fn node_meta_name(path: &str) -> Option<&str> {
@@ -783,13 +864,14 @@ async fn exit_node(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResu
     let edit: ExitNodeEdit = parse_body(body)?;
     let _guard = panel.exit_node_edits.lock().await;
     let current = BraidConfig::load(&panel.config_path)?;
-    edit.apply(&current)?;
-    if let Some(name) = &edit.use_node {
-        let status = engine.status().await?;
-        if status.peers.get(name).is_some_and(|peer| !peer.can_exit) {
-            return Err(ApiError::bad(format!(
-                "node {name} is not advertising exit node capability"
-            )));
+    let next = edit.apply(&current)?;
+    if let Some(name) = &next.use_node {
+        if next.mode == crate::config::ExitMode::Proxy && next.local_proxy_listen.is_none() {
+            return Err(ApiError::bad("proxy mode requires a local listener"));
+        }
+        if edit.use_node.is_some() || edit.mode.is_some() {
+            let status = engine.status().await?;
+            exit_check::available(&status, name)?;
         }
     }
     let updated = BraidConfig::apply_exit_node_edit(&panel.config_path, &edit)?;
@@ -808,6 +890,28 @@ struct TicketRequest {
     ticket: String,
 }
 
+async fn live_ticket_conflict(
+    panel: &Panel,
+    engine: &EngineHandle,
+    config: &BraidConfig,
+    incoming: &Ticket,
+) -> ApiResult<Option<String>> {
+    // Use the startup identity even if the operator replaced the key on disk.
+    let key =
+        crate::identity::parse_public_key(&incoming.public_key).map_err(ApiError::internal)?;
+    if panel.startup["public_key"] == format_public_key(key.as_bytes()) {
+        return Ok(Some("ticket uses this node's public key".into()));
+    }
+    let status = engine.status().await?;
+    let Some(peer) = status.peers.get(&incoming.node) else {
+        return Ok(None);
+    };
+    let live = peer.links.iter().map(|link| link.id.as_str());
+    Ok(ticket::check_capacity(config, incoming, live)
+        .err()
+        .map(|err| err.to_string()))
+}
+
 async fn join(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
     let request: TicketRequest = parse_body(body)?;
     let incoming =
@@ -816,6 +920,9 @@ async fn join(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Va
     ticket::validate_local(&config, &incoming).map_err(|error| ApiError::bad(error.to_string()))?;
     ticket::check_conflict(&config, &incoming)
         .map_err(|error| ApiError::conflict(error.to_string()))?;
+    if let Some(message) = live_ticket_conflict(panel, engine, &config, &incoming).await? {
+        return Err(ApiError::conflict(message));
+    }
     ticket::merge_peer(&panel.config_path, &incoming).map_err(ApiError::internal)?;
     let updated = BraidConfig::load(&panel.config_path)?;
     let peer_cfg = updated
@@ -832,7 +939,7 @@ async fn join(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Va
         "ok": true,
         "restart_required": false,
         "hot_applied": true,
-        "synced": updated.mesh.sync_peers,
+        "synced": panel.mesh.sync_peers,
         "peer": incoming.node,
     }))
 }
@@ -878,7 +985,7 @@ async fn update_node_meta(
     Ok(json!({
         "ok": true,
         "restart_required": false,
-        "synced": true,
+        "synced": panel.mesh.sync_metadata,
         "node": snapshot.node,
         "note": snapshot.note,
         "tags": snapshot.tags,
@@ -886,12 +993,15 @@ async fn update_node_meta(
     }))
 }
 
-fn preview(panel: &Panel, body: &[u8]) -> ApiResult<Value> {
+async fn preview(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Value> {
     let request: TicketRequest = parse_body(body)?;
     let incoming =
         Ticket::decode(&request.ticket).map_err(|error| ApiError::bad(error.to_string()))?;
     let config = BraidConfig::load(&panel.config_path)?;
-    let preview = ticket::preview(&config, &incoming);
+    let mut preview = ticket::preview(&config, &incoming);
+    if preview.conflict.is_none() {
+        preview.conflict = live_ticket_conflict(panel, engine, &config, &incoming).await?;
+    }
     Ok(json!({
         "ticket": incoming,
         "already_exists": preview.already_exists,
@@ -948,6 +1058,11 @@ fn restart(panel: &Panel, engine: &EngineHandle) -> ApiResult<Value> {
             "this node is not supervised; restart it yourself",
         ));
     }
+    schedule_restart(engine);
+    Ok(json!({ "ok": true }))
+}
+
+fn schedule_restart(engine: &EngineHandle) {
     let engine = engine.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -955,7 +1070,6 @@ fn restart(panel: &Panel, engine: &EngineHandle) -> ApiResult<Value> {
             tracing::warn!(%error, "engine shutdown for supervised restart failed");
         }
     });
-    Ok(json!({ "ok": true }))
 }
 
 fn parse_body<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -1035,6 +1149,27 @@ async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, St
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let target = parts.next().unwrap_or("/").to_string();
+    if method == "POST" && target.starts_with("/api/updates/") {
+        // A web page on another origin must not change the signing keys or install software.
+        let header = |name: &str| {
+            lines
+                .clone()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+        };
+        let host = header("Host").ok_or("missing Host on update request")?;
+        if !loopback_authority(host)
+            || header("Origin").is_some_and(|origin| {
+                let authority = origin
+                    .strip_prefix("http://")
+                    .or_else(|| origin.strip_prefix("https://"));
+                !authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+            })
+        {
+            return Err("update requests must originate on the local panel".into());
+        }
+    }
     let length = lines
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
@@ -1060,6 +1195,24 @@ async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, St
         target,
         body,
     })
+}
+
+// The panel's browser-visible port can differ when reached through a local SSH forward.
+fn loopback_authority(value: &str) -> bool {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let literal = value
+        .strip_prefix('[')
+        .and_then(|ip| ip.strip_suffix(']'))
+        .unwrap_or(value);
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    match value.split_once(':') {
+        Some((name, port)) => name.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok(),
+        None => value.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 fn json_reply<T: Serialize>(value: &T) -> Vec<u8> {

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "embedded")))]
 
 #[path = "common/packets.rs"]
 mod packets;
@@ -286,7 +286,7 @@ fn engine_options(root: &Path, node: &str) -> EngineOptions {
             .map(|driver| (driver, mock_sidecar_options(driver, root, node, bind_addr)))
             .collect(),
         config_path: None,
-        tun_name: None,
+        ..EngineOptions::default()
     }
 }
 

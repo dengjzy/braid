@@ -11,8 +11,9 @@ import type { Component, Config, PingResult, Pings } from './api';
 import { Icon } from './Icons';
 import type { IconName } from './Icons';
 import { NodeMetaDialog } from './NodeMetaDialog';
-import { Settings, SettingsDialogs } from './Settings';
+import { Settings, SettingsDialogs, UpgradeBadge } from './Settings';
 import type { SettingsDialog, SettingsTab } from './Settings';
+import { ExitCheckContext, useExitCheck } from './ExitHealth';
 import { useTelemetry } from './telemetry';
 import { SCHEMES, useScheme } from './theme';
 import type { Scheme } from './theme';
@@ -45,7 +46,9 @@ function parseRouteFromHash(): { view: View; linksMode?: LinksSubView; settingsT
 export function App() {
   const initial = parseRouteFromHash();
   const { status, config, components, histories, sampledAt, statusError, configError, componentError,
-    refresh, editExitNode, exitNodeBusy } = useTelemetry();
+    updates, updatesError, onUpdatesChange, refresh, editExitNode, exitNodeBusy } = useTelemetry();
+  const exitCheck = useExitCheck(status, exitNodeBusy, Boolean(statusError));
+  const upgradeCount = updates?.components.filter(c => c.available?.is_upgrade).length ?? 0;
   const [view, setView] = useState<View>(initial.view);
   const [linksMode, setLinksMode] = useState<LinksSubView>(initial.linksMode ?? 'matrix');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(initial.settingsTab ?? 'overlay');
@@ -124,6 +127,7 @@ export function App() {
   }
 
   async function ping(peer: string, count = 3) {
+    setSelectedPeer(peer);
     if (pendingPings.current.has(peer)) return;
     const request = new AbortController();
     pendingPings.current.set(peer, request);
@@ -132,7 +136,6 @@ export function App() {
       const result = await post<PingResult>('/api/ping', { peer, count }, { signal: request.signal });
       if (request.signal.aborted) return;
       setPings((previous) => ({ ...previous, [peer]: { result } }));
-      toaster.success(`${peer} 测速完成`);
     } catch (error) {
       if (request.signal.aborted) return;
       const message = errorMessage(error);
@@ -153,7 +156,7 @@ export function App() {
   const liveLabel = statusError
     ? `连接中断 · ${statusError}`
     : sampledAt
-      ? `本机在线 · 同步于 ${new Date(sampledAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+      ? `本机服务已响应 · 同步于 ${new Date(sampledAt).toLocaleTimeString('zh-CN', { hour12: false })}`
       : '正在连接本机服务';
 
   const activeMeta = metaTarget ? (() => {
@@ -173,7 +176,7 @@ export function App() {
   })() : null;
 
   return (
-    <>
+    <ExitCheckContext value={exitCheck}>
       <Tabs
         aria-label="Braid 视图"
         className="app-shell"
@@ -216,8 +219,9 @@ export function App() {
             <nav aria-label="主导航" className="top-nav">
               <TabsList aria-label="Braid 视图" className="main-tabs">
                 {(Object.keys(VIEWS) as View[]).map((value) => (
-                  <TabsTab key={value} value={value} aria-label={VIEWS[value]}>
-                    {VIEWS[value]}
+                  <TabsTab key={value} value={value} aria-label={VIEWS[value]}
+                    aria-description={value === 'settings' && upgradeCount > 0 ? `${upgradeCount} 个组件可更新` : undefined}>
+                    {VIEWS[value]}{value === 'settings' && <UpgradeBadge count={upgradeCount} />}
                   </TabsTab>
                 ))}
               </TabsList>
@@ -232,7 +236,7 @@ export function App() {
                 onEvents={openEvents}
                 onPeer={setSelectedPeer}
                 onMeta={openMeta}
-                onPing={(peer) => { navigate('overview'); void ping(peer); }}
+                onPing={(peer) => void ping(peer)}
                 onInvite={() => openDialog({ kind: 'ticket' })}
                 onTheme={changeScheme}
               />
@@ -320,6 +324,10 @@ export function App() {
                 exitNodeBusy={exitNodeBusy}
                 components={components}
                 refresh={refresh}
+                updates={updates}
+                updatesError={updatesError}
+                upgradeCount={upgradeCount}
+                onUpdatesChange={onUpdatesChange}
                 toaster={toaster}
                 tab={settingsTab}
                 onTabChange={(tab) => { setSettingsTab(tab); setRoutingPeer(null); }}
@@ -373,7 +381,7 @@ export function App() {
           </Toast>
         )}
       </ToastRegion>
-    </>
+    </ExitCheckContext>
   );
 }
 
@@ -487,7 +495,7 @@ function CommandPalette({ localName, peers, livePeers, onView, onEvents, onPeer,
         ...peers.flatMap<CommandChoice>((peer) => [
           { value: `peer:${peer}`, label: `查看 ${peer} 详情`, icon: 'peer', run: () => onPeer(peer) },
           { value: `meta:${peer}`, label: `编辑 ${peer} 备注与标签`, icon: 'settings', run: () => onMeta(peer) },
-          ...(livePeers.includes(peer) ? [{ value: `ping:${peer}`, label: `测速 ${peer}`, icon: 'pulse' as const, run: () => onPing(peer) }] : []),
+          ...(livePeers.includes(peer) ? [{ value: `ping:${peer}`, label: `测 ${peer} 全部链路`, icon: 'pulse' as const, run: () => onPing(peer) }] : []),
         ]),
       ],
     },

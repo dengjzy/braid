@@ -12,7 +12,7 @@ function makeNodes(count: number): TopologyNode[] {
     const ip = `10.0.0.${index + 2}`;
     return {
       name, ip, tags: [['Lab'], ['Home'], []][index % 3], visible: true,
-      peer: { ip, can_exit: index === 0, links: [
+      peer: { ip, session_ids: [15, 17], can_exit: index === 0, links: [
         { id: 'direct/a', state: 'up', primary: true, rtt_ms: 4 },
         { id: 'tailscale/b', state: 'up', backup: true, rtt_ms: 8 },
         { id: 'netbird/c', state: 'up', rtt_ms: 12 },
@@ -139,13 +139,13 @@ it('persists remote and local drags, while clicks within the five-pixel threshol
 it('clusters large meshes by primary tag and keeps every peer accessible', () => {
   mountCanvas(24, { focusedNode: 'node-1', exitNode: {
     advertise: false, mode: 'proxy', use_node: 'node-0', allow_lan: true,
-    exit_proxy_port: 7736, os_route_active: false, proxy_active: true,
+    exit_proxy_port: 7736, os_route_active: false, proxy_active: true, local_proxy_bound: '127.0.0.1:8123',
   } });
   expect(minimap()).toBeInTheDocument();
   const labels = Array.from(document.querySelectorAll('.topo-cluster text'), el => el.textContent);
   expect(labels.sort()).toEqual(['#Home', '#Lab', '#未分组'].sort());
   expect(screen.getAllByRole('button', { name: /^聚焦节点 node-/ })).toHaveLength(24);
-  expect(screen.getByText('Internet / 出口')).toBeInTheDocument();
+  expect(screen.getByText('应用代理')).toBeInTheDocument();
   expect(minimap()!.querySelectorAll('circle')).toHaveLength(25);
   expect(minimap()!.querySelector('.topo-mini-exit')).toBeInTheDocument();
   expect(document.querySelectorAll('.topo-strand-group .strand-primary')).toHaveLength(24);
@@ -162,7 +162,7 @@ it('renders four peers in the stacked view and marks a local exit', () => {
     os_route_active: true, proxy_active: false,
   } });
   expect(document.querySelector('.topo-cluster')).toBeNull();
-  expect(button('编辑本机 local 备注与标签')).toHaveTextContent('EXIT 出口中');
+  expect(button('编辑本机 local 备注与标签')).toHaveTextContent('提供出口');
   expect(button('聚焦节点 node-0')).toHaveTextContent('EXIT');
 });
 

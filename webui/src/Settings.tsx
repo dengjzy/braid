@@ -6,13 +6,12 @@ import { Button } from '@ui-sdk/react/button';
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/react/dialog';
 import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field';
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/react/password-input';
-import { Select, SelectContent, SelectTrigger, SelectValue } from '@ui-sdk/react/select';
 import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from '@ui-sdk/react/segmented-control';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip';
 import { agent, getAuditLog, getWebMcpStatus, subscribeAuditLog, subscribeWebMcpStatus } from './agent';
-import { copyText, DRIVERS, errorMessage, LABELS, localProxyAddress, post } from './api';
-import type { Component, Config, Driver, DriverName, ExitMode, ExitNodeEdit, Status } from './api';
+import { componentStatus, copyText, DRIVERS, errorMessage, isEmbedded, LABELS, post } from './api';
+import type { ChannelStats, Component, Config, Driver, DriverName, ExitNodeEdit, Status, UpdatesStatus } from './api';
 import { SCHEMES } from './theme';
 import type { Scheme } from './theme';
 import {
@@ -20,6 +19,8 @@ import {
   ToggleField, useDraft, useSave,
 } from './settings-form';
 import type { SettingsServices } from './settings-form';
+import { ExitPanel } from './ExitPanel';
+import { UpdatePanel } from './UpdatePanel';
 
 export { SettingsDialogs } from './SettingsDialogs';
 export type { SettingsDialog } from './SettingsDialogs';
@@ -29,9 +30,14 @@ const sections = {
   drivers: '通道',
   peers: '节点管理',
   routing: '路由',
+  updates: '组件更新',
   system: '系统与 Agent',
 };
 export type SettingsTab = keyof typeof sections;
+
+export function UpgradeBadge({ count }: { count: number }) {
+  return count > 0 ? <span className="nav-badge mono" aria-label={`${count} 个组件可更新`}>{count}</span> : null;
+}
 
 type SettingsProps = SettingsServices & {
   config: Config | null;
@@ -39,6 +45,10 @@ type SettingsProps = SettingsServices & {
   onEditExitNode: (edit: ExitNodeEdit) => Promise<void>;
   exitNodeBusy: boolean;
   components?: Component[];
+  updates: UpdatesStatus | null | undefined;
+  updatesError: string | null;
+  upgradeCount: number;
+  onUpdatesChange: (updates: UpdatesStatus) => void;
   tab: SettingsTab;
   onTabChange: (tab: SettingsTab) => void;
   openDrivers?: string[];
@@ -54,13 +64,15 @@ type SettingsProps = SettingsServices & {
 };
 
 export function Settings({
-  config, status, onEditExitNode, exitNodeBusy, components = [], tab, onTabChange, openDrivers, onOpenDriversChange,
+  config, status, onEditExitNode, exitNodeBusy, components = [], updates, updatesError, upgradeCount, onUpdatesChange,
+  tab, onTabChange, openDrivers, onOpenDriversChange,
   scheme, onSchemeChange, onInvite, onEditPeer, onRemovePeer, onEditMeta,
   onRestart, routingPeer, refresh, toaster,
 }: SettingsProps) {
   const [localOpenDrivers, setLocalOpenDrivers] = useState<string[]>([]);
   const expandedDrivers = openDrivers ?? localOpenDrivers;
   const setExpandedDrivers = onOpenDriversChange ?? setLocalOpenDrivers;
+  const embedded = isEmbedded(status, components, updates);
 
   return (
     <Tabs
@@ -73,9 +85,14 @@ export function Settings({
     >
       <aside className="settings-rail">
         <TabsList aria-label="设置分类" className="settings-tabs">
-          {Object.entries(sections).map(([value, label]) => <TabsTab key={value} value={value}>{label}</TabsTab>)}
+          {Object.entries(sections).map(([value, label]) => (
+            <TabsTab key={value} value={value} aria-label={label}
+              aria-description={value === 'updates' && upgradeCount > 0 ? `${upgradeCount} 个组件可更新` : undefined}>
+              {label}{value === 'updates' && <UpgradeBadge count={upgradeCount} />}
+            </TabsTab>
+          ))}
         </TabsList>
-        <p className="settings-rail-note">本机地址与通道设置在重启后生效。出口设置立即生效，备注与标签实时加密同步。</p>
+        <p className="settings-rail-note">本机网络、通道和路由设置在重启后生效。出口设置立即生效。</p>
       </aside>
       <div className="settings-content">
         {config ? (
@@ -87,7 +104,9 @@ export function Settings({
               </div>
             </TabsPanel>
             <TabsPanel value="drivers" keepMounted className="settings-tab-panel">
+              {embedded && <ProcessSummary status={status} />}
               <DriversForm
+                embedded={embedded}
                 config={config}
                 components={components}
                 openDrivers={expandedDrivers}
@@ -101,6 +120,14 @@ export function Settings({
             </TabsPanel>
             <TabsPanel value="routing" keepMounted className="settings-tab-panel">
               <RoutingForm config={config} refresh={refresh} toaster={toaster} highlight={tab === 'routing' ? routingPeer : null} />
+            </TabsPanel>
+            <TabsPanel value="updates" keepMounted className="settings-tab-panel">
+              {updatesError && <FormError>无法读取组件更新：{updatesError}</FormError>}
+              {updates
+                ? <UpdatePanel updates={updates} onUpdatesChange={onUpdatesChange} refresh={refresh} toaster={toaster} />
+                : !updatesError && <p className="surface empty" role="status">
+                    {updates === null ? '此版本的本机服务不支持组件更新。' : '正在读取组件更新…'}
+                  </p>}
             </TabsPanel>
             <TabsPanel value="system" keepMounted className="settings-tab-panel">
               <SystemForm config={config} scheme={scheme} onSchemeChange={onSchemeChange} onRestart={onRestart} toaster={toaster} active={tab === 'system'} />
@@ -124,69 +151,22 @@ function ExitNodeSettings({ config, status, onEditExitNode, exitNodeBusy, toaste
   const exit = live ?? config.exit_node;
   if (!exit) return null;
 
-  const busy = exitNodeBusy || save.pending;
+  const busy = !live || exitNodeBusy || save.pending;
   const selected = exit.use_node ?? '';
-  const peers = Object.entries(status?.peers ?? {}).filter(([, peer]) => peer.can_exit).map(([name]) => name).sort();
-  const options = [{ value: '', label: '不使用' }, ...peers.map((name) => ({ value: name, label: name }))];
-  if (selected && !peers.includes(selected)) options.push({ value: selected, label: `${selected}（已配置）` });
-  const address = localProxyAddress(exit);
-  const selectConfirm = '更改本机使用的出口节点并立即生效？';
-  const modeConfirm = '切换出口模式并立即生效？';
-  const apply = (edit: ExitNodeEdit) => void save.run(() => onEditExitNode(edit));
-
   return (
     <section className="settings-panel surface settings-exit" aria-label="出口节点设置" aria-busy={busy}>
-      <header className="settings-toolbar">
-        <h4>出口节点（Exit Node）</h4>
-        <span className="muted" role="status">{busy ? '正在应用…' : '立即生效'}</span>
-      </header>
+      {live && status
+        ? <ExitPanel exit={live} peers={status.peers} busy={busy} onEdit={onEditExitNode} toaster={toaster} />
+        : <span className="muted">等待读取出网方式…</span>}
       <ToggleField
         name="advertise" label="开放本机作为出口节点" checked={exit.advertise}
-        disabled={busy || Boolean(selected)} onChange={(advertise) => apply({ advertise })}
-        description={selected ? '使用远程出口时不可同时开放本机出口，防止路由环路' : undefined}
+        disabled={busy || Boolean(selected)} onChange={(advertise) => void save.run(() => onEditExitNode({ advertise }))}
+        description={selected ? '使用远程出口时不可同时开放本机出口，防止路由环路'
+          : live?.advertise && live.proxy_active ? '其他节点可使用出口代理 ' + config.overlay.ip + ':' + live.exit_proxy_port
+          : '允许其他节点通过本机出网，将配置 IPv4 转发与出口代理。'}
         confirm={exit.advertise ? '关闭本机出口节点？' : '开放本机作为出口节点？'}
       />
-      <Field name="use_node" className="exit-setting-row" disabled={busy || exit.advertise}>
-        <div>
-          <FieldLabel>出口节点</FieldLabel>
-          {exit.advertise && <FieldDescription>本机正开放为出口，请先关闭</FieldDescription>}
-        </div>
-        <Select items={options} value={selected} onValueChange={(value) => {
-          if (value !== null && value !== selected) apply(value ? { use_node: value } : { clear_use_node: true });
-        }}>
-          <SelectTrigger aria-label="出口节点" title={selected || undefined} data-agent-confirm={selectConfirm}><SelectValue /></SelectTrigger>
-          <SelectContent data-agent-confirm={selectConfirm} />
-        </Select>
-      </Field>
-      <div className="exit-setting-row">
-        <div>
-          <span className="exit-setting-label">出口模式</span>
-          <p className="muted">代理模式不改系统路由，适合与 Clash/Surge 共存</p>
-        </div>
-        <SegmentedControl<ExitMode> aria-label="出口模式" data-agent-confirm={modeConfirm} value={exit.mode} disabled={busy}
-          onValueChange={(mode) => { if (mode && mode !== exit.mode) apply({ mode }); }}>
-          <SegmentedControlIndicator />
-          <SegmentedControlItem value="tun" data-agent-confirm={modeConfirm}>L3 全局</SegmentedControlItem>
-          <SegmentedControlItem value="proxy" data-agent-confirm={modeConfirm}>仅本地代理</SegmentedControlItem>
-        </SegmentedControl>
-      </div>
-      {exit.mode === 'tun' && <ToggleField
-        name="allow_lan" label="允许局域网直连" checked={exit.allow_lan} disabled={busy}
-        confirm="更改局域网直连设置并立即生效？" onChange={(allow_lan) => apply({ allow_lan })}
-      />}
-      <div className="exit-setting-row">
-        <span className="exit-setting-label">本地代理地址</span>
-        <div className="actions exit-proxy-readout">
-          <code>{address ?? '未配置'}</code>
-          <span className={`tag ${live?.proxy_active ? 'ok' : 'neutral'}`}>{live ? (live.proxy_active ? '运行中' : '未启动') : '待读取'}</span>
-          {address && <Button data-variant="ghost" aria-label="复制本地代理地址" onClick={() => copySetting(address, '本地代理地址', toaster)}>复制</Button>}
-        </div>
-      </div>
-      {(save.error || live?.os_route_error || live?.proxy_error) && <div className="exit-errors">
-        <FormError>{save.error}</FormError>
-        <FormError>{live?.os_route_error && `系统路由：${live.os_route_error}`}</FormError>
-        <FormError>{live?.proxy_error && `本地代理：${live.proxy_error}`}</FormError>
-      </div>}
+      <FormError>{save.error}</FormError>
     </section>
   );
 }
@@ -285,9 +265,9 @@ function OverlayForm({ config, refresh, toaster, onEditMeta }: ConfigProps & { o
           <TextField name="cidr" label="网段" value={value.cidr} onChange={(next) => update('cidr', next)} onBlur={() => blur('cidr')} error={errors.cidr} description="虚拟内网 IP 范围。" required />
           <TextField name="ip" label="本机 IP" value={value.ip} onChange={(next) => update('ip', next)} onBlur={() => blur('ip')} error={errors.ip} required />
           <NumericField name="mtu" label="MTU" value={value.mtu} min={576} max={1500} onChange={(next) => update('mtu', next)} onBlur={() => blur('mtu')} error={errors.mtu} />
-          <ToggleField name="hosts_sync" label="同步 /etc/hosts" checked={value.hosts_sync} onChange={(next) => update('hosts_sync', next)} description="写入本机与各节点主机名映射。" />
-          <ToggleField name="split_dns" label="Split DNS" checked={value.split_dns} onChange={(next) => update('split_dns', next)} description="为内网域名启用分流解析。" />
-          <ToggleField name="sync_metadata" label="加密同步备注与标签" checked={value.sync_metadata} onChange={(next) => update('sync_metadata', next)} description="无中心服务器，修改后通过加密通道同步全网。" />
+          <ToggleField name="hosts_sync" label="同步系统 hosts 文件" checked={value.hosts_sync} onChange={(next) => update('hosts_sync', next)} description="写入本机与各节点主机名映射。" />
+          <ToggleField name="split_dns" label="Split DNS" checked={value.split_dns} disabled onChange={() => {}} description="此版本暂未实现分流解析，可使用 hosts 文件映射节点名称。" />
+          <ToggleField name="sync_metadata" label="加密同步备注与标签" checked={value.sync_metadata} onChange={(next) => update('sync_metadata', next)} description="开启后与可信节点交换备注和标签。关闭并重启后，本机停止收发，其他节点已保存的内容会保留。" />
           <ToggleField name="sync_peers" label="加密自动同步新节点" checked={value.sync_peers} onChange={(next) => update('sync_peers', next)} description="可信节点接入新机器时自动热同步，无需逐台换码。" />
         </fieldset>
         <FormActions label="保存网络设置" confirm="修改本机网络或同步配置并写入 braid.yaml（重启后生效）" pending={save.pending} error={save.error} />
@@ -309,7 +289,24 @@ function expiryStatusOf(value?: string | null) {
   return { label: date.toLocaleDateString('zh-CN'), tone, iso: value };
 }
 
-function DriversForm({ config, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
+function ProcessSummary({ status }: { status: Status | null }) {
+  const rss = status?.rss_bytes;
+  return (
+    <section className="process-summary" aria-label="Braid 网络进程">
+      <div className="settings-toolbar">
+        <h4>Braid 网络进程</h4>
+        <dl className="process-metrics">
+          {status?.pid != null && <div><dt>PID</dt><dd className="mono">{status.pid}</dd></div>}
+          {rss != null && <div><dt>常驻内存</dt><dd className="mono">{(rss / 1024 ** 2).toFixed(1)} MiB</dd></div>}
+        </dl>
+      </div>
+      <p className="muted">所有通道共用一个进程，可独立启停。修改通道配置后需重启 Braid。节点连接情况请查看「链路」。</p>
+    </section>
+  );
+}
+
+function DriversForm({ embedded, config, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
+  embedded: boolean;
   components: Component[];
   openDrivers: string[];
   onOpenDriversChange: (next: string[]) => void;
@@ -329,15 +326,11 @@ function DriversForm({ config, components, openDrivers, onOpenDriversChange, ref
         const live = byDriver.get(driver);
         const sidecar = live?.sidecar;
         const isDirect = driver === 'direct';
-        const running = isDirect ? Boolean(live) : sidecar?.pid != null;
-        const enabled = Boolean(saved?.enabled);
+        const { label: state, tone } = componentStatus(live, saved?.enabled);
         const label = LABELS[driver];
         const summary = isDirect
-          ? (live?.direct_addr ?? saved?.listen ?? '[::]:7733')
-          : running
-            ? [sidecar?.start?.self_underlay_ip, sidecar?.pid != null ? `PID ${sidecar.pid}` : null].filter(Boolean).join(' · ')
-            : enabled ? '启动中' : '未开启';
-        const tone = sidecar?.last_error ? 'bad' : running ? 'ok' : enabled ? 'warn' : 'neutral';
+          ? (live?.direct_addr ?? (embedded ? null : saved?.listen ?? '[::]:7733'))
+          : [sidecar?.start?.self_underlay_ip, !embedded && sidecar?.pid != null ? `PID ${sidecar.pid}` : null].filter(Boolean).join(' · ');
 
         return (
           <AccordionItem key={driver} value={driver} className="driver-accordion-item">
@@ -346,13 +339,12 @@ function DriversForm({ config, components, openDrivers, onOpenDriversChange, ref
                 <span className={`dot ${tone}`} aria-hidden="true" />
                 <span className="driver-row-title mono">{label}</span>
                 <span className="driver-row-meta mono muted">{summary}</span>
-                <span className={`tag ${running ? 'ok' : enabled ? 'warn' : 'neutral'}`}>
-                  {running ? '运行中' : enabled ? '已开启' : '未开启'}
-                </span>
+                <span className={`tag ${tone}`}>{state}</span>
               </AccordionTrigger>
             </AccordionHeader>
             <AccordionPanel className="driver-accordion-panel">
               <DriverDetail
+                embedded={embedded}
                 driver={driver}
                 config={saved}
                 live={live}
@@ -367,7 +359,36 @@ function DriversForm({ config, components, openDrivers, onOpenDriversChange, ref
   );
 }
 
-function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServices & {
+function ChannelCounters({ label, stats }: { label: string; stats: ChannelStats }) {
+  const rows = [
+    ['数据包', stats.tx_packets, stats.rx_packets],
+    ['字节', stats.tx_bytes, stats.rx_bytes],
+    ['队列占用', `${stats.tx_queue} / ${stats.queue_capacity}`, `${stats.rx_queue} / ${stats.queue_capacity}`],
+    ['本机丢弃', stats.tx_dropped, stats.rx_dropped],
+    ['收发错误', stats.tx_errors, stats.rx_errors],
+  ] as const;
+  return (
+    <details className="channel-counters">
+      <summary>{label} 本机收发统计</summary>
+      <table className="data-table" aria-label={`${label} 本机收发统计`}>
+        <thead><tr><th scope="col">指标</th><th scope="col">发送</th><th scope="col">接收</th></tr></thead>
+        <tbody>
+          {rows.map(([name, tx, rx]) => (
+            <tr key={name}>
+              <th scope="row">{name}</th>
+              <td className="mono">{tx.toLocaleString('zh-CN')}</td>
+              <td className="mono">{rx.toLocaleString('zh-CN')}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="muted">自 Braid 启动以来，累计有 {stats.tx_enqueued} 个包进入发送队列，状态查询失败 {stats.poll_errors} 次。发送量按本机写入统计，无法据此确认对端已收到。</p>
+    </details>
+  );
+}
+
+function DriverDetail({ embedded, driver, config, live, refresh, toaster }: SettingsServices & {
+  embedded: boolean;
   driver: DriverName;
   config?: Driver;
   live?: Component;
@@ -378,7 +399,10 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
   const sidecar = live?.sidecar;
   const isDirect = driver === 'direct';
   const expiry = expiryStatusOf(sidecar?.key_expiry ?? config?.credentials?.find((c) => c.expiry)?.expiry);
-  const sha = sidecar?.sha256;
+  const sha = embedded ? null : sidecar?.sha256;
+  const residency = live?.residency ?? live?.pinned_by;
+  const boundPort = sidecar?.start?.listen_port;
+  const lastError = live?.last_error ?? sidecar?.last_error;
 
   const draft = useDraft({
     enabled: Boolean(config?.enabled),
@@ -443,15 +467,28 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
 
   return (
     <div className="driver-detail-body">
-      {sidecar?.last_error && <p className="ops-error ops-component-error" role="alert">{sidecar.last_error}</p>}
+      {(live?.restart_required || lastError) && (
+        <div className="ops-error ops-component-error" role="alert">
+          {live?.restart_required && <p>无法确认通道已停止。请重启 Braid 后再使用此通道，期间所有通道的连接都可能中断。</p>}
+          {lastError && <p>{lastError}</p>}
+        </div>
+      )}
 
-      {(live || config?.binary) && (
+      {(live || expiry) && (
         <dl className="driver-runtime-meta">
-          {!isDirect && <div><dt>PID</dt><dd className="mono">{sidecar?.pid ?? '—'}</dd></div>}
+          {!embedded && sidecar?.pid != null && <div><dt>PID</dt><dd className="mono">{sidecar.pid}</dd></div>}
+          {!!residency?.length && <div><dt>常驻原因</dt><dd className="mono">{residency.join(' · ')}</dd></div>}
+          {live?.direct_addr && <div><dt>监听地址</dt><dd className="mono">{live.direct_addr}</dd></div>}
           {sidecar?.start?.self_underlay_ip && <div><dt>通道 IP</dt><dd className="mono">{sidecar.start.self_underlay_ip}</dd></div>}
-          {!isDirect && <div><dt>重启</dt><dd className="mono">{sidecar?.restart_count ?? 0}</dd></div>}
+          {boundPort != null && boundPort > 0 && <div><dt>实际监听端口</dt><dd className="mono">{boundPort}</dd></div>}
+          {!!live?.generation && <div><dt>实例序号</dt><dd className="mono">{live.generation}</dd></div>}
+          {!isDirect && live?.state === 'running' && live.peer_count != null && (
+            <div><dt>通道报告的在线节点</dt><dd className="mono">{live.peer_count}</dd></div>
+          )}
+          {sidecar?.restart_count != null && <div><dt>通道重启次数</dt><dd className="mono">{sidecar.restart_count}</dd></div>}
+          {sidecar?.restart_delay_ms != null && <div><dt>重试间隔</dt><dd className="mono">{sidecar.restart_delay_ms} ms</dd></div>}
           {expiry && <div><dt>密钥到期</dt><dd><time className={`mono ops-expiry ${expiry.tone}`} dateTime={expiry.iso}>{expiry.label}</time></dd></div>}
-          <div><dt>程序</dt><dd className="mono">{isDirect ? '内置' : live?.binary ?? config?.binary ?? '—'}</dd></div>
+          {!embedded && live && <div><dt>程序</dt><dd className="mono">{isDirect ? '内置' : live.binary ?? config?.binary ?? '—'}</dd></div>}
           {sha && (
             <div>
               <dt>SHA-256</dt>
@@ -467,6 +504,7 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
           )}
         </dl>
       )}
+      {live?.stats && <ChannelCounters label={label} stats={live.stats} />}
 
       <form noValidate onSubmit={(event) => submit(event, saveDriver)}>
         <fieldset className="settings-fields" disabled={save.pending}>
@@ -597,8 +635,8 @@ function PeersForm({ peers, onInvite, onEditPeer, onEditMeta, onRemovePeer }: Pi
 
 const routingFields = [
   { name: 'hysteresis', label: '切换迟滞', max: 1, step: 0.05, description: '新线路需达到的延迟/评分改善比例。' },
-  { name: 'dup_small_bytes', label: '小包双发阈值（字节）', description: '设为 0 可关闭小包双发。' },
-  { name: 'dup_rate_limit_bytes_per_second', label: '双发限速（字节 / 秒）' },
+  { name: 'dup_small_bytes', label: '小包双发阈值（字节）', description: '按载荷长度判断交互小包。设为 0 后，有数据的交互包不再按小包双发。' },
+  { name: 'dup_rate_limit_bytes_per_second', label: '双发限速（字节 / 秒）', description: '近 1 秒发往同一节点的总量达到此值时，交互小包仅走主路。大文件传输也计入总量。' },
   { name: 'dup_max_rtt_diff_ms', label: '双发最大延迟差（ms）' },
 ] as const;
 
@@ -671,8 +709,8 @@ function RoutingForm({ config, refresh, toaster, highlight }: ConfigProps & { hi
           ))}
         </fieldset>
         <fieldset className="settings-preferences settings-stack" disabled={save.pending}>
-          <legend>按节点指定通道顺序</legend>
-          <p className="muted">逗号分隔，留空则按实时延迟自动选线。可选：{DRIVERS.map((driver) => <code key={driver}>{driver}</code>)}</p>
+          <legend>通道同分时的优先顺序</legend>
+          <p className="muted">优先选择评分更低的链路。评分相同时，按填写顺序选择通道。用逗号分隔，留空表示无偏好。可选通道有 {DRIVERS.map((driver) => <code key={driver}>{driver}</code>)}</p>
           {names.length ? names.map((name) => (
             <div key={name} ref={highlight === name ? target : undefined} className={highlight === name ? 'settings-highlight' : undefined}>
               <TextField
@@ -722,10 +760,10 @@ function SystemForm({ config, scheme, onSchemeChange, onRestart, toaster, active
         <div className="setting-row">
           <div>
             <h4>后台服务</h4>
-            <p className="muted">{config.managed ? 'systemd 运行中，重启会在 1 秒内恢复。' : '当前由终端前台运行，请在终端重启。'}</p>
+            <p className="muted">{config.managed ? '系统托管服务会在重启后重新加载配置，期间隧道连接会中断。' : '当前由终端前台运行，请在终端重启。'}</p>
           </div>
           <div className="actions">
-            <span className={`tag ${config.managed ? 'ok' : 'neutral'}`}>{config.managed ? 'systemd 运行中' : '前台运行'}</span>
+            <span className={`tag ${config.managed ? 'ok' : 'neutral'}`}>{config.managed ? '系统托管' : '前台运行'}</span>
             {config.managed && <Button onClick={onRestart}>重启服务</Button>}
           </div>
         </div>

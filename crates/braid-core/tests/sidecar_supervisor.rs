@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "embedded")))]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -172,7 +172,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         // Darwin's Unix socket paths are limited to 104 bytes.
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tempfile::tempdir().unwrap();
         let sockets = root.path().join("sock");
         let state = root.path().join("state");
         let script = root.path().join("sidecar");

@@ -1,7 +1,5 @@
 mod driver;
 mod sidecar;
-#[cfg(feature = "embed")]
-mod udp4;
 
 const DRIVER: &str = "easytier";
 
