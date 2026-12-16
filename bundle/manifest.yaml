@@ -1,31 +1,12 @@
-version: "0.1.0"
+version: "__VERSION__"
+os: __OS__
+arch: amd64
+target: __OS__-x86_64
+rust_target: __TARGET__
+embedded: true
 components:
   braid:
-    language: rust
-    path: bin/braid
-    sha256: ""
-  braid-ts:
-    language: go
-    driver: tailscale
-    path: bin/braid-ts
-    sha256: ""
-  braid-nb:
-    language: go
-    driver: netbird
-    path: bin/braid-nb
-    sha256: ""
-  braid-et:
-    language: rust
-    driver: easytier
-    path: bin/braid-et
-    sha256: ""
-  braid-vnt:
-    language: rust
-    driver: vnt
-    path: bin/braid-vnt
-    sha256: ""
-  braid-zt:
-    language: rust
-    driver: zerotier
-    path: bin/braid-zt
-    sha256: ""
+    version: "__VERSION__"
+    path: bin/__EXE__
+    size: __SIZE__
+    sha256: "__SHA256__"

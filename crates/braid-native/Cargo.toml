@@ -1,0 +1,29 @@
+[package]
+name = "braid-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+netbird = ["dep:braid-netbird"]
+tailscale-rs = ["dep:braid-ts"]
+default = ["easytier","vnt","zerotier"]
+easytier = ["dep:braid-et"]
+vnt = ["dep:braid-vnt"]
+zerotier = ["dep:braid-zt"]
+
+[dependencies]
+braid-netbird = { path = "../braid-netbird", optional = true }
+braid-ts = { path = "../braid-ts", optional = true }
+anyhow = "1"
+braid-et = { path = "../braid-et", optional = true, default-features = false, features = ["embed"] }
+braid-vnt = { path = "../braid-vnt", optional = true, default-features = false, features = ["embed"] }
+braid-zt = { path = "../braid-zt", optional = true, default-features = false, features = ["native"] }
+braid-proto = { path = "../braid-proto" }
+tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

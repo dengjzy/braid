@@ -4,11 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+tailscale-rs = ["single-process", "braid-native/tailscale-rs"]
+embedded = ["easytier", "vnt", "zerotier", "tailscale-rs", "netbird"]
+single-process = []
+easytier = ["single-process", "braid-native/easytier"]
+vnt = ["single-process", "braid-native/vnt"]
+zerotier = ["single-process", "braid-native/zerotier"]
+tailscale = ["tailscale-rs"]
+netbird = ["single-process", "braid-native/netbird"]
+
+[build-dependencies]
+miniz_oxide = "0.8.9"
+
 [dependencies]
+miniz_oxide = "0.8.9"
 anyhow.workspace = true
 async-trait = "0.1"
 base64.workspace = true
+braid-direct = { path = "../braid-direct" }
 braid-proto = { path = "../braid-proto" }
+braid-native = { path = "../braid-native", default-features = false, optional = true }
 bytes.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
@@ -21,6 +37,12 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
+stun-bytes = "1.0.1"
+ts_derp = "=0.7.1"
+ts_http_util = "=0.7.1"
+ts_keys = "=0.7.1"
+url = "2"
+hmac = "0.12"
 socket2 = "0.6"
 tempfile = "3"
 thiserror.workspace = true
@@ -28,3 +50,15 @@ tokio.workspace = true
 tracing.workspace = true
 tun-rs = { version = "2", features = ["async_tokio"] }
 x25519-dalek.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

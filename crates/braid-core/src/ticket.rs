@@ -5,13 +5,15 @@
 //! in turn. A ticket carries only public material: name, overlay address, public
 //! key and the addresses the peer can reach it on.
 
-use crate::config::BraidConfig;
-use crate::identity::parse_public_key;
+use crate::config::{BraidConfig, DriverKind};
+use crate::engine::{canonical_direct, MAX_PATHS_PER_PEER};
+use crate::identity::{parse_public_key, Identity};
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -71,20 +73,86 @@ impl Ticket {
     }
 }
 
-/// Add or replace one peer in the YAML file at `path`, keeping every other field as written.
+// A new node may not have a key yet. An existing key must be readable and distinct
+// even if the ticket predates a local rename or overlay address change.
+fn check_identity(path: &Path, config: &BraidConfig, ticket: &Ticket) -> Result<()> {
+    let key = config.private_key_path(path.parent().context("missing config directory")?);
+    if key.try_exists()? {
+        ensure!(
+            Identity::load(key)?.public_key() != parse_public_key(&ticket.public_key)?,
+            "ticket uses this node's public key"
+        );
+    }
+    Ok(())
+}
+
+fn merge_direct(existing: &[SocketAddr], incoming: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    existing
+        .iter()
+        .chain(incoming)
+        .copied()
+        .filter(|addr| seen.insert(canonical_direct(*addr)))
+        .collect()
+}
+
+/// Also count enabled underlay paths and, for hot joins, dynamically learned links.
+pub(crate) fn check_capacity<'a>(
+    config: &BraidConfig,
+    ticket: &Ticket,
+    live: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let peer = config.peers.get(&ticket.node);
+    let direct = merge_direct(
+        peer.map_or(&[], |p| p.static_direct.as_slice()),
+        &ticket.direct,
+    );
+    let mut paths: HashSet<String> = live.into_iter().map(str::to_owned).collect();
+    if config.drivers.direct.enabled {
+        paths.extend(
+            direct
+                .iter()
+                .map(|a| format!("direct/{}", canonical_direct(*a))),
+        );
+    }
+    if let Some(peer) = peer {
+        for (&driver, addrs) in &peer.underlay {
+            if driver == DriverKind::Direct && config.drivers.direct.enabled {
+                paths.extend(
+                    addrs
+                        .iter()
+                        .map(|a| format!("direct/{}", canonical_direct(*a))),
+                );
+            } else if config.drivers.sidecars().any(|(kind, _)| kind == driver) {
+                paths.extend(addrs.iter().map(|a| format!("{driver}/{a}")));
+            }
+        }
+    }
+    ensure!(
+        direct.len() <= MAX_PATHS_PER_PEER && paths.len() <= MAX_PATHS_PER_PEER,
+        "peer path limit is {MAX_PATHS_PER_PEER}; remove stale addresses or use a ticket with fewer endpoints"
+    );
+    Ok(())
+}
+
+/// Add a peer or merge direct addresses into an existing peer without changing its identity.
 pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
+    let _guard = crate::config::config_edit_lock();
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let config = BraidConfig::from_yaml(&text)?;
-    ensure!(
-        !config.node.eq_ignore_ascii_case(&ticket.node),
-        "ticket belongs to this node"
+    validate_local(&config, ticket)?;
+    // Recheck under the edit lock, even if the caller already previewed the ticket.
+    check_conflict(&config, ticket)?;
+    check_identity(path, &config, ticket)?;
+    let existing = config.peers.get(&ticket.node);
+    let direct = merge_direct(
+        existing.map_or(&[], |p| p.static_direct.as_slice()),
+        &ticket.direct,
     );
-    ensure!(
-        config.overlay.cidr.contains(&ticket.overlay_ip),
-        "peer address {} is outside {}",
-        ticket.overlay_ip,
-        config.overlay.cidr
-    );
+    if existing.is_some_and(|peer| peer.static_direct == direct) {
+        return Ok(());
+    }
+
     let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
     let root = document
         .as_mapping_mut()
@@ -101,7 +169,11 @@ pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
         .and_then(serde_yaml::Value::as_mapping_mut)
         .context("peers is not a mapping")?;
 
-    let mut entry = serde_yaml::Mapping::new();
+    let entry = peers
+        .entry(serde_yaml::Value::from(ticket.node.clone()))
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()))
+        .as_mapping_mut()
+        .context("peer is not a mapping")?;
     entry.insert(
         "ip".into(),
         serde_yaml::Value::from(ticket.overlay_ip.to_string()),
@@ -110,9 +182,8 @@ pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
         "pubkey".into(),
         serde_yaml::Value::from(ticket.public_key.clone()),
     );
-    if !ticket.direct.is_empty() {
-        let addresses = ticket
-            .direct
+    if !direct.is_empty() {
+        let addresses = direct
             .iter()
             .map(|addr| serde_yaml::Value::from(addr.to_string()))
             .collect::<Vec<_>>();
@@ -121,12 +192,11 @@ pub fn merge_peer(path: &Path, ticket: &Ticket) -> Result<()> {
             serde_yaml::Value::Sequence(addresses),
         );
     }
-    peers.insert(serde_yaml::Value::from(ticket.node.clone()), entry.into());
 
     let rendered = serde_yaml::to_string(&document)?;
     // Write only after the result parses, so a bad ticket cannot corrupt the config.
     BraidConfig::from_yaml(&rendered).context("merged configuration is invalid")?;
-    write_private(path, &rendered)
+    crate::config::rewrite(path, &rendered).map_err(Into::into)
 }
 
 /// Write a fresh single-peer configuration, used by the first node a ticket reaches.
@@ -142,8 +212,7 @@ pub fn bootstrap(
     let direct = if ticket.direct.is_empty() {
         String::new()
     } else {
-        let list = ticket
-            .direct
+        let list = merge_direct(&[], &ticket.direct)
             .iter()
             .map(|addr| format!("\n      - {addr}"))
             .collect::<String>();
@@ -167,7 +236,9 @@ pub fn bootstrap(
         peer_ip = ticket.overlay_ip,
         pubkey = ticket.public_key,
     );
-    BraidConfig::from_yaml(&rendered).context("generated configuration is invalid")?;
+    let config = BraidConfig::from_yaml(&rendered).context("generated configuration is invalid")?;
+    check_identity(path, &config, ticket)?;
+    check_capacity(&config, ticket, [])?;
     write_private(path, &rendered)
 }
 
@@ -209,24 +280,93 @@ pub fn local_direct_endpoints(listen: SocketAddr, overlay: Ipv4Net) -> Vec<Socke
     endpoints
 }
 
-/// Reject a ticket that names a node already configured with a different key.
+/// A ticket as the panel wants to show it before the user commits.
+pub struct Preview {
+    pub already_exists: bool,
+    pub conflict: Option<String>,
+}
+
+/// Check a ticket against the local configuration without writing anything.
+///
+/// A conflict is reported as a message rather than an error so the panel can show
+/// the decoded ticket and an inline warning in one response.
+pub fn preview(config: &BraidConfig, ticket: &Ticket) -> Preview {
+    let already_exists = config.peers.contains_key(&ticket.node);
+    let conflict = validate_local(config, ticket)
+        .err()
+        .or_else(|| check_conflict(config, ticket).err())
+        .map(|error| error.to_string());
+    Preview {
+        already_exists,
+        conflict,
+    }
+}
+
+/// Reject a ticket that cannot describe a peer on this overlay.
+pub fn validate_local(config: &BraidConfig, ticket: &Ticket) -> Result<()> {
+    ensure!(
+        !config.node.eq_ignore_ascii_case(&ticket.node),
+        "ticket belongs to this node"
+    );
+    ensure!(
+        crate::config::valid_node_name(&ticket.node),
+        "ticket has an invalid node name {:?}",
+        ticket.node
+    );
+    ensure!(
+        config.overlay.cidr.contains(&ticket.overlay_ip),
+        "peer address {} is outside {}",
+        ticket.overlay_ip,
+        config.overlay.cidr
+    );
+    ensure!(
+        ticket.overlay_ip != config.overlay.ip,
+        "peer address {} is this node's address",
+        ticket.overlay_ip
+    );
+    if let Some((name, _)) = config
+        .peers
+        .iter()
+        .find(|(name, peer)| peer.ip == ticket.overlay_ip && name.as_str() != ticket.node)
+    {
+        bail!(
+            "peer address {} is already used by {name}",
+            ticket.overlay_ip
+        );
+    }
+    Ok(())
+}
+
+/// Re-joining can add endpoints, but cannot rename a peer or change its key or overlay IP.
 pub fn check_conflict(config: &BraidConfig, ticket: &Ticket) -> Result<()> {
+    let incoming = parse_public_key(&ticket.public_key)?;
     if let Some(existing) = config.peers.get(&ticket.node) {
-        let incoming = parse_public_key(&ticket.public_key)?;
         if existing.pubkey != incoming {
             bail!(
                 "peer {} already exists with a different public key; remove it first",
                 ticket.node
             );
         }
+        ensure!(
+            existing.ip == ticket.overlay_ip,
+            "peer {} already uses overlay IP {}, not {}",
+            ticket.node,
+            existing.ip,
+            ticket.overlay_ip
+        );
+    } else if let Some((name, _)) = config
+        .peers
+        .iter()
+        .find(|(_, peer)| peer.pubkey == incoming)
+    {
+        bail!("public key already belongs to peer {name}");
     }
-    Ok(())
+    check_capacity(config, ticket, [])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::Identity;
 
     fn ticket() -> Ticket {
         let key = Identity::from_seed([7; 32]).public_key_string();
@@ -311,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_keeps_untouched_fields_and_rejects_a_key_change() {
+    fn preview_reports_existing_and_conflicting_tickets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("braid.yaml");
         let incoming = ticket();
@@ -323,10 +463,142 @@ mod tests {
             "[::]:7733".parse().unwrap(),
         )
         .unwrap();
-        let mut replacement = ticket();
-        replacement.public_key = Identity::from_seed([3; 32]).public_key_string();
         let config = BraidConfig::load(&path).unwrap();
-        assert!(check_conflict(&config, &replacement).is_err());
-        assert!(check_conflict(&config, &incoming).is_ok());
+
+        let clean = preview(&config, &incoming);
+        assert!(clean.already_exists);
+        assert!(clean.conflict.is_none());
+
+        let mut rotated = ticket();
+        rotated.public_key = Identity::from_seed([3; 32]).public_key_string();
+        assert!(preview(&config, &rotated).conflict.is_some());
+
+        let mut self_ticket = ticket();
+        self_ticket.node = "laptop".into();
+        assert!(preview(&config, &self_ticket).conflict.is_some());
+
+        let mut outside = ticket();
+        outside.node = "phone".into();
+        outside.overlay_ip = "10.174.0.30".parse().unwrap();
+        assert!(preview(&config, &outside).conflict.is_some());
+
+        let mut duplicate = ticket();
+        duplicate.node = "phone".into();
+        assert!(
+            preview(&config, &duplicate).conflict.is_some(),
+            "an address already used by another peer conflicts"
+        );
+    }
+
+    #[test]
+    fn local_identity_cannot_be_reimported_under_a_different_name_and_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let mut incoming = ticket();
+        incoming.public_key = incoming.public_key.trim_end_matches('=').into();
+        let identity = Identity::from_seed([7; 32]);
+        identity.write(dir.path().join("identity.key")).unwrap();
+        assert!(bootstrap(
+            &path,
+            &incoming,
+            "laptop",
+            "10.173.0.20".parse().unwrap(),
+            "[::]:7733".parse().unwrap()
+        )
+        .is_err());
+        assert!(!path.exists());
+        fs::rename(
+            dir.path().join("identity.key"),
+            dir.path().join("custom.key"),
+        )
+        .unwrap();
+        let yaml = "node: laptop\nprivate_key: custom.key\noverlay: {ip: 10.173.0.20, cidr: 10.173.0.0/16}\n";
+        fs::write(&path, yaml).unwrap();
+        assert!(merge_peer(&path, &incoming).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), yaml);
+    }
+
+    #[test]
+    fn excess_paths_are_rejected_before_bootstrap_or_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let mut incoming = ticket();
+        incoming.direct = (1..=MAX_PATHS_PER_PEER + 1)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port as u16)))
+            .collect();
+        let create = |ticket: &Ticket| {
+            bootstrap(
+                &path,
+                ticket,
+                "laptop",
+                "10.173.0.20".parse().unwrap(),
+                "[::]:7733".parse().unwrap(),
+            )
+        };
+        assert!(create(&incoming).is_err());
+        assert!(!path.exists());
+        let extra = incoming.direct.pop().unwrap();
+        incoming.direct.push(incoming.direct[0]);
+        create(&incoming).unwrap();
+        let config = BraidConfig::load(&path).unwrap();
+        assert_eq!(config.peers["nas"].static_direct.len(), MAX_PATHS_PER_PEER);
+        assert!(preview(&config, &incoming).conflict.is_none());
+        assert!(check_capacity(&config, &incoming, ["tailscale/100.64.0.5:7733"]).is_err());
+        let before = fs::read(&path).unwrap();
+        incoming.direct = vec![extra];
+        assert!(preview(&config, &incoming).conflict.is_some());
+        assert!(merge_peer(&path, &incoming).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn merge_preserves_annotations_and_routes_and_rejects_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let incoming = ticket();
+        bootstrap(
+            &path,
+            &incoming,
+            "laptop",
+            "10.173.0.20".parse().unwrap(),
+            "[::]:7733".parse().unwrap(),
+        )
+        .unwrap();
+        let yaml = fs::read_to_string(&path).unwrap();
+        let extra_fields = "    note: private\n    tags: [lab]\n    meta_updated_ms: 42\n    underlay:\n      tailscale: ['100.64.0.1:7733']\n";
+        fs::write(&path, format!("{yaml}{extra_fields}")).unwrap();
+
+        let mut extra = incoming.clone();
+        let addr: SocketAddr = "192.168.1.11:7733".parse().unwrap();
+        extra.direct.extend([addr, addr]);
+        merge_peer(&path, &extra).unwrap();
+        let config = BraidConfig::load(&path).unwrap();
+        let peer = &config.peers["nas"];
+        assert_eq!(peer.static_direct, [incoming.direct[0], addr]);
+        assert_eq!(peer.note.as_deref(), Some("private"));
+        assert_eq!(peer.tags, ["lab"]);
+        assert_eq!(peer.meta_updated_ms, 42);
+        assert_eq!(
+            peer.underlay[&crate::config::DriverKind::Tailscale][0].to_string(),
+            "100.64.0.1:7733"
+        );
+
+        let merged = fs::read(&path).unwrap();
+        merge_peer(&path, &extra).unwrap();
+        extra.direct.clear();
+        merge_peer(&path, &extra).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), merged);
+
+        let mut rotated = incoming.clone();
+        rotated.public_key = Identity::from_seed([3; 32]).public_key_string();
+        let mut moved = incoming;
+        moved.overlay_ip = "10.173.0.21".parse().unwrap();
+        let mut renamed = moved.clone();
+        renamed.node = "new-name".into();
+        for conflict in [rotated, moved, renamed] {
+            assert!(preview(&config, &conflict).conflict.is_some());
+            assert!(merge_peer(&path, &conflict).is_err());
+            assert_eq!(fs::read(&path).unwrap(), merged);
+        }
     }
 }

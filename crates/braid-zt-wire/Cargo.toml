@@ -1,0 +1,14 @@
+[workspace]
+[package]
+name="braid-zt-wire"
+version="0.1.0"
+edition="2021"
+publish=false
+[dependencies]
+salsa20="0.10"
+poly1305="0.8"
+subtle="2"
+zeroize="1"
+rand="0.8"
+[dev-dependencies]
+hex="0.4"

@@ -1,20 +1,32 @@
 use anyhow::{Context, Result};
 use braid_core::admin::{self, AdminServer, PingResult};
 use braid_core::config::BraidConfig;
-use braid_core::engine::{BraidEngine, EngineOptions, EngineStatus, PingRound};
+use braid_core::engine::{BraidEngine, ComponentStatus, EngineOptions, EngineStatus, PingRound};
 use braid_core::hosts::HostsSync;
 use braid_core::identity::Identity;
-use braid_core::link_router::RouterEvent;
+use braid_core::lazy::DriverLifecycle;
+use braid_core::link_router::{LinkState, RouteExplanation, RouteReason, RouterEvent};
 use braid_core::ticket::{self, Ticket};
 use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
+use braid_core::update::{
+    check_pending_core_upgrade_for_executable, confirm_core_upgrade_if_matches, RollbackOutcome,
+};
 use braid_core::webui::WebUi;
 
+mod desktop;
+mod doctor;
+mod init;
+mod pairing;
+mod release;
+#[cfg(unix)]
 mod service;
+mod via;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 
 // Rust ignores SIGPIPE, so a CLI piped into `head` panics on the first short write.
@@ -36,26 +48,61 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Experimental LAN and relay enrollment.
+    #[command(subcommand)]
+    Pair(pairing::Pair),
+    /// Start the desktop wizard. Creates a profile on first use.
+    Desktop {
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        mode: Option<desktop::Mode>,
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Generate a private identity file and print the public key.
     Keygen {
         #[arg(long, default_value = "identity.key")]
         out: PathBuf,
     },
+    /// Create a new node configuration and identity without overwriting existing files.
+    Init {
+        #[arg(long, default_value = "braid.yaml")]
+        config: PathBuf,
+        /// Node name; defaults to the sanitized hostname plus a short identity suffix.
+        #[arg(long)]
+        name: Option<String>,
+        /// Overlay address in 10.173.0.0/16; defaults to a random usable address.
+        #[arg(long)]
+        ip: Option<std::net::Ipv4Addr>,
+    },
+    /// Sign, stage, and inspect component releases.
+    #[command(subcommand)]
+    Release(release::ReleaseCommand),
     /// Parse and validate a Braid configuration file.
     CheckConfig {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Check local configuration, identity and enabled channels without starting the node.
+    /// Exit 0 for success or warnings, 1 for failed checks, 2 for invalid arguments.
+    Doctor {
+        #[arg(long)]
+        config: PathBuf,
+        /// Print the complete offline report as JSON, including on failure.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the Braid node in the foreground.
     Up {
         #[arg(long)]
         config: PathBuf,
-        /// Start the engine and admin socket without system TUN or hosts changes.
+        /// Start the engine and admin endpoint without system TUN or hosts changes.
         #[arg(long)]
         no_tun: bool,
         #[arg(long)]
         admin_sock: Option<PathBuf>,
-        /// Loopback address for the read-only web panel.
+        /// Loopback address for the local management panel.
         #[arg(long, default_value = "127.0.0.1:7735")]
         ui: std::net::SocketAddr,
         /// Do not serve the web panel.
@@ -72,11 +119,51 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Explain the current path and duplication policy for an interactive packet, without sending traffic.
+    Explain {
+        peer: String,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a program with the selected application proxy. Only works for apps
+    /// that honor proxy environment variables.
+    ///
+    /// Overrides HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and their lowercase forms,
+    /// and clears NO_PROXY and no_proxy for this program. No system settings change.
+    Via {
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+        /// Program and arguments, passed directly without shell expansion.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
+        argv: Vec<std::ffi::OsString>,
+    },
     /// Measure each link and the fused path to a peer.
     Ping {
         peer: String,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..=100))]
         count: u16,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Re-elect the resident channels.
+    Probe {
+        /// Probe all configured channels (the default).
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Wake a channel and hold it awake.
+    Wake {
+        driver: String,
+        #[arg(long)]
+        admin_sock: Option<PathBuf>,
+    },
+    /// Release a manual wake hold and request that a channel sleep.
+    Sleep {
+        driver: String,
         #[arg(long)]
         admin_sock: Option<PathBuf>,
     },
@@ -87,10 +174,12 @@ enum Command {
         #[arg(long)]
         admin_sock: Option<PathBuf>,
     },
-    /// Show active components and sidecar process state.
+    /// Show channel state and local traffic counters.
     Components {
         #[arg(long)]
         admin_sock: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Print a ticket another node consumes to add this node.
     Invite {
@@ -112,6 +201,7 @@ enum Command {
         name: Option<String>,
     },
     /// Install the node as a supervised service that starts at boot.
+    #[cfg(unix)]
     Install {
         #[arg(long)]
         config: PathBuf,
@@ -123,14 +213,39 @@ enum Command {
         no_open: bool,
     },
     /// Remove the service installed by `braid install`.
+    #[cfg(unix)]
     Uninstall,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    restore_sigpipe();
+    // Tailscale and the other transports enable different rustls providers.
+    #[cfg(any(feature = "tailscale-rs", feature = "embedded"))]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        if let Err(error) = desktop::run(None, None, false).await {
+            eprintln!("{error:#}\n按回车关闭");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let cli = Cli::parse();
+    // The daemon writes to child command pipes and must unwind its route guards on errors.
+    if !matches!(cli.command, Command::Up { .. } | Command::Desktop { .. }) {
+        restore_sigpipe();
+    }
     match cli.command {
+        Command::Pair(p) => p.run().await?,
+        Command::Desktop {
+            profile,
+            mode,
+            no_open,
+        } => {
+            desktop::run(profile, mode, no_open).await?;
+        }
+        Command::Release(command) => command.run()?,
         Command::Keygen { out } => {
             let identity = Identity::generate();
             identity
@@ -138,12 +253,27 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("write identity to {}", out.display()))?;
             println!("{}", identity.public_key_string());
         }
+        Command::Init { config, name, ip } => {
+            let summary = init::run(&config, name.as_deref(), ip)?;
+            println!("已创建本机 {}  ·  {}", summary.node, summary.ip);
+            println!("Config: {}", summary.config_path.display());
+            println!(
+                "Identity: {} ({})",
+                summary.identity_path.display(),
+                summary.public_key
+            );
+        }
         Command::CheckConfig { config } => {
             let parsed = BraidConfig::load(&config)?;
             println!(
                 "Configuration valid for {} ({})",
                 parsed.node, parsed.overlay.ip
             );
+        }
+        Command::Doctor { config, json } => {
+            if !doctor::run(&config, json) {
+                std::process::exit(1);
+            }
         }
         Command::Up {
             config,
@@ -162,6 +292,7 @@ async fn main() -> Result<()> {
                 no_tun,
                 admin_sock.unwrap_or_else(admin::default_socket_path),
                 (!no_ui).then_some((ui, !no_open)),
+                false,
             )
             .await?;
         }
@@ -174,6 +305,31 @@ async fn main() -> Result<()> {
                 print_status(&status);
             }
         }
+        Command::Explain {
+            peer,
+            admin_sock,
+            json,
+        } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let status: EngineStatus = admin::call(&path, "status", json!({})).await?;
+            let target = status
+                .peers
+                .get(&peer)
+                .with_context(|| format!("unknown peer {peer}"))?;
+            let route = target
+                .explanation
+                .as_ref()
+                .context("running daemon lacks route explanations")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(route)?);
+            } else {
+                print_explanation(&peer, route);
+            }
+        }
+        Command::Via { admin_sock, argv } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            via::run(&path, &argv).await?;
+        }
         Command::Ping {
             peer,
             count,
@@ -183,6 +339,21 @@ async fn main() -> Result<()> {
             let result: PingResult =
                 admin::call(&path, "ping", json!({ "peer": peer, "count": count })).await?;
             print_ping(&result.peer, &result.rounds);
+        }
+        Command::Probe { admin_sock, .. } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "probe_all", json!({})).await?;
+            println!("Requested channel re-election.");
+        }
+        Command::Wake { driver, admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "wake", json!({ "driver": driver })).await?;
+            println!("Wake requested for {driver}.");
+        }
+        Command::Sleep { driver, admin_sock } => {
+            let path = admin_sock.unwrap_or_else(admin::default_socket_path);
+            let _: Value = admin::call(&path, "sleep", json!({ "driver": driver })).await?;
+            println!("Sleep requested for {driver}.");
         }
         Command::Events { limit, admin_sock } => {
             let path = admin_sock.unwrap_or_else(admin::default_socket_path);
@@ -203,7 +374,7 @@ async fn main() -> Result<()> {
         Command::Invite { config, endpoints } => {
             let ticket = invite(&config, endpoints)?;
             println!("{}", ticket.encode());
-            eprintln!("Give this to the other node: braid join <ticket> --ip <its overlay ip>");
+            eprintln!("Give this to the other node: braid join <ticket> --config braid.yaml --ip <its overlay ip> --name <name>");
         }
         Command::Join {
             ticket,
@@ -214,10 +385,11 @@ async fn main() -> Result<()> {
             let reply = join(&ticket, &config, ip, name)?;
             println!("{}", reply.encode());
             eprintln!(
-                "Peer added to {}. Restart the node, then run `braid join` there with this ticket.",
+                "Peer saved to {}. For a new pair, import this reply on the inviter with `braid join <reply> --config braid.yaml`. Restart running nodes to apply CLI edits.",
                 config.display()
             );
         }
+        #[cfg(unix)]
         Command::Install {
             config,
             no_ui,
@@ -231,14 +403,19 @@ async fn main() -> Result<()> {
             );
             println!("Logs: braid status / journalctl -u braid -f");
         }
+        #[cfg(unix)]
         Command::Uninstall => {
             service::uninstall()?;
             println!("Service removed. Configuration, state and keys are untouched.");
         }
-        Command::Components { admin_sock } => {
+        Command::Components { admin_sock, json } => {
             let path = admin_sock.unwrap_or_else(admin::default_socket_path);
             let components: Value = admin::call(&path, "components", json!({})).await?;
-            println!("{}", serde_json::to_string_pretty(&components)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&components)?);
+            } else {
+                print_components(&serde_json::from_value::<Vec<ComponentStatus>>(components)?);
+            }
         }
     }
     Ok(())
@@ -273,10 +450,7 @@ fn join(
         let ip = ip.context("--ip is required when creating a new configuration")?;
         let node = match name {
             Some(name) => name,
-            None => std::env::var("HOSTNAME")
-                .ok()
-                .or_else(hostname_from_uname)
-                .context("pass --name to name this node")?,
+            None => local_hostname().context("pass --name to name this node")?,
         };
         ticket::bootstrap(
             config_path,
@@ -310,6 +484,12 @@ fn ensure_identity(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    std::env::var("HOSTNAME").ok().or_else(hostname_from_uname)
+}
+
+#[cfg(unix)]
 fn hostname_from_uname() -> Option<String> {
     let output = std::process::Command::new("uname")
         .arg("-n")
@@ -320,11 +500,32 @@ fn hostname_from_uname() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+#[cfg(windows)]
+fn local_hostname() -> Option<String> {
+    let name = std::env::var("COMPUTERNAME").ok()?;
+    let name = name.trim().to_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(unix)]
+fn system_hosts_path() -> PathBuf {
+    PathBuf::from("/etc/hosts")
+}
+
+#[cfg(windows)]
+fn system_hosts_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join(r"System32\drivers\etc\hosts")
+}
+
 async fn run_node(
     config_path: &Path,
     no_tun: bool,
     socket: PathBuf,
     ui: Option<(std::net::SocketAddr, bool)>,
+    desktop: bool,
 ) -> Result<()> {
     let config_path = config_path
         .canonicalize()
@@ -332,37 +533,75 @@ async fn run_node(
     let base = config_path
         .parent()
         .context("configuration has no parent directory")?;
+    let state_dir = base.join("state");
+    let pending =
+        match check_pending_core_upgrade_for_executable(&state_dir, &std::env::current_exe()?)? {
+            RollbackOutcome::RolledBack(path) => anyhow::bail!(
+                "core upgrade failed stability check; rolled back to previous binary {}",
+                path.display()
+            ),
+            RollbackOutcome::Pending(upgrade) => Some(upgrade),
+            RollbackOutcome::None => None,
+        };
     let config = BraidConfig::load(&config_path)?;
     let identity = Identity::load(config.private_key_path(base))?;
-    let options = EngineOptions::from_config(&config, base)?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let mut options = EngineOptions::from_config(&config, base)?;
+    options.config_path = Some(config_path.clone());
+    options.base_dir = Some(base.to_path_buf());
+    #[cfg(unix)]
+    let shutdown = {
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    #[cfg(windows)]
+    let shutdown = {
+        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        let mut console_break = tokio::signal::windows::ctrl_break()?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = console_break.recv() => {}
+            }
+            Ok::<(), std::io::Error>(())
+        }
+    };
+    tokio::pin!(shutdown);
 
     let (device, channel): (Arc<dyn PacketDevice>, _) = if no_tun {
         let (device, channel) = ChannelPacketDevice::new(config.overlay.mtu, 16);
         (Arc::new(device), Some(channel))
     } else {
-        (
-            Arc::new(TunDevice::new(
-                config.overlay.ip,
-                config.overlay.cidr,
-                config.overlay.mtu,
-            )?),
-            None,
-        )
+        let tun = TunDevice::new(config.overlay.ip, config.overlay.cidr, config.overlay.mtu)?;
+        options.tun_name = Some(tun.name().context("resolve TUN interface name")?);
+        (Arc::new(tun), None)
     };
+    let hosts_path = system_hosts_path();
     let mut hosts = if !no_tun && config.overlay.hosts_sync {
         let node = std::iter::once((config.node.as_str(), config.overlay.ip));
         let peers = config
             .peers
             .iter()
             .map(|(name, peer)| (name.as_str(), peer.ip));
-        Some(HostsSync::install("/etc/hosts", node.chain(peers)).context("update /etc/hosts")?)
+        Some(
+            HostsSync::install(&hosts_path, node.chain(peers))
+                .with_context(|| format!("update {}", hosts_path.display()))?,
+        )
     } else {
         None
     };
 
-    let mut engine = BraidEngine::start(config.clone(), identity, device, options).await?;
+    let mut engine = tokio::select! {
+        biased;
+        result = &mut shutdown => return result.context("listen for shutdown"),
+        result = BraidEngine::start(config.clone(), identity, device, options) => result?,
+    };
     let admin = match AdminServer::start(&socket, engine.handle()).await {
         Ok(admin) => admin,
         Err(error) => {
@@ -372,7 +611,24 @@ async fn run_node(
     };
     let panel = match ui {
         Some((addr, open)) => {
-            match WebUi::start(addr, engine.handle(), &config, base, &config_path).await {
+            let mut result = WebUi::start(addr, engine.handle(), &config, base, &config_path).await;
+            if desktop
+                && result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+            {
+                result = WebUi::start(
+                    std::net::SocketAddr::new(addr.ip(), 0),
+                    engine.handle(),
+                    &config,
+                    base,
+                    &config_path,
+                )
+                .await;
+            }
+            match result {
                 Ok(panel) => {
                     eprintln!("Braid panel: http://{}/", panel.addr());
                     if open {
@@ -383,6 +639,14 @@ async fn run_node(
                     Some(panel)
                 }
                 Err(error) => {
+                    if desktop {
+                        engine.shutdown().await?;
+                        return Err(error.context("无法启动本机管理页"));
+                    }
+                    if pending.is_some() {
+                        engine.shutdown().await?;
+                        return Err(error.context("start web panel during core upgrade"));
+                    }
                     eprintln!("Web panel disabled: {error}");
                     None
                 }
@@ -390,13 +654,30 @@ async fn run_node(
         }
         None => None,
     };
+    let confirmation = pending.map(|upgrade| {
+        let engine = engine.handle();
+        tokio::spawn(async move {
+            if !no_tun {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+            if engine.status().await.is_ok() {
+                match confirm_core_upgrade_if_matches(&state_dir, &upgrade) {
+                    Ok(true) => tracing::info!("core upgrade confirmed"),
+                    Ok(false) => {}
+                    Err(error) => tracing::error!(%error, "confirm core upgrade"),
+                }
+            }
+        })
+    });
     let drain =
         channel.map(|mut port| tokio::spawn(async move { while port.recv().await.is_some() {} }));
     let result = tokio::select! {
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
+        result = &mut shutdown => result.context("listen for shutdown"),
         result = engine.wait() => result,
     };
+    if let Some(confirmation) = confirmation {
+        confirmation.abort();
+    }
     drop(panel);
     drop(admin);
     let stopped = engine.shutdown().await;
@@ -406,7 +687,7 @@ async fn run_node(
     let removed = if let Some(hosts) = &mut hosts {
         hosts
             .remove()
-            .context("remove Braid entries from /etc/hosts")
+            .with_context(|| format!("remove Braid entries from {}", hosts_path.display()))
     } else {
         Ok(())
     };
@@ -415,6 +696,12 @@ async fn run_node(
 
 fn print_status(status: &EngineStatus) {
     println!("{} ({})", status.node, status.overlay_ip);
+    if let Some(pid) = status.pid {
+        let rss = status.rss_bytes.map_or_else(String::new, |bytes| {
+            format!("  RSS {:.1} MiB", bytes as f64 / 1_048_576.0)
+        });
+        println!("Braid PID {pid}{rss}");
+    }
     println!(
         "{:<18} {:<35} {:<27} {:>10} {:>8} {:<7} Route",
         "Peer", "Link", "State", "RTT", "Loss", "Path"
@@ -424,7 +711,10 @@ fn print_status(status: &EngineStatus) {
             println!("{name:<18} —");
         }
         for link in &peer.links {
-            let state = format!("{:?}", link.state);
+            let state = match link.state {
+                LinkState::Sleeping => "asleep".into(),
+                state => format!("{state:?}"),
+            };
             let route = if link.primary {
                 "primary"
             } else if link.backup {
@@ -451,35 +741,163 @@ fn print_status(status: &EngineStatus) {
     }
 }
 
-fn print_ping(peer: &str, rounds: &[PingRound]) {
-    let links: BTreeSet<_> = rounds.iter().flat_map(|round| round.links.keys()).collect();
-    for link in links {
-        let samples = rounds
-            .iter()
-            .map(|round| round.links.get(link).copied().flatten());
-        print_samples(peer, link, samples, rounds.len());
+fn print_components(components: &[ComponentStatus]) {
+    let embedded = components
+        .first()
+        .map_or(cfg!(feature = "single-process"), |c| c.embedded);
+    if embedded {
+        println!(
+            "{:<12} {:<10} {:<7} {:>10} {:>10}  {:<24} Residency",
+            "Channel", "State", "Online", "TX packets", "RX packets", "Local endpoint"
+        );
+    } else {
+        println!(
+            "{:<12} {:<10} {:>7} {:>12}  Residency",
+            "Driver", "State", "PID", "RSS"
+        );
     }
-    print_samples(
-        peer,
-        "fused",
-        rounds.iter().map(|round| round.fused_ms),
-        rounds.len(),
-    );
+    for component in components {
+        let state = match component.state {
+            DriverLifecycle::Disabled => "disabled",
+            DriverLifecycle::Sleeping => "asleep",
+            DriverLifecycle::Starting => "starting",
+            DriverLifecycle::Running => "running",
+            DriverLifecycle::Stopping => "stopping",
+        };
+        let reasons = if component.pinned_by.is_empty() {
+            "—".into()
+        } else {
+            component.pinned_by.join(", ")
+        };
+        let driver = component.driver.as_str();
+        let info = component.sidecar.as_ref();
+        if embedded {
+            let addr = component
+                .direct_addr
+                .or_else(|| {
+                    let start = info?.start.as_ref()?;
+                    Some(std::net::SocketAddr::new(
+                        start.self_underlay_ip,
+                        start.listen_port,
+                    ))
+                })
+                .map_or_else(|| "—".into(), |addr| addr.to_string());
+            let online = if component.online { "yes" } else { "no" };
+            let stats = &component.stats;
+            println!(
+                "{driver:<12} {state:<10} {online:<7} {:>10} {:>10}  {addr:<24} {reasons}",
+                stats.tx_packets, stats.rx_packets
+            );
+            if component.mock_loopback {
+                println!("  Loopback mock");
+            } else if let Some(detail) = &component.detail {
+                println!("  {detail}");
+            }
+        } else {
+            let pid = info
+                .and_then(|snapshot| snapshot.pid)
+                .map_or_else(|| "—".into(), |pid| pid.to_string());
+            let rss = component.rss_bytes.map_or_else(
+                || "—".into(),
+                |bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+            );
+            println!("{driver:<12} {state:<10} {pid:>7} {rss:>12}  {reasons}");
+        }
+        if let Some(error) = component
+            .last_error
+            .as_deref()
+            .or_else(|| info?.last_error.as_deref())
+        {
+            println!("  {error}");
+        }
+    }
 }
 
-fn print_samples(peer: &str, link: &str, samples: impl Iterator<Item = Option<f64>>, count: usize) {
-    let measured: Vec<_> = samples.flatten().collect();
-    let average = if measured.is_empty() {
-        "—".to_owned()
-    } else {
-        format!(
-            "{:.2} ms",
-            measured.iter().sum::<f64>() / measured.len() as f64
-        )
+fn print_explanation(peer: &str, route: &RouteExplanation) {
+    let reason = match route.reason {
+        RouteReason::NoPath => "no usable path",
+        RouteReason::NoBackup => "no backup available",
+        RouteReason::MissingRtt => "waiting for RTT samples",
+        RouteReason::RttDiffTooHigh => "backup RTT difference at or above the limit",
+        RouteReason::BackupLossTooHigh => "backup loss at or above the limit",
+        RouteReason::RateLimitReached => "peer egress reached the one-second limit",
+        RouteReason::Duplicate => "both paths eligible",
     };
     println!(
-        "{peer}  {link}  {}/{} replies  avg {average}",
-        measured.len(),
-        count
+        "{peer}  {} online path(s)  {}-byte IPv4 simulation (assuming small interactive classification)",
+        route.online_paths, route.packet_bytes
     );
+    println!("Primary: {}", route.primary.as_deref().unwrap_or("—"));
+    println!(
+        "Backup candidate: {}",
+        route.backup.as_deref().unwrap_or("—")
+    );
+    let action = if route.duplicate {
+        "duplicate"
+    } else if route.primary.is_some() {
+        "primary only"
+    } else {
+        "no send"
+    };
+    println!("Decision: {action} ({reason})");
+    if route.primary.is_some() {
+        let limit = route.rate_limit_bytes_per_sec;
+        let bytes = route
+            .projected_egress_bytes
+            .map_or_else(|| format!(">= {limit}"), |n| n.to_string());
+        println!("1s peer egress including simulated packet: {bytes} B (must be < {limit} B)");
+    }
+    if let Some(delta) = route.rtt_diff_ms {
+        println!(
+            "Backup RTT minus primary: {delta:.2} ms (must be < {} ms)",
+            route.max_rtt_diff_ms
+        );
+    }
+    if let Some(loss) = route.backup_loss_rate {
+        println!(
+            "Backup loss: {:.1}% (must be < {:.1}%)",
+            100.0 * loss,
+            100.0 * route.max_backup_loss_rate
+        );
+    }
+}
+
+fn print_ping(peer: &str, rounds: &[PingRound]) {
+    let links: BTreeSet<_> = rounds.iter().flat_map(|round| round.links.keys()).collect();
+    for link in links.into_iter().map(String::as_str).chain(["fused"]) {
+        let mut sent = 0;
+        let mut replies = 0;
+        let mut total = 0.0;
+        let mut skipped = std::collections::BTreeMap::new();
+        for round in rounds {
+            if let Some(reason) = round.skipped.get(link) {
+                *skipped.entry(reason).or_insert(0usize) += 1;
+                continue;
+            }
+            let sample = if link == "fused" {
+                round.fused_ms
+            } else if let Some(sample) = round.links.get(link) {
+                *sample
+            } else {
+                continue;
+            };
+            sent += 1;
+            if let Some(rtt) = sample {
+                total += rtt;
+                replies += 1;
+            }
+        }
+        let mut result = if sent == 0 {
+            "not probed".to_string()
+        } else {
+            format!("{replies}/{sent} replies")
+        };
+        if replies != 0 {
+            result.push_str(&format!("  avg {:.2} ms", total / f64::from(replies)));
+        }
+        for (reason, count) in skipped {
+            result.push_str(&format!("  skipped {count} ({reason})"));
+        }
+        println!("{peer}  {link}  {result}");
+    }
 }

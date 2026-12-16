@@ -154,6 +154,11 @@ async fn two_engines_preserve_source_and_duplicate_through_a_total_link_failure(
     let admin = AdminServer::start(&socket, laptop.handle()).await.unwrap();
     let status: EngineStatus = admin::call(&socket, "status", json!({})).await.unwrap();
     assert_eq!(status.overlay_ip, LAPTOP);
+    let route = status.peers["nas"].explanation.as_ref().unwrap();
+    assert_eq!(route.online_paths, 2);
+    assert_eq!(route.primary.as_ref(), Some(&primary));
+    assert_eq!(route.backup.as_ref(), Some(&backup));
+    assert!(route.duplicate);
     let ping: Value = admin::call(&socket, "ping", json!({"peer": "nas", "count": 1}))
         .await
         .unwrap();
@@ -222,6 +227,10 @@ async fn two_engines_preserve_source_and_duplicate_through_a_total_link_failure(
     assert!(relay_2.counters.forwarded_data.load(Ordering::Relaxed) > 100);
 
     let peer = wait_for_route(&laptop, "nas", &backup, false).await;
+    let route = peer.explanation.as_ref().unwrap();
+    assert_eq!(route.online_paths, 1);
+    assert_eq!(route.primary.as_ref(), Some(&backup));
+    assert!(route.backup.is_none() && !route.duplicate);
     let failed = peer.links.iter().find(|link| link.id == primary).unwrap();
     assert!(matches!(failed.state, LinkState::Suspect | LinkState::Down));
     assert_eq!(peer.session_ids, Some(session));

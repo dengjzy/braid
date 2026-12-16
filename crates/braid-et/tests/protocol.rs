@@ -418,7 +418,9 @@ fn exchange(a: &Core, ai: &StartResult, b: &Core, bi: &StartResult, payload: &[u
 #[cfg(feature = "embed")]
 #[test]
 fn easytier_two_real_instances_exchange_udp_without_tun() {
-    let transport = local_udp();
+    // EasyTier binds IPv4 connectors to physical interfaces by default.
+    // IPv6 loopback keeps the carrier local while the overlay stays IPv4.
+    let transport = UdpSocket::bind("[::1]:0").unwrap();
     let listener = format!("udp://{}", transport.local_addr().unwrap());
     drop(transport);
     let mut a = Core::launch([17; 16]);

@@ -1,94 +1,64 @@
 # Third-party notices
 
-Braid's own code is MIT (see [LICENSE](LICENSE)). It embeds one network engine per
-channel, and those keep their own licenses. This file records what is bundled, under
-what terms, and what that means for redistribution.
+See Cargo.lock for exact dependencies. The Rust NetBird channel uses tonic, prost, tokio-tungstenite boringtun-easytier 0.6.1 and is 0.12.1 (MIT OR Apache-2.0, https://github.com/algesten/str0m). The reference test server is separate.
 
-Everything below was read from the pinned source, not from memory.
+| Component | Version or revision | License evidence |
+| --- | --- | --- |
+| [EasyTier](crates/braid-et/Cargo.toml) | 2.6.4 · `8428a89` | LGPLv3 in `easytier/LICENSE` (links to root `LICENSE`) |
+| [VNT](crates/braid-vnt/Cargo.toml) and `packet` | 1.2.16 and 0.1.0 · `a82933a` | Apache-2.0 in `LICENSE` and `vnt/LICENSE`. Both Cargo license fields are absent. |
+## Embedded WebUI and external libraries
 
-## Bundled engines
+The [WebUI](webui/pnpm-lock.yaml) includes `@ui-sdk/core` and `@ui-sdk/react`
+0.1.0-beta.24 ([Apache-2.0](webui/licenses/ui-sdk.txt)), React and React DOM
+19.1.0 and Scheduler 0.26.0 ([MIT](webui/licenses/react.txt)). [Vite](webui/vite.config.ts)
+rewrites React DOM's error formatter for the [embedded page](crates/braid-core/src/webui.rs).
 
-| Channel | Component | Pinned version | License |
-| --- | --- | --- | --- |
-| `braid-ts` | [`tailscale.com`](https://github.com/tailscale/tailscale) (tsnet) | `v1.106.4` | BSD-3-Clause |
-| `braid-nb` | [`netbirdio/netbird`](https://github.com/netbirdio/netbird) (`client/embed`) | `v0.85.0` | BSD-3-Clause |
-| `braid-et` | [`EasyTier`](https://github.com/EasyTier/EasyTier) | git `8428a89` (2.6.4) | LGPL-3.0 |
-| `braid-vnt` | [`vnt-dev/vnt`](https://github.com/vnt-dev/vnt) | git `a82933a` (1.2.17) | Apache-2.0 |
-| `braid-zt` | [`zerotier/libzt`](https://github.com/zerotier/libzt) | git `a707ea6` | BSL-1.1 |
+The Rust ZeroTier adapter uses a 570-byte public planet bootstrap snapshot from ZeroTier One 1.16.2. Protocol reference: https://github.com/zerotier/ZeroTierOne. It uses RustCrypto and lz4_flex. Review bootstrap redistribution before publication. Windows system TUN needs wintun.dll.
+[tun-rs](crates/braid-core/Cargo.toml) 2.8.20 builds without `wintun-embed`.
 
-`braid` itself, the Direct channel and `braid-proto` are original work.
+## Redistribution review
 
-## What each one requires
+Check copyrights, license texts, conditions, disclaimers, BSD non-endorsement
+terms, change notices and applicable `NOTICE` files.
 
-### BSD-3-Clause — Tailscale, NetBird
+Profiles including EasyTier link it statically. LGPLv3 §4 covers prominent
+use notices, GPLv3 and LGPLv3 texts, modification and reverse engineering for
+debugging, and applicable installation information. For §4(d)(0), verify that
+the Minimal Corresponding Source and Corresponding Application Code let a
+recipient relink `braid` with a modified library. Test with matching sources
+or relinkable objects, patches, lockfiles, rebuild inputs, WebUI
+assets, toolchains, flags and scripts. Review static WinDivert inputs on Windows.
 
-Keep the copyright notice, the conditions and the disclaimer with any redistribution.
-Do not use the project names to endorse your product. No other obligation.
+## Optional cloud profile
 
-NetBird's `management/`, `signal/`, `relay/` and `combined/` directories are AGPL-3.0
-instead. `braid-nb` does not link them:
+The cloud and tailscale-rs builds use tailscale-rs 0.7.1 under BSD-3-Clause.
+BSD 3-Clause License
 
-```sh
-cd sidecars/braid-nb && GOWORK=off go list -deps . | grep -E 'netbirdio/netbird/(management|signal|relay|combined)'
-# no output
-```
+Copyright (c) 2026 Tailscale Inc & contributors.
 
-Re-run that after any NetBird upgrade. If it ever prints a path, the AGPL terms apply to
-the whole combined binary.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
 
-### Apache-2.0 — VNT
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
 
-Keep the license, any `NOTICE` file and a statement of changes. Includes an express
-patent grant. Compatible with distributing Braid under MIT.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
 
-### LGPL-3.0 — EasyTier
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
 
-The one that constrains binary distribution. LGPL §4 permits combining it with an MIT
-work, but the recipient must be able to relink against a modified EasyTier. Because the
-Rust crate is statically linked into `braid-et`, publishing that binary requires shipping
-one of:
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-- the object files / `.rlib` for `braid-et` plus a build script, or
-- building `braid-et` as a shared library that loads EasyTier, or
-- distributing `braid-et` as source that the user builds.
-
-Shipping the license text and stating that EasyTier is used unmodified is necessary but
-not sufficient on its own.
-
-### BSL-1.1 — ZeroTier libzt
-
-Source-available, not OSI-open, and it converts to a permissive license on its change
-date. Its Additional Use Grant forbids three things; the relevant one:
-
-> (2) Link or directly include the Licensed Work in a commercial or for-profit application
-> or other product **not distributed under an Open Source Initiative (OSI) compliant
-> license**.
-
-Braid is distributed under MIT, which is OSI-compliant, so this condition is satisfied.
-The other prohibitions still apply: no selling hosted ZeroTier services, no rebranding of
-the licensed work, and the government-use restriction.
-
-libzt is not statically linked: `braid-zt` `dlopen`s `libzt.dylib` / `libzt.so` beside
-itself, so it ships as a separate file.
-
-## Transitive dependencies
-
-Both toolchains bring hundreds of crates and Go modules, each with its own license. To
-enumerate them for a release:
-
-```sh
-cargo metadata --format-version 1 --all-features \
-  | jq -r '.packages[] | "\(.name) \(.version) \(.license // "UNKNOWN")"' | sort -u
-
-# per Go module
-for d in sidecars/braid-ts sidecars/braid-nb; do
-  (cd "$d" && GOWORK=off go list -m -f '{{.Path}} {{.Version}}' all)
-done | sort -u
-```
-
-Anything reported as `UNKNOWN` needs a manual look before a public binary release.
-
-## Scope
-
-Using Braid privately imposes nothing: no distribution means no notice obligations. These
-terms matter when you hand someone a binary or a bundle from `bundle/build.sh`.
+The offline WebUI includes jsQR 1.4.0 (Apache-2.0). See webui/licenses/jsqr.txt in source or web-licenses/jsqr.txt in the desktop bundle.

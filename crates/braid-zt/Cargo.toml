@@ -5,21 +5,42 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# The standalone protocol fixture is only for source-tree testing.
+[[bin]]
+name = "braid-zt"
+path = "src/main.rs"
+required-features = ["sidecar"]
+
+[[test]]
+name = "protocol"
+path = "tests/protocol.rs"
+required-features = ["sidecar"]
+
 [features]
-libzt = ["dep:libloading"]
+default = ["sidecar"]
+sidecar = ["dep:async-trait", "dep:clap", "tokio/io-util"]
+native = []
 
 [dependencies]
+braid-zt-wire={path="../braid-zt-wire"}
+braid-udp4={path="../braid-udp4"}
+sha2="0.10"
+x25519-dalek={version="2",features=["static_secrets"]}
+ed25519-dalek="2"
+rand="0.8"
+zeroize="1"
+salsa20="0.10"
+lz4_flex={version="0.11",default-features=false,features=["safe-decode"]}
+braid-identity = {path="../braid-identity", features=["zerotier"]}
 anyhow = "1"
-async-trait = "0.1"
+async-trait = { version = "0.1", optional = true }
 braid-proto = { path = "../braid-proto" }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", optional = true, features = ["derive"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.44", features = ["fs", "macros", "net", "rt", "sync", "time"] }
 
-[target.'cfg(unix)'.dependencies]
-libloading = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

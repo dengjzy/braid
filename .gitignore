@@ -10,3 +10,12 @@
 secrets/
 .DS_Store
 /.conclave
+
+/webui/node_modules/
+/webui/dist/
+
+*.apk
+*.jks
+*.keystore
+__pycache__/
+.env

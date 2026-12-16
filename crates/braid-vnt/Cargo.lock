@@ -150,11 +150,16 @@ dependencies = [
 name = "braid-proto"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "hex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "braid-udp4"
+version = "0.1.0"
+dependencies = [
+ "pnet_packet",
 ]
 
 [[package]]
@@ -164,9 +169,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "braid-proto",
+ "braid-udp4",
  "clap",
  "hex",
- "pnet_packet",
  "serde",
  "serde_json",
  "tempfile",

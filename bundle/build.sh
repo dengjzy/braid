@@ -3,11 +3,19 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: bundle/build.sh [--verify] [--with-rust-sidecars]
+Usage: bundle/build.sh [--target TRIPLE] [--verify]
 
-Build a native Linux or macOS bundle under dist/ and verify its binaries.
-  --verify              Run binary verification (enabled by default).
-  --with-rust-sidecars  Include available Phase 0 Rust sidecar builds.
+Build the single-process Braid desktop release on x86_64 GNU/Linux.
+  --target TRIPLE  x86_64-unknown-linux-gnu (default) or x86_64-pc-windows-gnu
+  --verify         Check the artifact and SHA-256 (always enabled).
+  -h, --help       Show this help.
+
+BRAID_CHANNELS selects minimal, vnt, easytier, rust-only, zerotier, compact,
+tailscale, tailscale-rs, netbird, cloud or embedded (default). Windows
+also needs the GNU Rust target and MinGW-w64 POSIX. CARGO_TARGET_DIR sets
+the build directory. Output: dist/braid-<version>-<os>-amd64/ with one
+executable and manifest.lock. No target executable is run during packaging.
+Optional runtime libraries are separate. See docs/SINGLE_PROCESS.md.
 EOF
 }
 
@@ -16,11 +24,21 @@ fail() {
     exit 1
 }
 
-with_rust_sidecars=false
+target=''
 while (( $# )); do
     case "$1" in
         --verify) ;;
-        --with-rust-sidecars) with_rust_sidecars=true ;;
+        --target|--target=*)
+            [[ -z "$target" ]] || fail 'specify --target only once'
+            if [[ "$1" == --target ]]; then
+                (( $# > 1 )) || fail '--target requires a Rust target triple'
+                shift
+                target=$1
+            else
+                target=${1#*=}
+            fi
+            [[ -n "$target" ]] || fail '--target requires a Rust target triple'
+            ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option $1 (see --help)" ;;
     esac
@@ -28,19 +46,62 @@ while (( $# )); do
 done
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cargo_target=${CARGO_TARGET_DIR:-"$repo/target/bundle"}
+[[ "$cargo_target" == /* ]] || cargo_target="$PWD/$cargo_target"
+export CARGO_TARGET_DIR="$cargo_target"
+# Use size optimization only in the desktop packaging pipeline.
+export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-symbols}
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+if [[ "${BRAID_TINY:-0}" == 1 ]]; then
+    export CARGO_PROFILE_RELEASE_PANIC=abort
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+    export CARGO_PROFILE_RELEASE_LTO=fat
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-Cforce-unwind-tables=no -Clink-arg=-Wl,--icf=safe"
+fi
+export LC_ALL=C
 cd "$repo"
 
 host=$(rustc -vV | sed -n 's/^host: //p')
-case "$host" in
-    *-apple-darwin) os=darwin ;;
-    *-unknown-linux-*) os=linux ;;
-    *) fail "unsupported native Rust host $host" ;;
+[[ "$host" == x86_64-unknown-linux-gnu ]] || fail "unsupported build host $host (requires x86_64 GNU/Linux)"
+target=${target:-$host}
+case "$target" in
+    x86_64-unknown-linux-gnu)
+        os=linux
+        executable=braid
+        objdump=objdump
+        format=elf64-x86-64
+        ;;
+    x86_64-pc-windows-gnu)
+        os=windows
+        executable=braid.exe
+        objdump=x86_64-w64-mingw32-objdump
+        format=pei-x86-64
+        export CC_x86_64_pc_windows_gnu=${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc-posix}
+        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-"$CC_x86_64_pc_windows_gnu"}
+        export AR_x86_64_pc_windows_gnu=${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}
+        for tool in "$CC_x86_64_pc_windows_gnu" "$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER" \
+            "$AR_x86_64_pc_windows_gnu" x86_64-w64-mingw32-dlltool x86_64-w64-mingw32-as; do
+            command -v "$tool" >/dev/null || fail "missing MinGW-w64 tool: $tool"
+        done
+        [[ $("$CC_x86_64_pc_windows_gnu" -dumpmachine) == x86_64-w64-mingw32 ]] ||
+            fail 'CC_x86_64_pc_windows_gnu must target Windows x64'
+        ;;
+    *) fail "unsupported desktop target $target (see --help)" ;;
 esac
-case "$host" in
-    x86_64-*) arch=amd64 ;;
-    aarch64-*) arch=arm64 ;;
-    *) fail "unsupported native Rust architecture ${host%%-*}" ;;
+channels=${BRAID_CHANNELS:-embedded}
+suffix="-$channels"
+tools=(cargo python3 "$objdump")
+case "$channels" in
+    embedded) suffix=''; tools+=("${PROTOC:-protoc}") ;;
+    tailscale|netbird|cloud|compact) ;;
+    easytier|rust-only) tools+=("${PROTOC:-protoc}") ;;
+    minimal|vnt|zerotier|tailscale-rs) ;;
+    *) fail "unknown channel selection $channels" ;;
 esac
+for tool in "${tools[@]}"; do
+    command -v "$tool" >/dev/null || fail "missing build tool: $tool"
+done
 
 if command -v sha256sum >/dev/null; then
     checksum=(sha256sum)
@@ -71,70 +132,61 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-package="$stage/bundle"
-bin="$package/bin"
-mkdir -p "$bin"
+# Resolve version.workspace via Cargo. Do not ask an EXE to report its version.
+version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json, sys
+cli, = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "braid-cli"]
+print(cli["version"])
+')
+[[ "$version" =~ ^[0-9][[:alnum:].+-]*$ ]] || fail "invalid braid-cli version: $version"
 
-cargo_target="$repo/target/bundle"
-cargo build --release -p braid-cli --locked --target "$host" --target-dir "$cargo_target"
-install -m 755 "$cargo_target/$host/release/braid" "$bin/braid"
-
-components=(braid braid-ts braid-nb)
-for name in braid-ts braid-nb; do
-    (
-        cd "$repo/sidecars/$name"
-        GOWORK=off GOOS="$os" GOARCH="$arch" go build -mod=readonly -o "$bin/$name" .
-    )
-done
-
-if "$with_rust_sidecars"; then
-    for name in braid-et braid-vnt braid-zt; do
-        crate="$repo/crates/$name"
-        if [[ ! -f "$crate/Cargo.toml" ]]; then
-            continue
-        fi
-        cargo build --release --locked --manifest-path "$crate/Cargo.toml" \
-            --target "$host" --target-dir "$cargo_target" --bin "$name"
-        install -m 755 "$cargo_target/$host/release/$name" "$bin/$name"
-        components+=("$name")
-    done
+if [[ "$channels" == minimal || "$channels" == vnt || "$channels" == cloud || "$channels" == compact || "$channels" == netbird ]]; then
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z}
+    export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat}
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}
+fi
+if [[ "$os" == windows ]]; then
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z}
+else
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}
+fi
+build=(--release --locked -p braid-cli --features "$channels" --bin braid
+       --target "$target" --target-dir "$cargo_target")
+if [[ "${BRAID_TINY:-0}" == 1 ]]; then
+    [[ "$os" == linux ]] || fail "BRAID_TINY requires Linux x86-64 and lld"
+    build+=(--features small-logs)
+    cargo rustc "${build[@]}" -- -C link-arg=-Wl,-z,pack-relative-relocs \
+        -C llvm-args=-enable-machine-outliner=always -C llvm-args=-enable-merge-functions \
+        -C link-arg="-Wl,-T,$repo/bundle/linux-abort.ld" -C link-arg=-Wl,--no-eh-frame-hdr
+elif [[ "$os" == linux && "${BRAID_PACK_RELR:-0}" == 1 ]]; then
+    # Optional on modern GNU/Linux. Keep older glibc build environments supported.
+    cargo rustc "${build[@]}" -- -C link-arg=-Wl,-z,pack-relative-relocs
+else
+    cargo build "${build[@]}"
 fi
 
-rust_version() {
-    local name=$1 reported_name=${2:-$1} output
-    output=$("$bin/$name" --version) || return
-    [[ "$output" == "$reported_name "* ]] || fail "invalid version output from $name: $output"
-    printf '%s\n' "${output#"$reported_name "}"
-}
+package="$stage/bundle"
+artifact="$cargo_target/$target/release/$executable"
+binary="$package/bin/$executable"
+bash bundle/stage.sh "$artifact" "$package" "$os"
+header=$("$objdump" -f "$binary")
+[[ "$header" == *"file format $format"* ]] || fail "expected a $format executable for $target"
+hash=$("${checksum[@]}" < "$binary")
+hash=${hash%% *}
+[[ "$hash" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid SHA-256 output'
+size=$(stat -c '%s' "$binary")
+[[ "$size" =~ ^[1-9][0-9]*$ ]] || fail 'empty executable'
+printf '%s  %s\n' "$hash" "$artifact" | "${checksum[@]}" --check --status ||
+    fail 'the staged executable differs from the Cargo artifact'
 
-check_version() {
-    [[ "$2" =~ ^[0-9][[:alnum:].+-]*$ ]] || fail "invalid version reported by $1: $2"
-}
+sed -e "s/__VERSION__/$version/g" -e "s/__OS__/$os/g" -e "s/__TARGET__/$target/g" \
+    -e "s/__EXE__/$executable/g" -e "s/__SIZE__/$size/g" -e "s/__SHA256__/$hash/g" \
+    bundle/manifest.yaml > "$package/manifest.lock"
 
-version=$(rust_version braid braid-cli)
-check_version braid "$version"
-manifest="$package/manifest.lock"
-printf 'version: "%s"\nos: %s\narch: %s\ncomponents:\n' "$version" "$os" "$arch" > "$manifest"
-for name in "${components[@]}"; do
-    case "$name" in
-        braid) component_version=$version ;;
-        braid-ts|braid-nb)
-            output=$("$bin/$name" --self-test)
-            printf '%s\n' "$output"
-            component_version=$(printf '%s\n' "$output" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-            ;;
-        *)
-            "$bin/$name" --self-test
-            component_version=$(rust_version "$name")
-            ;;
-    esac
-    check_version "$name" "$component_version"
-    hash=$("${checksum[@]}" < "$bin/$name")
-    printf '  %s:\n    version: "%s"\n    path: bin/%s\n    sha256: "%s"\n' \
-        "$name" "$component_version" "$name" "${hash%% *}" >> "$manifest"
-done
-
-destination="$dist/braid-$version-$os-$arch"
+echo "channel_profile: $channels" >> "$package/manifest.lock"
+cp LICENSE THIRD_PARTY_NOTICES.md docs/CHANNEL_PROFILES.md docs/CLOUD.md "$package/"
+cp -R webui/licenses "$package/web-licenses"
+destination="$dist/braid-$version-$os-amd64$suffix"
 mkdir "$destination.lock" || fail "could not lock bundle output at $destination"
 publish_lock="$destination.lock"
 if [[ -e "$destination" || -L "$destination" ]]; then
@@ -142,4 +194,4 @@ if [[ -e "$destination" || -L "$destination" ]]; then
     mv "$destination" "$stage/previous"
 fi
 mv "$package" "$destination"
-printf 'Bundle assembled and verified at %s\n' "$destination"
+printf 'Checked %s and SHA-256. Bundle assembled at %s\n' "$format" "$destination"

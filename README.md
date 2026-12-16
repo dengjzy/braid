@@ -1,6 +1,6 @@
 ![Braid — One IP. Many paths.](docs/assets/braid.svg)
 
-**English** · [简体中文](README.zh-CN.md) · [Quick start](docs/START.md) · [How it works](docs/DESIGN.md) · [Components](docs/COMPONENTS.md)
+**English** · [简体中文](README.zh-CN.md) · [Quick start](docs/START.md) · [How it works](docs/SINGLE_PROCESS.md) · [Components](docs/COMPONENTS.md)
 
 # Braid
 
@@ -25,9 +25,11 @@ Extra channels need their respective engines and network settings. Redundancy de
 
 ## What’s in this repository?
 
-The public tree contains the Rust network core, CLI, local status panel and Rust/Go channel processes. The Android client and one-scan LAN pairing are being tested separately. They are not included in this checkout.
+The embedded build runs all six channels in a single desktop process. This tree includes the Rust core, CLI, web panel, Android preview and iOS source. Android can join a desktop using a one-time QR code. Local pairing works offline. Remote pairing requires a reachable DERP relay and currently supports one relay peer per node.
 
-[Architecture](docs/DESIGN.md) · [Channel protocol](docs/SIDECAR_PROTOCOL.md) · [Upgrading](docs/UPGRADING.md)
+[Build the desktop app](docs/BUILD.md) · [Pair a phone](docs/MOBILE_RELEASES.md) · [Channel support and limits](docs/CLOUD.md)
+
+[Architecture](docs/SINGLE_PROCESS.md) · [Channel protocol](docs/SIDECAR_PROTOCOL.md) · [Upgrading](docs/UPGRADING.md)
 
 ## LAN pairing · Development preview
 

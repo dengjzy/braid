@@ -1,0 +1,199 @@
+import { ReadCode } from './ScanCode';
+import { useEffect, useRef, useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
+import { Button } from '@ui-sdk/react/button';
+import { api, post } from './api';
+import { copySetting, FormError, useSave, type SettingsServices } from './settings-form';
+import './pairing-code.css';
+
+export function PairingCode({ value }: { value: string }) {
+  const svg = useRef<SVGSVGElement>(null);
+  const [failed, setFailed] = useState(false);
+  if (value.length > 2300 || !/^braid[134]:[\w.-]+$/.test(value)) return <p className="muted">请直接复制下方的文本。</p>;
+  async function download() {
+    const code = svg.current;
+    if (!code) return;
+    setFailed(false);
+    const clone = code.cloneNode(true);
+    if (!(clone instanceof SVGSVGElement)) return;
+    const size = code.viewBox.baseVal.width * 8;
+    clone.removeAttribute('style');
+    clone.setAttribute('width',String(size));
+    clone.setAttribute('height',String(size));
+    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(clone)], {type:'image/svg+xml'}));
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw Error();
+      ctx.drawImage(img,0,0);
+      const link = document.createElement('a');
+      link.download = 'Braid-invite.png';
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    } catch { setFailed(true); }
+    finally { URL.revokeObjectURL(url); }
+  }
+  return <div className="share-qr">
+    <QRCodeSVG ref={el => {
+      svg.current = el;
+      if (el?.viewBox?.baseVal) el.style.width = Math.max(192, el.viewBox.baseVal.width * 4) + 'px';
+    }} className="pair-code" value={value} level="M" marginSize={4} size={248} role="img" aria-label="本机配对二维码" />
+    <Button type="button" data-variant="ghost" onClick={() => void download()}>保存高清二维码</Button>
+    {failed && <FormError>保存失败，请复制下方文本。</FormError>}
+  </div>;
+}
+
+function ManualCards({toaster,onClose,initialCard,refresh}: Pick<SettingsServices,'toaster'> & {onClose:()=>void; initialCard?:string; refresh?: SettingsServices['refresh']}) {
+  const [card,setCard] = useState('');
+  const [other,setOther] = useState(initialCard ?? '');
+  const [confirmed,setConfirmed] = useState(false);
+  const action = useSave(toaster);
+  function change(value:string) {
+    setOther(value.trim());
+    setConfirmed(false);
+    action.clearError();
+  }
+  return <div className="settings-stack settings-ticket-content">
+    <p className="muted">双方各自保存对方的设备卡片。卡片含公开地址与公钥，可重复使用，请只与可信设备交换。</p>
+    {card ? <>
+      <PairingCode value={card}/>
+      <Button onClick={()=>void copySetting(card,'本机设备卡片',toaster)}>复制本机设备卡片</Button>
+    </> : <Button disabled={action.pending} onClick={()=>void action.run(async()=>{
+      const value = await api<{card:string}>('/api/card');
+      if (!value.card?.startsWith('braid3:')) throw Error('未取得本机设备卡片');
+      setCard(value.card);
+    })}>显示本机设备卡片</Button>}
+    <label>对方的设备卡片
+      <textarea className="pair-input mono" value={other} disabled={action.pending} autoComplete="off" spellCheck={false}
+        placeholder="braid3:…" onChange={e=>change(e.target.value)} />
+    </label>
+    <ReadCode mobileOnly onRead={change} disabled={action.pending}/>
+    {other && <label><input type="checkbox" checked={confirmed} disabled={action.pending} onChange={e=>setConfirmed(e.target.checked)}/> 我已通过可信渠道核对对方，允许添加这台设备</label>}
+    <FormError>{other && other===card ? '请使用对方的卡片。' : action.error}</FormError>
+    <Button className="primary" disabled={!confirmed || !other.startsWith('braid3:') || other===card || action.pending}
+      data-agent-confirm="保存对方的设备卡片并修改本机配对设置"
+      onClick={()=>void action.run(async()=>{
+        await post('/api/card',{card:other});
+        void refresh?.();
+        toaster.success('已保存设备卡片',{description:'请重启 Braid 生效，并确认对方也已保存本机卡片。'});
+        onClose();
+      })}>保存对方卡片</Button>
+  </div>;
+}
+
+type Invitation = {code:string; control:string; until:number};
+type PairStatus = {state:string; device?:{name:string;ip:string;check:string;id:string}};
+
+export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
+  const [manual,setManual] = useState(!!props.initialCard);
+  const [invite,setInvite] = useState<Invitation>();
+  const [status,setStatus] = useState<PairStatus>({state:''});
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  const [remote,setRemote]=useState(false);
+  const [origin,setOrigin]=useState('');
+  const [stun,setStun]=useState('');
+  const [choices,setChoices]=useState<string[]>([]);
+  const [remaining,setRemaining] = useState(180);
+  const callbacks = useRef(props);
+  callbacks.current = props;
+  useEffect(()=>{
+    if(!invite) return;
+    let closed = false;
+    let timer:number;
+    async function poll(current:Invitation) {
+      try {
+        const next = await post<PairStatus>('/api/pair',{action:'poll',control:current.control});
+        if(closed) return;
+        setStatus(next);
+        setRemaining(Math.max(0,current.until-Math.floor(Date.now()/1000)));
+        if(next.state==='approved'){
+          callbacks.current.toaster.success('已允许加入，正在连接');
+          callbacks.current.onClose();
+          void callbacks.current.refresh?.();
+          return;
+        }
+        if(['denied','expired','failed'].includes(next.state)){
+          setError(next.state==='denied'?'已拒绝加入':next.state==='expired'?'二维码已过期':'配对中断，请核实中继是否可用，并检查设备列表');
+          setInvite(undefined);
+          setBusy(false);
+          return;
+        }
+        timer=window.setTimeout(()=>void poll(current),650);
+      }catch{
+        if(!closed){setError('无法查询配对进度，请检查电脑网络和设备列表');setInvite(undefined);setBusy(false);}
+      }
+    }
+    void poll(invite);
+    return ()=>{closed=true;window.clearTimeout(timer);void post('/api/pair',{action:'cancel',control:invite.control}).catch(()=>{});};
+  },[invite]);
+
+  async function directory(){
+    setBusy(true);
+    setError('');
+    try{
+      const {url}=await post<{url:string}>('/api/pair',{action:'directory'});
+      const res=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(7000)});
+      if(!res.ok)throw Error();
+      const map=await res.json();
+      const hosts:string[]=[];
+      for(const id of Object.keys(map.Regions)){
+        for(const node of map.Regions[id].Nodes){
+          if(typeof node.HostName==='string' && /^[a-z0-9.-]+$/i.test(node.HostName))hosts.push(new URL('//'+node.HostName,url).origin);
+        }
+      }
+      if(!hosts.length)throw Error();
+      setChoices(hosts);
+      setOrigin(hosts[0]);
+    }catch{setError('无法获取 Tailcat 目录，请检查网络或手动输入可信中继域名。');}
+    finally{setBusy(false);}
+  }
+  async function submit(action:'start'|'deny'|'approve'){
+    if(busy)return;
+    setBusy(true);
+    setError('');
+    try{
+      if(action==='start'){
+        setStatus({state:'connecting'});
+        const options=remote?{remote:{origin:origin.trim(),stun:stun.split(/[,，\s]+/).filter(Boolean)}}:{};
+        setInvite(await post<Invitation>('/api/pair',{action,...options}));
+        setBusy(false);
+      }else{
+        await post('/api/pair',{action,control:invite?.control,request:status.device?.id});
+      }
+    }catch(e){
+      setBusy(false);
+      setInvite(undefined);
+      setError(e instanceof Error?e.message:'请检查网络后重试');
+    }
+  }
+  if(manual)return <ManualCards {...props}/>;
+  const device=status.device;
+  if(!invite)return <>
+    {error && <FormError>{error}</FormError>}
+    <label className="online-choice"><input type="checkbox" checked={remote} disabled={busy} onChange={e=>{setRemote(e.target.checked);setError('');}}/> 异地加入 · 手机使用流量或其他 Wi-Fi</label>
+    {remote && <div className="online-pair">
+      <p className="muted">双方会连接所选中继。仅配对可信设备，每台电脑目前支持一台中继设备。</p>
+      <Button disabled={busy} onClick={()=>void directory()}>从 Tailcat 加载中继目录</Button>
+      {choices.length>0 && <select aria-label="中继节点" value={origin} onChange={e=>setOrigin(e.target.value)}>{choices.map(host=><option key={host}>{host}</option>)}</select>}
+      <label>中继地址<input value={origin} placeholder="请输入完整的 HTTPS 地址" onChange={e=>setOrigin(e.target.value)}/></label>
+      <label>STUN · 可选，多个地址用逗号分隔<input value={stun} placeholder="域名:端口" onChange={e=>setStun(e.target.value)}/></label>
+      <Button data-variant="ghost" onClick={()=>setStun('stun.cloudflare.com:3478')}>使用 Cloudflare STUN 尝试直连</Button>
+    </div>}
+    <Button disabled={busy || (remote && !origin.trim())} onClick={()=>void submit('start')}>生成一次性二维码</Button>
+    <Button data-variant="ghost" disabled={busy} onClick={()=>setManual(true)}>手动交换卡片</Button>
+  </>;
+  if(status.state==='connecting')return <p>正在准备安全连接…</p>;
+  if(device)return <div>
+    <p>{device.name} · {device.ip} 请求加入</p>
+    <h2>{device.check}</h2>
+    <p>请核对手机上的六位数字。数字不一致或不认识这台设备，请拒绝。</p>
+    <Button disabled={busy} onClick={()=>void submit('deny')}>拒绝</Button>
+    <Button disabled={busy} data-agent-confirm="true" onClick={()=>void submit('approve')}>允许加入</Button>
+  </div>;
+  return <><PairingCode value={invite.code}/><p>仅限一台手机 · {remaining} 秒后失效，请勿转发</p></>;
+}

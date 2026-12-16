@@ -1,0 +1,240 @@
+use super::*;
+use stun_bytes::ByteMsg;
+
+const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+pub(super) struct Nat {
+    server: SocketAddr,
+    resolved: Option<tokio::sync::watch::Receiver<Vec<SocketAddr>>>,
+    cursor: usize,
+    id: [u8; 12],
+    sent: Option<Instant>,
+    next: Instant,
+    mapped: Option<(SocketAddr, Instant)>,
+    last: HashMap<String, Instant>,
+}
+impl Nat {
+    pub(super) fn new(server: SocketAddr) -> Self {
+        Self {
+            server,
+            resolved: None,
+            cursor: 0,
+            id: [0; 12],
+            sent: None,
+            next: Instant::now(),
+            mapped: None,
+            last: HashMap::new(),
+        }
+    }
+    pub(super) fn configured(config: &crate::config::DirectConfig) -> Option<Self> {
+        if config.stun_servers.is_empty() {
+            return config.stun.map(Self::new);
+        }
+        let servers = config
+            .stun_servers
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>();
+        let fallback = config.stun;
+        let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+        tokio::spawn(async move {
+            loop {
+                let mut list = fallback.into_iter().collect::<Vec<_>>();
+                let mut lookups = tokio::task::JoinSet::new();
+                for host in servers.clone() {
+                    lookups.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(host))
+                            .await
+                            .ok()?
+                            .ok()?
+                            .find(|a| a.is_ipv4() && suitable(*a))
+                    });
+                }
+                while let Some(r) = lookups.join_next().await {
+                    if let Ok(Some(addr)) = r {
+                        if !list.contains(&addr) {
+                            list.push(addr);
+                        }
+                    }
+                }
+                list.sort();
+                let delay = if list.is_empty() { 5 } else { 90 };
+                if tx.send(list).is_err() {
+                    return;
+                }
+                tokio::select! {_=tx.closed()=>return,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
+            }
+        });
+        let mut nat = Self::new(fallback.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))));
+        nat.resolved = Some(rx);
+        Some(nat)
+    }
+    fn request(&mut self, now: Instant) -> [u8; 20] {
+        self.id = rand::random();
+        self.sent = Some(now);
+        let mut b = [0; 20];
+        b[1] = 1;
+        b[4..8].copy_from_slice(&COOKIE);
+        b[8..].copy_from_slice(&self.id);
+        b
+    }
+    fn response(&self, bytes: &[u8], now: Instant) -> Option<SocketAddr> {
+        let m = ByteMsg::from(bytes);
+        if now.duration_since(self.sent?) > Duration::from_secs(4)
+            || m.typ()? != &[1, 1]
+            || bytes.get(4..8)? != &COOKIE
+            || bytes.get(8..20)? != &self.id
+            || m.attrs()?.len() + 20 != bytes.len()
+        {
+            return None;
+        }
+        let mut a = m.attrs()?;
+        while !a.is_empty() {
+            let n = u16::from_be_bytes(a.get(2..4)?.try_into().ok()?) as usize;
+            let v = a.get(4..4 + n)?;
+            if a[..2] == [0, 32] {
+                let port = u16::from_be_bytes(v.get(2..4)?.try_into().ok()?) ^ 0x2112;
+                let mut ip = [0; 16];
+                for (i, (&b, k)) in v[4..]
+                    .iter()
+                    .zip(COOKIE.into_iter().chain(self.id))
+                    .enumerate()
+                {
+                    ip[i] = b ^ k;
+                }
+                let ip = match (v[1], n) {
+                    (1, 8) => IpAddr::V4(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])),
+                    (2, 20) => IpAddr::V6(ip.into()),
+                    _ => return None,
+                };
+                return Some(SocketAddr::new(ip, port));
+            }
+            a = a.get(4 + n.next_multiple_of(4)..)?;
+        }
+        None
+    }
+    fn current(&self, now: Instant) -> Option<SocketAddr> {
+        self.mapped
+            .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(40))
+            .map(|p| p.0)
+    }
+}
+fn suitable(a: SocketAddr) -> bool {
+    if a.port() == 0 || a.ip().is_multicast() || a.ip().is_loopback() || a.ip().is_unspecified() {
+        return false;
+    }
+    match a.ip() {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && ip.octets()[0] != 0
+                && ip.octets()[0] < 224
+                && !(ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+impl EngineActor {
+    pub(super) fn stun_tick(&mut self, now: Instant) {
+        let Some(s) = self.nat.as_mut() else { return };
+        if now < s.next {
+            return;
+        }
+        if let Some(rx) = &s.resolved {
+            let servers = rx.borrow();
+            if servers.is_empty() {
+                return;
+            }
+            if s.sent.is_some() || !servers.contains(&s.server) {
+                s.server = servers[s.cursor % servers.len()];
+                s.cursor = s.cursor.wrapping_add(1);
+            }
+        }
+        s.next = now
+            + Duration::from_secs(if s.current(now).is_some() && s.sent.is_none() {
+                15
+            } else {
+                4
+            });
+        let addr = s.server;
+        let req = s.request(now);
+        self.send(Path::new(DriverKind::Direct, addr), &req);
+    }
+    pub(super) async fn stun_input(&mut self, path: Path, b: &[u8], now: Instant) -> bool {
+        let Some(s) = self.nat.as_mut() else {
+            return false;
+        };
+        if path.driver != DriverKind::Direct
+            || path.addr != s.server
+            || b.get(4..8) != Some(&COOKIE)
+        {
+            return false;
+        }
+        if let Some(addr) = s.response(b, now).filter(|a| suitable(*a)) {
+            s.sent = None;
+            s.mapped = Some((addr, now));
+            tracing::debug!("STUN mapping verified");
+            for peer in self.peers.keys().cloned().collect::<Vec<_>>() {
+                if let Some(p) = self.control_path_for(&peer) {
+                    self.send_control_on(&peer, p, &ControlMessage::Candidate { addr, reply: true })
+                        .await
+                }
+            }
+        }
+        true
+    }
+    pub(super) async fn punch(
+        &mut self,
+        name: &str,
+        path: Path,
+        addr: SocketAddr,
+        reply: bool,
+        now: Instant,
+    ) {
+        if self.lan_candidate(name, addr, now) {
+            return;
+        }
+        let Some(s) = self.nat.as_mut() else { return };
+        if !suitable(addr)
+            || s.last
+                .get(name)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(2))
+        {
+            return;
+        }
+        s.last.insert(name.to_owned(), now);
+        if let (true, Some(local)) = (reply, s.current(now)) {
+            self.send_control_on(
+                name,
+                path,
+                &ControlMessage::Candidate {
+                    addr: local,
+                    reply: false,
+                },
+            )
+            .await
+        }
+        if let Some((_, frame)) = self.admin_probe(name, now) {
+            let queued = self.send(Path::new(DriverKind::Direct, addr), &frame);
+            tracing::debug!(queued, "Direct candidate probe");
+        }
+    }
+}
+#[test]
+fn transaction_and_bounds() {
+    let now = Instant::now();
+    let mut s = Nat::new("127.0.0.1:3478".parse().unwrap());
+    let mut b = s.request(now).to_vec();
+    b[0] = 1;
+    b[3] = 12;
+    b.extend([0, 32, 0, 8, 0, 1, 0x21, 0x13, 0x20, 0x10, 0xa7, 0x46]);
+    assert_eq!(s.response(&b, now), Some("1.2.3.4:1".parse().unwrap()));
+    for n in 0..b.len() {
+        assert_eq!(s.response(&b[..n], now), None)
+    }
+    assert!(s.response(&b, now + Duration::from_secs(5)).is_none());
+    b[9] ^= 1;
+    assert!(s.response(&b, now).is_none());
+    assert!(!suitable("127.0.0.1:44".parse().unwrap()));
+}

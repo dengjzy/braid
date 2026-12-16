@@ -4,6 +4,7 @@ use if_addrs::{get_if_addrs, IfAddr};
 use ipnet::Ipv4Net;
 use std::{io, net::Ipv4Addr};
 use tokio::sync::{mpsc, Mutex};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
 /// An IP packet device. A successful read returns one complete packet.
@@ -97,11 +98,13 @@ impl PacketDevice for ChannelPacketDevice {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct TunDevice {
     device: AsyncDevice,
     mtu: u16,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl TunDevice {
     /// Create and bring up the host L3 interface. Call within a Tokio runtime.
     pub fn new(ip: Ipv4Addr, cidr: Ipv4Net, mtu: u16) -> io::Result<Self> {
@@ -127,8 +130,11 @@ impl TunDevice {
             .mtu(mtu)
             .enable(true);
         // macOS allocates an available utun name.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let builder = builder.name("braid0");
+        // tun-rs applies mtu() to both families on Windows. Windows rejects sub-1280 IPv6 MTUs.
+        #[cfg(windows)]
+        let builder = builder.mtu_v6(mtu.max(1280));
         Ok(Self {
             device: builder.build_async()?,
             mtu,
@@ -140,6 +146,7 @@ impl TunDevice {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[async_trait]
 impl PacketDevice for TunDevice {
     async fn read_packet(&self, packet: &mut [u8]) -> io::Result<usize> {
@@ -239,6 +246,9 @@ mod tests {
     fn overlap_detection_ignores_distant_subnets() {
         let overlay: Ipv4Net = "10.173.0.0/16".parse().unwrap();
         assert!(!subnets_overlap(overlay, "192.0.2.0/23".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "198.18.0.0/30".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "127.0.0.0/8".parse().unwrap()));
+        assert!(!subnets_overlap(overlay, "169.254.0.0/16".parse().unwrap()));
         assert!(subnets_overlap(overlay, "10.173.4.0/24".parse().unwrap()));
     }
 }

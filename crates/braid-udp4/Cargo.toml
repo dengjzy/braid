@@ -1,0 +1,8 @@
+[package]
+name = "braid-udp4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pnet_packet = "0.35"

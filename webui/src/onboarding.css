@@ -1,0 +1,62 @@
+.start-options {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:16px;
+  margin:20px 0;
+}
+.start-options > div {
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  padding:20px;
+  border:1px solid var(--hp-border);
+  border-radius:16px;
+  background:var(--hp-surface);
+}
+.start-options strong { font-size:17px; font-weight:650; }
+.start-options p, .auto-path, .connection-help p, .peer-help, .scan-code small {
+  color:var(--braid-muted);
+  line-height:1.65;
+  font-size:13px;
+  margin:0;
+}
+.start-options p { margin-bottom:auto; }
+.desk.desk .start-options button { width:100%; justify-content:center; min-height:44px; }
+.auto-path,.connection-help,.help-actions,.scan-actions { display:flex; align-items:center; gap:8px; }
+.auto-path svg { width:18px; flex:none; color:var(--braid-accent); }
+.connection-help,.peer-help {
+  padding:14px;
+  margin:12px 0;
+  background:var(--braid-surface-subtle);
+  border-radius:12px;
+  justify-content:space-between;
+  flex-wrap:wrap;
+}
+.desk.desk .connection-help button {
+  color:var(--braid-accent);
+  background:var(--braid-surface);
+  border:1px solid var(--braid-line);
+  padding:8px 12px;
+  border-radius:10px;
+  min-height:var(--control-height);
+}
+.scan-code { display:grid; gap:8px; min-width:0; }
+.scan-code video { width:100%; max-height:240px; background:var(--braid-bg); border-radius:12px; }
+.scan-actions { flex-wrap:wrap; }
+.scan-actions button { flex:1 1 150px; justify-content:center; }
+@media(max-width:650px) {
+  .start-options {grid-template-columns:1fr;gap:10px;margin:12px 0;}
+  .start-options > div {padding:14px;gap:6px;}
+}
+.desk.desk[data-first=true] .hp-list { margin-top: 20px; }
+@media (max-width: 650px) {
+  .desk.desk[data-first=true] .hp-list { margin-top: 12px; }
+  .desk.desk[data-first=true] .hp-welcome { padding: 15px; }
+  .desk.desk[data-first=true] .hp-welcome-head { margin-bottom: 8px; }
+  .desk.desk[data-first=true] .hp-welcome h3 { font-size: 18px; }
+  .desk.desk[data-first=true] .hp-hero { padding: 12px 16px; }
+  .desk.desk[data-first=true] .hp-info { display: none; }
+  .desk.desk[data-first=true] .hp-lead { margin-bottom: 8px; font-size: 13px; }
+  .start-options > div { padding: 10px; }
+  .start-options strong { font-size: 15px; }
+}

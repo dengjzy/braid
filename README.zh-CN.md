@@ -1,6 +1,6 @@
 ![Braid — One IP. Many paths.](docs/assets/braid.svg)
 
-[English](README.md) · **简体中文** · [两台设备快速上手](docs/START.md) · [架构设计](docs/DESIGN.md) · [源码导览](docs/COMPONENTS.md)
+[English](README.md) · **简体中文** · [两台设备快速上手](docs/START.md) · [架构设计](docs/SINGLE_PROCESS.md) · [源码导览](docs/COMPONENTS.md)
 
 # Braid
 
@@ -25,9 +25,11 @@
 
 ## 当前版本
 
-公开仓库包含 Rust 网络核心、命令行工具、本地状态面板及 Rust / Go 通道进程。Android 客户端和局域网扫码加入正在独立测试，当前公开源码尚未包含这两项功能。
+完整版桌面端在一个进程内运行六个通道。仓库包含 Rust 核心、命令行工具、网页面板、Android 预览版和 iOS 源码。Android 可用一次性二维码加入电脑所在的网络。局域网配对可以离线完成，异地配对需要双方可达的 DERP 中继，目前每个节点支持一个中继对端。
 
-[技术设计](docs/DESIGN.md) · [通道协议](docs/SIDECAR_PROTOCOL.md) · [升级说明](docs/UPGRADING.md)
+[桌面端构建](docs/BUILD.md) · [手机配对](docs/MOBILE_RELEASES.md) · [通道支持范围](docs/CLOUD.md)
+
+[技术设计](docs/SINGLE_PROCESS.md) · [通道协议](docs/SIDECAR_PROTOCOL.md) · [升级说明](docs/UPGRADING.md)
 
 ## 局域网配对 · 开发预览
 

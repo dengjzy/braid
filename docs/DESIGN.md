@@ -1,3 +1,5 @@
+> 历史设计草案。当前运行方式和通道范围以 [CHANNEL_PROFILES.md](CHANNEL_PROFILES.md) 及 [CLOUD.md](CLOUD.md) 为准。
+
 # Braid 设计文档 v3
 
 > **Braid**：把多股绳编成一根，任何一股断了，绳子还在。

@@ -1,0 +1,26 @@
+[package]
+name="braid-netbird"
+version="0.1.0"
+edition="2021"
+license="MIT OR Apache-2.0"
+
+[dependencies]
+anyhow="1"
+base64="0.22"
+braid-identity={path="../braid-identity",features=["netbird"]}
+braid-udp4={path="../braid-udp4"}
+braid-proto={path="../braid-proto"}
+boringtun={package="boringtun-easytier",version="0.6.1",default-features=false}
+tokio={version="1",features=["macros","net","rt","sync","time"]}
+tonic={version="0.12",default-features=false,features=["channel","codegen","prost","tls-webpki-roots"]}
+prost="0.13"
+tokio-tungstenite={version="0.26",features=["rustls-tls-webpki-roots"]}
+futures-util={version="0.3",features=["sink"]}
+sha2="0.10"
+rand="0.8"
+x25519-dalek={version="2",features=["static_secrets"]}
+ed25519-dalek="2"
+tempfile="3"
+zeroize="1"
+rustls={version="0.23",default-features=false,features=["ring","std"]}
+is = "0.12.1"

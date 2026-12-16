@@ -8,12 +8,12 @@ This Linux example runs two **Direct** nodes on the same LAN. It tests the encry
 
 ## 1. Build on both machines · 两端编译
 
-Use a recent stable Rust toolchain, a C toolchain and a fresh checkout on each computer. Fetching source and build dependencies requires network access. Run the commands from the repository root in Bash.
+Use a recent stable Rust toolchain, a C toolchain, GNU patch, protoc and a fresh checkout on each computer. Fetching source and build dependencies requires network access. Run the commands from the repository root in Bash.
 
-两端准备 Rust 稳定版、C 编译环境和一份新源码。在仓库根目录用 Bash 执行以下命令。下载代码和构建依赖需要联网。
+两端准备 Rust 稳定版、C 编译环境、GNU patch、protoc 和一份新源码。在仓库根目录用 Bash 执行以下命令。下载代码和构建依赖需要联网。
 
 ```sh
-cargo build --locked -p braid-cli --bin braid
+cargo build --locked -p braid-cli --features embedded --bin braid
 export PATH="$PWD/target/debug:$PATH"
 umask 077
 mkdir -m 700 braid-demo && cd braid-demo
@@ -74,6 +74,6 @@ Look for a Direct path and actual replies. If none arrive, check Wi-Fi client is
 
 确认 Direct 路径有实际回包。超时时检查 Wi-Fi 设备隔离、局域网地址和 UDP 防火墙规则。两端按 Ctrl+C 停止。
 
-**Scope** — With `--no-tun`, system ping and SSH do not use this test network. For application traffic, review the [network design](DESIGN.md) and configure a TUN interface with appropriate system permissions.
+**Scope** — With `--no-tun`, system ping and SSH do not use this test network. For application traffic, review the [network design](SINGLE_PROCESS.md) and configure a TUN interface with appropriate system permissions.
 
-**适用范围** — `--no-tun` 模式只验证 Braid 自身通信。要让系统 ping 和 SSH 使用虚拟网络，请先阅读[网络设计](DESIGN.md)，再以适当权限启用 TUN。
+**适用范围** — `--no-tun` 模式只验证 Braid 自身通信。要让系统 ping 和 SSH 使用虚拟网络，请先阅读[网络设计](SINGLE_PROCESS.md)，再以适当权限启用 TUN。

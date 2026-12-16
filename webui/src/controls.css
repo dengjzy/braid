@@ -1,0 +1,105 @@
+:root {
+  --control-height: 38px;
+  --control-radius: 10px;
+  --control-ring: 2px solid var(--braid-accent);
+}
+@media (max-width: 760px), (pointer: coarse) {
+  :root { --control-height: 44px; }
+}
+:is(.settings-dialog, .settings-form-actions, .egress-actions, .top-actions) button:not([role=tab],[role=switch]),
+.egress .egress-peer select {
+  min-height: var(--control-height);
+  border-radius: var(--control-radius);
+}
+:is(.settings-dialog, .settings-toggle, .egress, .top-actions) :is(button,input,textarea,select):focus-visible {
+  outline: var(--control-ring);
+  outline-offset: 2px;
+}
+:is(.settings-dialog, .settings-form-actions, .egress-actions, .top-actions) button.primary:not(:disabled) {
+  background: var(--braid-accent);
+  color: var(--braid-surface);
+  border-color: transparent;
+}
+:is(.settings-dialog, .settings-form-actions, .egress-actions, .top-actions) button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb,var(--braid-accent) 88%,var(--braid-text));
+}
+.settings-toggle[data-slot=field] { min-height: 60px; background: var(--braid-surface); }
+.settings-toggle:has([role=switch][aria-checked=true]) {
+  border-color: color-mix(in srgb,var(--braid-accent) 38%,var(--braid-line));
+  background: color-mix(in srgb,var(--braid-accent-soft) 48%,var(--braid-surface));
+}
+.settings-toggle [role=switch] { flex-shrink: 0; position: relative; }
+.settings-toggle [role=switch]::after { content:""; position:absolute; inset:-10px -6px; }
+.settings-toggle [role=switch][aria-checked=true] { background: var(--braid-accent); }
+.egress .egress-choices label { min-height: 72px; }
+.egress .egress-choices label:has(input:checked) { box-shadow: inset 0 0 0 1px var(--braid-accent); }
+.egress .egress-choices input { width: 18px; height: 18px; }
+.egress .egress-lan { min-height: var(--control-height); }
+.ticket-dialog.settings-dialog[data-slot=dialog-content]:not([hidden]) {
+  gap: 12px;
+  padding: clamp(16px,4vw,24px);
+  background: var(--braid-surface);
+  color: var(--braid-text);
+  border: 1px solid var(--braid-line);
+  border-radius: 18px;
+  grid-template-columns: minmax(0,1fr);
+}
+.ticket-dialog [data-slot=dialog-title] { padding-inline-end: 48px; font-size: 21px; font-weight: 650; }
+.ticket-dialog button.ticket-close {
+  position: absolute;
+  inset: 10px 10px auto auto;
+  display: grid;
+  place-items: center;
+  width: var(--control-height);
+  height: var(--control-height);
+  padding: 0;
+  color: var(--braid-muted);
+  background: transparent;
+  border: none;
+}
+.ticket-dialog button.ticket-close:hover { background: var(--braid-hover); }
+.ticket-close svg { width: 18px; height: 18px; }
+.ticket-dialog .settings-tabs[data-slot=tabs-list] {
+  display:grid;
+  grid-template-columns: 1fr 1.3fr .9fr;
+  gap: 2px;
+  padding: 4px;
+  width: 100%;
+  background: var(--braid-surface-subtle);
+  border-radius: 12px;
+  border: none;
+}
+.ticket-dialog .settings-tabs [role=tab] {
+  min-width: 0;
+  min-height: var(--control-height);
+  justify-content: center;
+  padding: 4px 1px;
+  font-size: clamp(12px,3vw,14px);
+  border: none;
+  border-radius: 9px;
+  color: var(--braid-muted);
+}
+.ticket-dialog .settings-tabs [aria-selected=true] {
+  background: var(--braid-surface);
+  color: var(--braid-accent);
+  box-shadow: 0 1px 4px color-mix(in srgb,var(--braid-text) 12%,transparent);
+}
+.ticket-dialog .pair-code { max-width: 100%; height: auto; outline: 1px solid var(--braid-line); }
+.ticket-dialog .sync-notice { margin: 0; padding-top: 12px; border-top: 1px solid var(--braid-line); font-size: 12px; color: var(--braid-muted); }
+.ticket-dialog .actions button.primary:only-child { width: 100%; justify-content: center; }
+.ticket-dialog dl.ticket-details {
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr);
+  gap: 3px 14px;
+  padding: 10px 12px;
+  margin: 0;
+  background: var(--braid-surface-subtle);
+  border-radius: var(--control-radius);
+  font-size: 12px;
+}
+.ticket-dialog dl.ticket-details dt { color: var(--braid-muted); }
+.ticket-dialog dl.ticket-details dd { margin: 0; overflow-wrap: anywhere; }
+.ticket-dialog [data-slot=textarea][readonly] { min-height: 52px; height: 52px; }
+.ticket-dialog .settings-ticket-content { gap: 10px; }
+.share-qr { min-width: 0; text-align: center; }
+.share-qr button { margin-top: 6px; color: var(--braid-accent); }

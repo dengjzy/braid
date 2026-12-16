@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, not(feature = "single-process")))]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -130,6 +130,27 @@ async fn sidecar_rejects_a_hash_mismatch_before_executing() {
     supervisor.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn stop_during_startup_releases_child_and_control_socket() {
+    let fixture = Fixture::new();
+    let mut options = fixture.options();
+    options
+        .driver_config
+        .insert("stall_start".into(), json!(true));
+    let supervisor = SidecarSupervisor::spawn(options).await.unwrap();
+    wait_until(|| fixture.state.join("started").is_file()).await;
+    let starting = supervisor.snapshot();
+    let pid = starting.pid.unwrap();
+    assert!(starting.start.is_none());
+
+    timeout(DEADLINE, supervisor.stop()).await.unwrap().unwrap();
+    assert!(supervisor.snapshot().pid.is_none());
+    assert_eq!(fs::read_dir(&fixture.sockets).unwrap().count(), 0);
+    if cfg!(target_os = "linux") {
+        assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+    }
+}
+
 async fn wait_until(condition: impl Fn() -> bool) {
     timeout(DEADLINE, async {
         while !condition() {
@@ -151,7 +172,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         // Darwin's Unix socket paths are limited to 104 bytes.
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tempfile::tempdir().unwrap();
         let sockets = root.path().join("sock");
         let state = root.path().join("state");
         let script = root.path().join("sidecar");
@@ -181,6 +202,7 @@ impl Fixture {
             state_dir: self.state.clone(),
             listen_port: 7733,
             driver_config: Default::default(),
+            env: Default::default(),
         }
     }
 }
@@ -214,6 +236,11 @@ fn mock_sidecar_process() {
         0o700
     );
     fs::write(state.join("started"), b"start").unwrap();
+    if params.driver_config.get("stall_start") == Some(&json!(true)) {
+        loop {
+            std::thread::park();
+        }
+    }
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     udp.set_read_timeout(Some(DEADLINE)).unwrap();
     udp.connect(params.core_data_addr).unwrap();

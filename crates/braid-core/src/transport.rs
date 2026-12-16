@@ -1,60 +1,19 @@
-//! UDP underlays and the local sidecar control and data planes.
+//! Direct UDP and transport configuration. The source-only supervisor and all
+//! channel IPC are excluded from the single-process build.
 
+use braid_proto::rpc::StartResult;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+#[cfg(not(feature = "single-process"))]
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
+#[cfg(not(feature = "single-process"))]
 use tokio::net::UdpSocket;
 
-pub struct DirectTransport {
-    socket: UdpSocket,
-    dual_stack: bool,
-}
-
-impl DirectTransport {
-    pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let dual_stack = addr.ip() == Ipv6Addr::UNSPECIFIED;
-        let socket = if dual_stack {
-            let socket = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )?;
-            socket.set_only_v6(false)?;
-            socket.set_nonblocking(true)?;
-            socket.bind(&addr.into())?;
-            UdpSocket::from_std(socket.into())?
-        } else {
-            UdpSocket::bind(addr).await?
-        };
-        Ok(Self { socket, dual_stack })
-    }
-
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
-    }
-
-    pub async fn send_to(&self, packet: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        let addr = match addr {
-            SocketAddr::V4(ipv4) if self.dual_stack => {
-                SocketAddr::new(ipv4.ip().to_ipv6_mapped().into(), ipv4.port())
-            }
-            addr => addr,
-        };
-        self.socket.send_to(packet, addr).await
-    }
-
-    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (len, addr) = self.socket.recv_from(buffer).await?;
-        let addr = match addr {
-            SocketAddr::V6(ipv6) => ipv6
-                .ip()
-                .to_ipv4_mapped()
-                .map_or(addr, |ip| SocketAddr::new(ip.into(), ipv6.port())),
-            addr => addr,
-        };
-        Ok((len, addr))
-    }
-}
+pub use braid_direct::{DirectTransport, BRAID_FWMARK};
 
 /// Read one bounded NDJSON record, keeping partial bytes across cancellation.
 /// The caller clears the buffer after consuming a complete record.
@@ -93,12 +52,38 @@ pub(crate) async fn read_ndjson_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(unix)]
-pub use sidecar::{SidecarOptions, SidecarSnapshot, SidecarSupervisor};
+/// Compatibility options. Embedded channels use only their node, state,
+/// port and driver settings. An executable pin cannot be honored in-process.
+#[derive(Clone)]
+pub struct SidecarOptions {
+    pub binary: PathBuf,
+    pub sha256: Option<String>,
+    pub socket_dir: PathBuf,
+    pub node_name: String,
+    pub state_dir: PathBuf,
+    pub listen_port: u16,
+    pub driver_config: Map<String, Value>,
+    pub env: BTreeMap<String, String>,
+}
 
-#[cfg(unix)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SidecarSnapshot {
+    pub pid: Option<u32>,
+    pub start: Option<StartResult>,
+    pub restart_count: u64,
+    pub restart_delay_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub sha256: Option<String>,
+    /// Credential expiry reported by the engine (RFC 3339), when it has one.
+    pub key_expiry: Option<String>,
+}
+
+#[cfg(not(feature = "single-process"))]
+pub use sidecar::SidecarSupervisor;
+
+#[cfg(not(feature = "single-process"))]
 mod sidecar {
-    use super::{io, read_ndjson_line, SocketAddr, UdpSocket};
+    use super::{io, read_ndjson_line, SidecarOptions, SidecarSnapshot, SocketAddr, UdpSocket};
     use anyhow::{anyhow, bail, ensure, Context, Result};
     use braid_proto::ipc::{IpcDatagram, IPC_TOKEN_LEN, IPV6_HEADER_LEN, MAX_IPC_PAYLOAD};
     use braid_proto::rpc::{
@@ -106,19 +91,26 @@ mod sidecar {
         Request, Response, StartParams, StartResult, StatusResult, StopResult,
     };
     use rand::{rngs::OsRng, RngCore};
-    use serde::{de::DeserializeOwned, Serialize};
-    use serde_json::{Map, Value};
+    use serde::de::DeserializeOwned;
     use sha2::{Digest, Sha256};
+    use std::future::Future;
     use std::net::Ipv4Addr;
+    use std::ops::ControlFlow;
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+    #[cfg(unix)]
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+    #[cfg(windows)]
+    use tokio::net::windows::named_pipe::{NamedPipeServer as ControlStream, ServerOptions};
+    #[cfg(unix)]
+    use tokio::net::{UnixListener, UnixStream as ControlStream};
     use tokio::process::{Child, Command};
     use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
     use tokio::time::{sleep, timeout, Instant};
@@ -129,28 +121,6 @@ mod sidecar {
     const STOP_TIMEOUT: Duration = Duration::from_secs(3);
     const MIN_RESTART_DELAY: Duration = Duration::from_secs(1);
     const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
-
-    pub struct SidecarOptions {
-        pub binary: PathBuf,
-        pub sha256: Option<String>,
-        pub socket_dir: PathBuf,
-        pub node_name: String,
-        pub state_dir: PathBuf,
-        pub listen_port: u16,
-        pub driver_config: Map<String, Value>,
-    }
-
-    #[derive(Clone, Debug, Default, Serialize)]
-    pub struct SidecarSnapshot {
-        pub pid: Option<u32>,
-        pub start: Option<StartResult>,
-        pub restart_count: u64,
-        pub restart_delay_ms: Option<u64>,
-        pub last_error: Option<String>,
-        pub sha256: Option<String>,
-        /// Credential expiry reported by the engine (RFC 3339), when it has one.
-        pub key_expiry: Option<String>,
-    }
 
     struct SidecarState {
         info: SidecarSnapshot,
@@ -170,34 +140,38 @@ mod sidecar {
         notices: Mutex<broadcast::Receiver<Notification>>,
         requests: mpsc::Sender<Call>,
         next_id: AtomicU64,
-        stop: watch::Sender<bool>,
+        commands: mpsc::UnboundedSender<SupervisorCommand>,
         completion: watch::Receiver<Option<Result<(), String>>>,
     }
 
     impl SidecarSupervisor {
-        /// Bind the control socket and data port before scheduling the first launch.
+        /// Set up local IPC before launching the child.
         /// Startup and restarts are visible through the snapshot and notifications.
         pub async fn spawn(options: SidecarOptions) -> Result<Self> {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&options.state_dir)
-                .with_context(|| {
-                    format!(
-                        "creating sidecar state directory {}",
-                        options.state_dir.display()
-                    )
-                })?;
-            std::fs::create_dir_all(&options.socket_dir)
-                .context("creating sidecar socket directory")?;
-            let location = tempfile::Builder::new()
-                .prefix("br-")
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in(&options.socket_dir)
-                .context("creating private sidecar socket directory")?;
-            std::fs::set_permissions(location.path(), std::fs::Permissions::from_mode(0o700))?;
-            let listener = UnixListener::bind(location.path().join("c"))
-                .context("binding sidecar control socket")?;
+            let mut state_dir = std::fs::DirBuilder::new();
+            state_dir.recursive(true);
+            #[cfg(unix)]
+            state_dir.mode(0o700);
+            state_dir.create(&options.state_dir).with_context(|| {
+                format!(
+                    "creating sidecar state directory {}",
+                    options.state_dir.display()
+                )
+            })?;
+            #[cfg(unix)]
+            let (listener, location) = {
+                std::fs::create_dir_all(&options.socket_dir)
+                    .context("creating sidecar socket directory")?;
+                let location = tempfile::Builder::new()
+                    .prefix("br-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&options.socket_dir)
+                    .context("creating private sidecar socket directory")?;
+                std::fs::set_permissions(location.path(), std::fs::Permissions::from_mode(0o700))?;
+                let listener = UnixListener::bind(location.path().join("c"))
+                    .context("binding sidecar control socket")?;
+                (listener, location)
+            };
             let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let (state_tx, state) = watch::channel(SidecarState {
                 info: SidecarSnapshot {
@@ -208,17 +182,19 @@ mod sidecar {
             });
             let (notices_tx, notices) = broadcast::channel(128);
             let (requests, requests_rx) = mpsc::channel(32);
-            let (stop, stop_rx) = watch::channel(false);
+            let (commands, commands_rx) = mpsc::unbounded_channel();
             let (completion_tx, completion) = watch::channel(None);
             let task = SupervisorTask {
                 options,
+                #[cfg(unix)]
                 listener,
+                #[cfg(unix)]
                 location,
                 core_data_addr: udp.local_addr()?,
                 state: state_tx,
                 notices: notices_tx,
                 requests: requests_rx,
-                stop: stop_rx,
+                commands: commands_rx,
             };
             tokio::spawn(async move {
                 let result = task.run().await.map_err(|err| format!("{err:#}"));
@@ -230,7 +206,7 @@ mod sidecar {
                 notices: Mutex::new(notices),
                 requests,
                 next_id: AtomicU64::new(2),
-                stop,
+                commands,
                 completion,
             })
         }
@@ -253,8 +229,24 @@ mod sidecar {
             self.call(Request::peers(id)).await
         }
 
+        /// Restart immediately and acknowledge only this launch's completed start RPC.
+        pub async fn reload(
+            &self,
+            new_sha256: Option<String>,
+            ready_timeout: Duration,
+        ) -> Result<SidecarSnapshot> {
+            let (ready, result) = oneshot::channel();
+            self.commands
+                .send(SupervisorCommand::Reload { new_sha256, ready })
+                .map_err(|_| anyhow!("sidecar supervisor exited"))?;
+            timeout(ready_timeout, result)
+                .await
+                .context("sidecar reload timed out")?
+                .context("sidecar reload interrupted")?
+        }
+
         pub async fn stop(&self) -> Result<()> {
-            self.stop.send_replace(true);
+            let _ = self.commands.send(SupervisorCommand::Stop);
             let mut completion = self.completion.clone();
             loop {
                 if let Some(result) = completion.borrow_and_update().clone() {
@@ -337,7 +329,7 @@ mod sidecar {
 
     impl Drop for SidecarSupervisor {
         fn drop(&mut self) {
-            self.stop.send_replace(true);
+            let _ = self.commands.send(SupervisorCommand::Stop);
         }
     }
 
@@ -346,79 +338,126 @@ mod sidecar {
         reply: oneshot::Sender<Result<Response>>,
     }
 
+    enum SupervisorCommand {
+        Stop,
+        Reload {
+            new_sha256: Option<String>,
+            ready: oneshot::Sender<Result<SidecarSnapshot>>,
+        },
+    }
+
     struct SupervisorTask {
         options: SidecarOptions,
+        #[cfg(unix)]
         listener: UnixListener,
+        #[cfg(unix)]
         location: TempDir,
         core_data_addr: SocketAddr,
         state: watch::Sender<SidecarState>,
         notices: broadcast::Sender<Notification>,
         requests: mpsc::Receiver<Call>,
-        stop: watch::Receiver<bool>,
+        commands: mpsc::UnboundedReceiver<SupervisorCommand>,
     }
 
     impl SupervisorTask {
         async fn run(mut self) -> Result<()> {
             let mut delay = MIN_RESTART_DELAY;
-            while !*self.stop.borrow() {
+            let mut awaiting_start: Option<oneshot::Sender<Result<SidecarSnapshot>>> = None;
+            loop {
                 let launch = Launch {
                     options: &self.options,
+                    #[cfg(unix)]
                     listener: &self.listener,
+                    #[cfg(unix)]
                     control_path: self.location.path().join("c"),
                     core_data_addr: self.core_data_addr,
                     state: &self.state,
                     notices: &self.notices,
                 };
-                let launched = tokio::select! {
-                    biased;
-                    _ = self.stop.changed() => break,
-                    result = launch.run() => result,
-                };
-                let error = match launched {
-                    Ok((mut child, mut control)) => {
+                let outcome = match launch.run(&mut self.commands).await {
+                    Ok(ControlFlow::Continue((mut child, mut control))) => {
+                        if let Some(reply) = awaiting_start.take() {
+                            let _ = reply.send(Ok(self.state.borrow().info.clone()));
+                        }
                         let running_since = Instant::now();
                         match self.serve(&mut child, &mut control).await {
-                            Ok(()) => {
+                            Ok(command) => {
                                 self.state.send_modify(|state| state.data = None);
-                                let result =
+                                let stopped =
                                     stop_child(&mut child, &mut control, &self.notices).await;
                                 self.clear_child();
-                                return result;
+                                if matches!(command, SupervisorCommand::Stop) {
+                                    return stopped;
+                                }
+                                // stop_child force-terminates after a failed graceful stop.
+                                if let Err(error) = stopped {
+                                    ensure!(
+                                        child.try_wait()?.is_some(),
+                                        "could not stop sidecar for reload: {error:#}"
+                                    );
+                                    tracing::warn!(%error, "sidecar graceful stop during reload failed");
+                                }
+                                Ok(command)
                             }
                             Err(err) => {
                                 let _ = child.kill().await;
                                 if running_since.elapsed() >= MAX_RESTART_DELAY {
                                     delay = MIN_RESTART_DELAY;
                                 }
-                                err
+                                Err(err)
                             }
                         }
                     }
-                    Err(err) => err,
+                    Ok(ControlFlow::Break(command)) => Ok(command),
+                    Err(err) => Err(err),
                 };
-                let message = format!("{error:#}");
-                self.state.send_modify(|state| {
-                    state.data = None;
-                    state.info.start = None;
-                    state.info.pid = None;
-                    state.info.restart_delay_ms = Some(delay.as_secs() * 1_000);
-                    state.info.last_error = Some(message.clone());
-                });
-                let _ = self.notices.send(Notification::event(EventNotification {
-                    kind: EventKind::Offline,
-                    message,
-                    peers: vec![],
-                }));
-                tokio::select! {
-                    biased;
-                    _ = self.stop.changed() => break,
-                    _ = sleep(delay) => {}
+                let command = match outcome {
+                    Ok(command) => command,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        self.state.send_modify(|state| {
+                            state.data = None;
+                            state.info.start = None;
+                            state.info.pid = None;
+                            state.info.restart_delay_ms = Some(delay.as_millis() as u64);
+                            state.info.last_error = Some(message.clone());
+                        });
+                        if let Some(reply) = awaiting_start.take() {
+                            let _ = reply.send(Err(error));
+                        }
+                        let _ = self.notices.send(Notification::event(EventNotification {
+                            kind: EventKind::Offline,
+                            message,
+                            peers: vec![],
+                        }));
+                        tokio::select! {
+                            biased;
+                            command = self.commands.recv() => command.unwrap_or(SupervisorCommand::Stop),
+                            _ = sleep(delay) => {
+                                self.state.send_modify(|state| {
+                                    state.info.restart_count += 1;
+                                    state.info.restart_delay_ms = None;
+                                });
+                                delay = (delay * 2).min(MAX_RESTART_DELAY);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let SupervisorCommand::Reload { new_sha256, ready } = command else {
+                    break;
+                };
+                if let Some(sha256) = new_sha256 {
+                    self.options.sha256 = Some(sha256);
                 }
+                self.clear_child();
                 self.state.send_modify(|state| {
+                    state.info.sha256.clone_from(&self.options.sha256);
+                    state.info.last_error = None;
                     state.info.restart_count += 1;
-                    state.info.restart_delay_ms = None;
                 });
-                delay = (delay * 2).min(MAX_RESTART_DELAY);
+                awaiting_start = Some(ready);
+                delay = MIN_RESTART_DELAY;
             }
             self.clear_child();
             Ok(())
@@ -428,11 +467,11 @@ mod sidecar {
             &mut self,
             child: &mut Child,
             control: &mut ControlConnection,
-        ) -> Result<()> {
+        ) -> Result<SupervisorCommand> {
             loop {
                 tokio::select! {
                     biased;
-                    _ = self.stop.changed() => return Ok(()),
+                    command = self.commands.recv() => return Ok(command.unwrap_or(SupervisorCommand::Stop)),
                     exited = child.wait() => bail!("sidecar exited with {}", exited?),
                     Some(call) = self.requests.recv() => {
                         if call.reply.is_closed() {
@@ -440,7 +479,7 @@ mod sidecar {
                         }
                         let response = tokio::select! {
                             biased;
-                            _ = self.stop.changed() => return Ok(()),
+                            command = self.commands.recv() => return Ok(command.unwrap_or(SupervisorCommand::Stop)),
                             response = timeout(RPC_TIMEOUT, control.call(call.request, &self.notices)) => response,
                         };
                         match response {
@@ -472,7 +511,9 @@ mod sidecar {
 
     struct Launch<'a> {
         options: &'a SidecarOptions,
+        #[cfg(unix)]
         listener: &'a UnixListener,
+        #[cfg(unix)]
         control_path: PathBuf,
         core_data_addr: SocketAddr,
         state: &'a watch::Sender<SidecarState>,
@@ -480,19 +521,31 @@ mod sidecar {
     }
 
     impl Launch<'_> {
-        async fn run(self) -> Result<(Child, ControlConnection)> {
-            let binary = if let Some(expected) = &self.options.sha256 {
+        async fn binary(&self) -> Result<PathBuf> {
+            if let Some(expected) = &self.options.sha256 {
                 let binary = tokio::fs::canonicalize(&self.options.binary)
                     .await
                     .with_context(|| {
                         format!("resolving sidecar {}", self.options.binary.display())
                     })?;
                 verify_sha256(&binary, expected).await?;
-                binary
+                Ok(binary)
             } else {
-                self.options.binary.clone()
+                Ok(self.options.binary.clone())
+            }
+        }
+
+        async fn run(
+            self,
+            commands: &mut mpsc::UnboundedReceiver<SupervisorCommand>,
+        ) -> Result<ControlFlow<SupervisorCommand, (Child, ControlConnection)>> {
+            let binary = tokio::select! {
+                biased;
+                command = commands.recv() => return Ok(ControlFlow::Break(command.unwrap_or(SupervisorCommand::Stop))),
+                binary = self.binary() => binary?,
             };
             // Discard connections queued by a previous child before accepting a new one.
+            #[cfg(unix)]
             loop {
                 tokio::select! {
                     biased;
@@ -500,18 +553,52 @@ mod sidecar {
                     _ = std::future::ready(()) => break,
                 }
             }
-            let mut child = Command::new(&binary)
+            #[cfg(unix)]
+            let control_path = &self.control_path;
+            #[cfg(windows)]
+            let (control_path, pipe) = bind_control_pipe(&self.options.state_dir)?;
+            let mut command = Command::new(&binary);
+            // Let the supervisor handle shutdown over RPC when the parent console is interrupted.
+            #[cfg(windows)]
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            let mut child = command
                 .arg("--control-sock")
-                .arg(self.control_path)
+                .arg(control_path)
+                .envs(&self.options.env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
                 .with_context(|| format!("launching sidecar {}", binary.display()))?;
             self.state.send_modify(|state| state.info.pid = child.id());
+            #[cfg(unix)]
+            let accept = async { Ok(self.listener.accept().await?.0) };
+            #[cfg(windows)]
+            let accept = connect_control_pipe(pipe, child.id().context("missing sidecar PID")?);
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    terminate_child(&mut child).await.context("stopping sidecar during startup")?;
+                    Ok(ControlFlow::Break(command.unwrap_or(SupervisorCommand::Stop)))
+                }
+                result = self.start(&mut child, accept) => match result {
+                    Ok(control) => Ok(ControlFlow::Continue((child, control))),
+                    Err(error) => {
+                        let _ = child.kill().await;
+                        Err(error)
+                    }
+                }
+            }
+        }
+
+        async fn start(
+            &self,
+            child: &mut Child,
+            accept: impl Future<Output = io::Result<ControlStream>>,
+        ) -> Result<ControlConnection> {
             let stream = tokio::select! {
-                result = timeout(CONNECT_TIMEOUT, self.listener.accept()) => {
-                    result.context("sidecar did not connect to the control socket")??.0
+                result = timeout(CONNECT_TIMEOUT, accept) => {
+                    result.context("sidecar did not connect to the control endpoint")??
                 }
                 status = child.wait() => bail!("sidecar exited before connecting with {}", status?),
             };
@@ -549,8 +636,56 @@ mod sidecar {
                 state.info.last_error = None;
                 state.info.key_expiry = None;
             });
-            Ok((child, control))
+            Ok(control)
         }
+    }
+
+    #[cfg(windows)]
+    fn bind_control_pipe(state_dir: &Path) -> Result<(String, ControlStream)> {
+        let driver = state_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                name.len() <= 32 && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .unwrap_or("driver");
+        let mut nonce = [0; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let name = format!(
+            r"\\.\pipe\braid-sc-{}-{driver}-{}",
+            std::process::id(),
+            hex::encode(nonce)
+        );
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .create(&name)
+            .context("binding sidecar control pipe")?;
+        Ok((name, pipe))
+    }
+
+    #[cfg(windows)]
+    async fn connect_control_pipe(
+        pipe: ControlStream,
+        expected_pid: u32,
+    ) -> io::Result<ControlStream> {
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+        pipe.connect().await?;
+        let mut client_pid = 0;
+        // The pipe handle is live and the output pointer refers to an initialized DWORD.
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Only the child should receive the credentials in the start RPC.
+        if client_pid != expected_pid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sidecar control pipe client is not the launched process",
+            ));
+        }
+        Ok(pipe)
     }
 
     async fn stop_child(
@@ -569,21 +704,31 @@ mod sidecar {
         .await
         .context("sidecar graceful stop timed out")
         .and_then(|result| result);
-        if stop.is_err() {
-            let _ = child.kill().await;
+        if let Err(error) = stop {
+            terminate_child(child).await.with_context(|| {
+                format!("terminating sidecar after graceful stop failed: {error:#}")
+            })?;
+            return Err(error);
         }
-        stop
+        Ok(())
+    }
+
+    async fn terminate_child(child: &mut Child) -> io::Result<()> {
+        if child.try_wait()?.is_none() {
+            child.kill().await?;
+        }
+        Ok(())
     }
 
     struct ControlConnection {
-        reader: BufReader<OwnedReadHalf>,
-        writer: OwnedWriteHalf,
+        reader: BufReader<ReadHalf<ControlStream>>,
+        writer: WriteHalf<ControlStream>,
         line: Vec<u8>,
     }
 
     impl ControlConnection {
-        fn new(stream: UnixStream) -> Self {
-            let (reader, writer) = stream.into_split();
+        fn new(stream: ControlStream) -> Self {
+            let (reader, writer) = tokio::io::split(stream);
             Self {
                 reader: BufReader::new(reader),
                 writer,

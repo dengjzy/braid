@@ -6,6 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+mod windows;
+
 const BEGIN: &[u8] = b"# BEGIN BRAID MANAGED";
 const END: &[u8] = b"# END BRAID MANAGED";
 
@@ -75,8 +78,8 @@ pub fn remove_managed_hosts(path: impl AsRef<Path>) -> io::Result<()> {
 
 fn replace_managed_block(path: &Path, block: &[u8]) -> io::Result<()> {
     // Replace the file behind symlinks such as macOS /etc/hosts.
-    let path = fs::canonicalize(path)?;
-    let original = fs::read(&path)?;
+    let path = fs::canonicalize(path).map_err(|error| stage_error("locate hosts file", error))?;
+    let original = fs::read(&path).map_err(|error| stage_error("read hosts file", error))?;
     let mut replacement = without_block(&original)?;
     if !block.is_empty() {
         if replacement.is_empty() || replacement.ends_with(b"\n") {
@@ -138,9 +141,11 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "hosts file has no parent directory",
         )
     })?;
-    let original = fs::metadata(path)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
+    let original = fs::metadata(path).map_err(|error| stage_error("read hosts metadata", error))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| stage_error("create staged hosts file", error))?;
+    temp.write_all(bytes)
+        .map_err(|error| stage_error("write staged hosts file", error))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{fchown, MetadataExt};
@@ -149,10 +154,22 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
             fchown(temp.as_file(), Some(original.uid()), Some(original.gid()))?;
         }
     }
-    temp.as_file().set_permissions(original.permissions())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    temp.as_file()
+        .set_permissions(original.permissions())
+        .map_err(|error| stage_error("set staged hosts file permissions", error))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| stage_error("flush staged hosts file", error))?;
+    #[cfg(unix)]
+    {
+        temp.persist(path).map(|_| ()).map_err(|error| error.error)
+    }
+    #[cfg(windows)]
+    windows::replace(path, temp)
+}
+
+fn stage_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
 #[cfg(test)]

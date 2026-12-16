@@ -1,13 +1,17 @@
-## Architecture
+# Braid components
 
-- **Design Spec**: [docs/DESIGN.md](DESIGN.md)
-- **Sidecar & Wire Protocol Contract**: [docs/SIDECAR_PROTOCOL.md](SIDECAR_PROTOCOL.md)
+[Single-process architecture](SINGLE_PROCESS.md) · [Build instructions](BUILD.md) · [Channel profiles](CHANNEL_PROFILES.md)
 
-## Repository Layout
+| Source | Responsibility |
+| --- | --- |
+| `crates/braid-cli` | Desktop lifecycle, commands, installation and diagnostics |
+| `crates/braid-core` | Sessions, routing, device pairing, direct discovery, exit policy and local HTTP panel |
+| `crates/braid-proto` | Wire format, replay protection and traffic classification |
+| `crates/braid-direct`, `braid-udp4`, `braid-identity` | UDP transports and device identity |
+| `crates/braid-native`, `braid-ts`, `braid-netbird`, `braid-et`, `braid-vnt`, `braid-zt`, `braid-zt-wire` | Embedded channel implementations and adapters |
+| `webui/` | React panel compiled into the desktop executable |
+| `crates/braid-mobile`, `mobile/` | Shared mobile engine and platform clients |
+| `bundle/`, `vendor/` | Packaging scripts, manifests and vendored dependencies |
+| `tests/` | Linux network namespace, NAT and roaming checks |
 
-- `crates/braid-proto`: Shared Sidecar JSON-RPC schemas, loopback UDP IPC framing, Braid wire frames, replay window, IPv4/TCP MSS clamping & packet classifier
-- `crates/braid-core`: Rust daemon core (`braid0` TUN, Ed25519+X25519 handshake, ChaCha20-Poly1305 transport, adaptive link probing & scoring, Top-2 duplication, Direct driver, Sidecar supervisor, hosts sync)
-- `crates/braid-cli`: `braid` binary (daemon runner + CLI management commands)
-- `crates/braid-et` / `crates/braid-vnt` / `crates/braid-zt`: Independent Rust Sidecar packages (isolated `Cargo.lock` to avoid upstream dependency clashes)
-- `sidecars/braid-ts` / `sidecars/braid-nb`: Independent Go Sidecar modules (`tsnet` and NetBird `client/embed`)
-- `bundle/`: Component manifest and packaging scripts
+[Original design](DESIGN.md) and [sidecar protocol](SIDECAR_PROTOCOL.md) document the earlier process layout.

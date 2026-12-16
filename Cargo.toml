@@ -1,11 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/braid-identity",
+    "crates/braid-direct",
+    "crates/braid-udp4",
     "crates/braid-proto",
     "crates/braid-core",
+    "crates/braid-mobile",
     "crates/braid-cli",
 ]
 exclude = [
+    "crates/braid-netbird",
+    "crates/braid-ts",
+    "crates/braid-native",
     "crates/braid-et",
     "crates/braid-vnt",
     "crates/braid-zt",
@@ -35,3 +42,17 @@ tokio = { version = "1.44", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+# Both pinned forks have identical src trees. Share EasyTier's locked revision.
+[patch."https://github.com/lmq8267/http_req.git"]
+http_req = { git = "https://github.com/EasyTier/http_req.git" }
+
+[patch.crates-io]
+netdev = {path="vendor/netdev"}
+nix = {path="vendor/nix"}
+
+[patch."https://github.com/vnt-dev/vnt"]
+vnt = {path="vendor/vnt"}
+
+[patch."https://github.com/EasyTier/EasyTier"]
+easytier = {path="vendor/easytier"}

@@ -1,0 +1,9 @@
+[package]
+name = "braid-direct"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1.44", features = ["net"] }
+socket2 = { version = "0.6", features = ["all"] }
