@@ -518,7 +518,7 @@ impl BraidEngine {
                 config.routing.hysteresis,
                 config.routing.dup_rate_limit_bytes_per_sec as usize,
                 Duration::from_millis(config.routing.dup_max_rtt_diff_ms),
-            ),
+            ).fast_direct(config.lazy.mode == LazyMode::Off),
             config_path: options.config_path,
             config,
             identity,

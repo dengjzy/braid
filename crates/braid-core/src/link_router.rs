@@ -144,6 +144,7 @@ pub enum LinkAction {
 
 #[derive(Debug)]
 pub struct LinkRouter {
+    fast_direct: bool,
     peers: BTreeMap<String, PeerRoutes>,
     events: VecDeque<RouterEvent>,
     hysteresis: f64,
@@ -154,12 +155,18 @@ pub struct LinkRouter {
 impl LinkRouter {
     pub fn new(hysteresis: f64, dup_rate_limit: usize, dup_max_rtt_diff: Duration) -> Self {
         Self {
+            fast_direct: false,
             peers: BTreeMap::new(),
             events: VecDeque::with_capacity(EVENT_CAPACITY),
             hysteresis,
             dup_rate_limit,
             dup_max_rtt_diff_ms: milliseconds(dup_max_rtt_diff),
         }
+    }
+
+    pub(crate) fn fast_direct(mut self, enabled: bool) -> Self {
+        self.fast_direct = enabled;
+        self
     }
 
     pub(crate) fn add_peer(&mut self, peer: &str, now: Instant) {
@@ -174,7 +181,8 @@ impl LinkRouter {
             .or_insert_with(|| PeerRoutes::new(self.dup_rate_limit, now))
             .links
             .entry(link.to_owned())
-            .or_insert_with(|| Link::new(relay, tcp, now));
+            .or_insert_with(|| Link::new(relay, tcp, now))
+            .fast = self.fast_direct && link.starts_with("direct/");
     }
 
     pub fn set_preference(&mut self, peer: &str, preference: Vec<String>) {
@@ -324,6 +332,7 @@ impl LinkRouter {
             let mode = routes.probe_mode(now);
             let mut detection = None;
             for (id, link) in &mut routes.links {
+                link.primary = routes.primary.as_ref() == Some(id);
                 let detected = link.poll(peer, id, link.probe_mode(mode), now, &mut actions);
                 if routes.primary.as_ref() == Some(id) {
                     detection = detected;
@@ -710,6 +719,8 @@ impl PeerRoutes {
 
 #[derive(Debug)]
 struct Link {
+    fast: bool,
+    primary: bool,
     state: LinkState,
     offline: bool,
     active_probe: bool,
@@ -732,6 +743,8 @@ struct Link {
 impl Link {
     fn new(relay: bool, tcp: bool, now: Instant) -> Self {
         Self {
+            fast: false,
+            primary: false,
             state: LinkState::Idle,
             offline: false,
             active_probe: false,
@@ -796,10 +809,21 @@ impl Link {
                 self.state = LinkState::Up { mode };
                 self.next_probe = match mode {
                     ProbeMode::ActiveProbe => now,
-                    ProbeMode::IdleProbe => now + IDLE_PROBE_INTERVAL,
+                    ProbeMode::IdleProbe => now + self.interval(mode),
                 };
                 self.watchdog_anchor = now;
             }
+        }
+    }
+
+    fn interval(&self, mode: ProbeMode) -> Duration {
+        if !self.fast {
+            return probe_interval(mode);
+        }
+        match mode {
+            ProbeMode::ActiveProbe => Duration::from_millis(300),
+            ProbeMode::IdleProbe if self.primary => Duration::from_secs(3),
+            ProbeMode::IdleProbe => Duration::from_secs(5),
         }
     }
 
@@ -832,7 +856,7 @@ impl Link {
                 self.pending.clear();
             }
             self.become_up(mode, now);
-            self.next_probe = now + probe_interval(mode);
+            self.next_probe = now + self.interval(mode);
         }
         true
     }
@@ -911,7 +935,7 @@ impl Link {
                 self.maybe_probe(peer, id, ACTIVE_PROBE_INTERVAL, now, actions);
             }
             LinkState::Up { mode } => {
-                self.maybe_probe(peer, id, probe_interval(mode), now, actions);
+                self.maybe_probe(peer, id, self.interval(mode), now, actions);
             }
             LinkState::Suspect => self.maybe_probe(peer, id, ACTIVE_PROBE_INTERVAL, now, actions),
             LinkState::Down | LinkState::Sleeping => {}
@@ -1379,6 +1403,24 @@ mod tests {
         assert!(link.state.is_up());
         assert_eq!(link.rtt_ms, Some(650.0));
         assert_eq!(link.loss_rate, 0.0);
+    }
+
+    #[test]
+    fn direct_idle_watchdog_respects_power_saving() {
+        for (fast, seconds) in [(true, 3), (false, 20)] {
+            let start = Instant::now();
+            let mut r = router(4096).fast_direct(fast);
+            let id = "direct/192.168.1.2:7733";
+            r.add_link(PEER, id, false, false, start);
+            r.mark_established(PEER, id, start);
+            let probe = r.tick(start).pop().unwrap();
+            accept_probe(&mut r, probe, start, 5);
+            let next = start + Duration::from_secs(seconds);
+            assert!(r.tick(next - Duration::from_millis(50)).is_empty());
+            assert_eq!(r.tick(next + Duration::from_millis(10)).len(), 1);
+            r.tick(next + Duration::from_millis(530));
+            assert_eq!(r.links(PEER)[0].state, LinkState::Suspect);
+        }
     }
 
     #[test]
