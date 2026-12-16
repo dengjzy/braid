@@ -42,11 +42,86 @@ struct Invite {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<Remote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<Offer>,
     hosts: Vec<std::net::IpAddr>,
     port: u16,
     data: u16,
     secret: String,
     until: u64,
+}
+#[derive(Serialize, Deserialize)]
+struct Offer {
+    free: Ipv4Addr,
+    used: String,
+}
+impl Offer {
+    fn new(cfg: &BraidConfig) -> Option<Self> {
+        let used = std::iter::once(cfg.overlay.ip)
+            .chain(cfg.peers.values().map(|p| p.ip))
+            .collect::<std::collections::HashSet<_>>();
+        let free = cfg.overlay.cidr.hosts().find(|ip| !used.contains(ip))?;
+        // A false positive only moves a new phone to another free address.
+        let mut bits = [0u8; 64];
+        for ip in used {
+            let i = u32::from(ip) as usize % 512;
+            bits[i / 8] |= 1 << (i % 8);
+        }
+        Some(Self {
+            free,
+            used: B64.encode(bits),
+        })
+    }
+}
+struct Staged {
+    file: tempfile::NamedTempFile,
+    original: String,
+    target: PathBuf,
+}
+impl Staged {
+    fn prepare(path: &Path, inv: &Invite) -> Result<Option<Self>> {
+        let Some(offer) = &inv.offer else {
+            return Ok(None);
+        };
+        let original = std::fs::read_to_string(path)?;
+        let cfg = BraidConfig::from_yaml(&original)?;
+        let bits = B64.decode(&offer.used)?;
+        ensure!(bits.len() == 64, "地址提示无效");
+        let i = u32::from(cfg.overlay.ip) as usize % 512;
+        if !cfg.peers.is_empty()
+            || !cfg.node.starts_with("mobile-")
+            || bits[i / 8] & (1 << (i % 8)) == 0
+            || cfg.overlay.ip == offer.free
+        {
+            return Ok(None);
+        }
+        ensure!(
+            cfg.peers.is_empty()
+                && cfg.node.starts_with("mobile-")
+                && cfg.overlay.cidr.contains(&offer.free)
+                && offer.free != cfg.overlay.cidr.network()
+                && offer.free != cfg.overlay.cidr.broadcast(),
+            "地址可能冲突，请检查本机地址"
+        );
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(&original)?;
+        doc["overlay"]["ip"] = serde_yaml::to_value(offer.free)?;
+        let file = tempfile::NamedTempFile::new_in(path.parent().context("missing directory")?)?;
+        std::fs::write(file.path(), serde_yaml::to_string(&doc)?)?;
+        Ok(Some(Self {
+            file,
+            original,
+            target: path.into(),
+        }))
+    }
+    fn commit(&self) -> Result<()> {
+        let _guard = crate::config::config_edit_lock();
+        ensure!(
+            std::fs::read_to_string(&self.target)? == self.original,
+            "配置已变化，请重新扫码"
+        );
+        crate::config::rewrite(&self.target, &std::fs::read_to_string(self.file.path())?)?;
+        Ok(())
+    }
 }
 impl Invite {
     fn parse(code: &str) -> Result<Self> {
@@ -174,6 +249,8 @@ async fn send_frame(stream: &mut TcpStream, inv: &Invite, msg: &Message) -> Resu
 }
 pub fn preview(path: &Path, code: &str) -> Result<String> {
     let inv = Invite::parse(code)?;
+    let staged = Staged::prepare(path, &inv)?;
+    let path = staged.as_ref().map_or(path, |s| s.file.path());
     let (_, id) = local(path)?;
     ensure!(inv.key != id.public_key_string(), "不能添加自己");
     if let Some(remote) = &inv.remote {
@@ -197,13 +274,19 @@ pub async fn join(
     engine: Option<crate::engine::EngineHandle>,
 ) -> Result<String> {
     let inv = Invite::parse(code)?;
+    let staged = Staged::prepare(path, &inv)?;
+    let path = staged.as_ref().map_or(path, |s| s.file.path());
     let (_, id) = local(path)?;
+    ensure!(
+        engine.is_none() || staged.is_none(),
+        "请先断开连接再自动分配地址"
+    );
     let request = B64.encode(rand::random::<[u8; 32]>());
     let msg = Message::signed("request", code, &request, profile::card(path)?, &id);
     let wait = Duration::from_secs(inv.until.saturating_sub(now()).min(TTL));
     timeout(wait, async {
         if let Some(remote) = inv.remote.as_ref().filter(|_| inv.hosts.is_empty()) {
-            return remote_join(path, code, &inv, remote, &id, msg, engine).await;
+            return remote_join(path, staged.as_ref(), code, &inv, remote, &id, msg, engine).await;
         }
         let mut attempts = tokio::task::JoinSet::new();
         for &ip in &inv.hosts {
@@ -226,7 +309,8 @@ pub async fn join(
         .flatten();
         if stream.is_none() {
             if let Some(remote) = &inv.remote {
-                return remote_join(path, code, &inv, remote, &id, msg, engine).await;
+                return remote_join(path, staged.as_ref(), code, &inv, remote, &id, msg, engine)
+                    .await;
             }
         }
         let mut stream =
@@ -263,6 +347,9 @@ pub async fn join(
             handle
                 .hot_add_peer(peer.node.clone(), saved.clone())
                 .await?;
+        }
+        if let Some(stage) = &staged {
+            stage.commit()?;
         }
         let ack = Message::signed("saved", code, &request, String::new(), &id);
         let _ = send_frame(&mut stream, &inv, &ack).await;
@@ -344,6 +431,7 @@ impl Session {
         let listener = TcpListener::from_std(socket)?;
         let until = now() + TTL;
         let inv = Invite {
+            offer: Offer::new(&cfg),
             host,
             key: id.public_key_string(),
             remote: remote.clone(),
@@ -614,6 +702,7 @@ impl Remote {
 }
 async fn remote_join(
     path: &Path,
+    staged: Option<&Staged>,
     code: &str,
     inv: &Invite,
     remote: &Remote,
@@ -652,6 +741,9 @@ async fn remote_join(
     } else {
         profile::accept_remote(path, &reply.card, remote)?;
     }
+    if let Some(stage) = staged {
+        stage.commit()?;
+    }
     let ack = inv.seal(&Message::signed(
         "saved",
         code,
@@ -676,6 +768,7 @@ mod tests {
             host: "desktop".into(),
             key: id.public_key_string(),
             remote: None,
+            offer: None,
             hosts: vec![Ipv4Addr::new(192, 168, 1, 1).into()],
             port: 10001,
             data: 10002,
@@ -696,6 +789,31 @@ mod tests {
     }
 
     #[test]
+    fn conflict_is_staged_until_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = profile::init(dir.path()).unwrap();
+        let cfg = BraidConfig::load(&path).unwrap();
+        let inv = Invite {
+            host: "test".into(),
+            hosts: vec![],
+            key: String::new(),
+            port: 0,
+            data: 0,
+            remote: None,
+            offer: Offer::new(&cfg),
+            secret: String::new(),
+            until: now(),
+        };
+        let stage = Staged::prepare(&path, &inv).unwrap().unwrap();
+        assert_eq!(BraidConfig::load(&path).unwrap().overlay.ip, cfg.overlay.ip);
+        assert_ne!(
+            profile::card(&path).unwrap(),
+            profile::card(stage.file.path()).unwrap()
+        );
+        stage.commit().unwrap();
+        assert_ne!(BraidConfig::load(&path).unwrap().overlay.ip, cfg.overlay.ip);
+    }
+    #[test]
     fn ipv6_candidates_exclude_scoped_and_mapped_addresses() {
         for addr in ["::", "::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1"] {
             assert!(!ticket::usable_v6(addr.parse().unwrap()));
@@ -710,6 +828,7 @@ mod tests {
             host: "desk".into(),
             key: Identity::generate().public_key_string(),
             remote: None,
+            offer: None,
             hosts: vec![Ipv4Addr::new(192, 168, 1, 2).into()],
             port: 10444,
             data: 7733,
