@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Button } from '@ui-sdk/react/button';
-import { applyUpdate, configureUpdates, errorMessage, LABELS, scanUpdates } from './api';
+import { applyUpdate, configureUpdates, errorMessage, scanUpdates } from './api';
 import type { AvailableRelease, ComponentKind, ComponentUpdateStatus, UpdateConfigEdit, UpdatesStatus } from './api';
 import { Icon } from './Icons';
 import { copySetting, submit, TextField, ToggleField } from './settings-form';
@@ -13,11 +13,6 @@ type UpdatePanelProps = SettingsServices & {
 };
 
 type Action = ComponentKind | 'scan' | 'signers' | 'add';
-
-function componentName(component: ComponentKind, embedded?: boolean) {
-  if (component === 'core') return embedded ? 'Braid' : '核心程序';
-  return LABELS[component];
-}
 
 function versionLabel(release: { semver: string; rank: number }) {
   return `v${release.semver} · 等级 ${release.rank}`;
@@ -33,9 +28,8 @@ function sources(release: AvailableRelease) {
   return `来源：${release.sources.join(', ') || (release.local_cached ? '本机' : '暂无节点')}`;
 }
 
-function ComponentRow({ item, embedded, managed, enabled, busy, applying, feedback, onApply }: {
+function ComponentRow({ item, managed, enabled, busy, applying, feedback, onApply }: {
   item: ComponentUpdateStatus;
-  embedded?: boolean;
   managed: boolean;
   enabled: boolean;
   busy: boolean;
@@ -43,24 +37,18 @@ function ComponentRow({ item, embedded, managed, enabled, busy, applying, feedba
   feedback: ReactNode;
   onApply: (release: AvailableRelease) => void;
 }) {
-  const { component, binary, installed, available } = item;
+  const { installed, available } = item;
   const impactId = useId();
-  const label = componentName(component, embedded);
-  const isCore = component === 'core';
+  const label = "Braid";
   const restart = managed ? '更新后将请求重启服务' : '更新后需手动重启 Braid';
-  const impact = isCore
-    ? `${restart}，所有通道的连接都可能短暂中断。`
-    : '更新此通道时，使用它的连接可能中断。';
+  const impact = `${restart}，所有通道的连接都可能短暂中断。`;
   const warning = available && !available.compatible
     ? available.incompatible_reason || '协议 ABI 不兼容，请先升级核心程序'
     : null;
 
   return (
     <tr>
-      <th scope="row">
-        {isCore && !embedded ? '核心程序 · 含 Web 界面' : label}
-        {!embedded && binary && <code className="update-binary muted" title={binary}>{binary.split(/[/\\]/).pop()}</code>}
-      </th>
+      <th scope="row">{label}</th>
       <td className="update-installed" data-label="已安装">
         {installed ? <>
           <span className="tag neutral mono">{versionLabel(installed)}</span>
@@ -86,14 +74,14 @@ function ComponentRow({ item, embedded, managed, enabled, busy, applying, feedba
               onClick={() => onApply(available)}
             >{applying ? '正在更新…' : '加密更新'}</Button>
           </div>
-        ) : <span className="muted">{embedded ? '暂无可用更新' : installed ? '已是最新' : '暂无可用包'}</span>}
+        ) : <span className="muted">暂无可用更新</span>}
         {feedback}
       </td>
     </tr>
   );
 }
 
-function StagedReleases({ releases, embedded }: { releases: AvailableRelease[]; embedded?: boolean }) {
+function StagedReleases({ releases }: { releases: AvailableRelease[] }) {
   if (!releases.length) return null;
   return (
     <section className="settings-panel surface update-panel" aria-label="跨平台分发缓存">
@@ -102,7 +90,7 @@ function StagedReleases({ releases, embedded }: { releases: AvailableRelease[]; 
         {releases.map(release => (
           <li key={release.signature} className="staged-release">
             <div className="staged-heading">
-              <strong>{componentName(release.component, embedded)}</strong>
+              <strong>Braid</strong>
               <span className="tag neutral mono">{release.target}</span>
               <span className={`tag ${release.local_cached ? 'ok' : 'neutral'}`}>{release.local_cached ? '本机已缓存' : '远端节点'}</span>
             </div>
@@ -126,9 +114,7 @@ export function UpdatePanel({ updates, onUpdatesChange, refresh, toaster }: Upda
   const lock = useRef(false);
   const busy = pending !== null;
   const key = keyDraft.trim();
-  const packArgs = updates.embedded
-    ? `core --binary ./bin/braid${updates.target.startsWith('windows-') ? '.exe' : ''} --target ${updates.target}`
-    : '<core|tailscale|netbird|easytier|zerotier|vnt> --binary <path>';
+  const packArgs = `core --binary ./bin/braid${updates.target.startsWith('windows-') ? '.exe' : ''} --target ${updates.target}`;
 
   async function run(action: Action, operation: () => Promise<string>, refreshAfter = false) {
     if (lock.current) return;
@@ -155,13 +141,9 @@ export function UpdatePanel({ updates, onUpdatesChange, refresh, toaster }: Upda
   function apply(release: AvailableRelease) {
     void run(release.component, async () => {
       const result = await applyUpdate(release.component, release.sha256);
-      if (updates.embedded) return result.restart_triggered
+      return result.restart_triggered
         ? '已请求重启服务。重启后请刷新页面，核对 Braid 版本和链路状态。'
         : '更新已安装，请手动重启 Braid 使更新生效。';
-      if (result.restart_triggered) return '核心程序已替换，服务正在重启，数秒后请刷新页面';
-      if (result.hot_reloaded) return '通道已重新加载，请在「网络」的「连接质量」中检查连接状态。';
-      if (result.restart_required) return '已替换完成，请重启 braid 进程生效';
-      return '组件已替换完成';
     }, true);
   }
 
@@ -194,14 +176,14 @@ export function UpdatePanel({ updates, onUpdatesChange, refresh, toaster }: Upda
             {updates.serve_error ? '分发异常' : updates.serve_active ? '分发中' : '已停用'}
           </span>
         </div>
-        {updates.embedded && <p className="muted">通道和 Web 界面随 Braid 一起更新，重启后生效。</p>}
+        <p className="muted">通道和 Web 界面随 Braid 一起更新，重启后生效。</p>
         {updates.serve_error && <p className="update-warning" role="status"><Icon name="warning" />{updates.serve_error}</p>}
         {updates.pending_core_upgrade && <p className="update-warning" role="status"><Icon name="warning" />核心程序已替换，正在等待新版本启动确认。</p>}
         {responseFor('scan')}
         <table className="update-table" aria-label="本机组件版本">
           <thead><tr><th scope="col">组件</th><th scope="col">已安装</th><th scope="col">更新状态</th></tr></thead>
           <tbody>{updates.components.map(item => (
-            <ComponentRow key={item.component} item={item} embedded={updates.embedded} enabled={updates.enabled} managed={updates.managed}
+            <ComponentRow key={item.component} item={item} enabled={updates.enabled} managed={updates.managed}
               busy={busy} applying={pending === item.component} feedback={responseFor(item.component)} onApply={apply} />
           ))}</tbody>
         </table>
@@ -244,7 +226,7 @@ export function UpdatePanel({ updates, onUpdatesChange, refresh, toaster }: Upda
         <pre className="update-cli" aria-label="发布命令"><code>{`braid release keygen --out release.key\nbraid release pack --key release.key --component ${packArgs} --config braid.yaml`}</code></pre>
       </section>
 
-      <StagedReleases releases={updates.staged_releases} embedded={updates.embedded} />
+      <StagedReleases releases={updates.staged_releases} />
     </div>
   );
 }

@@ -8,9 +8,8 @@ import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field';
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/react/password-input';
 import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from '@ui-sdk/react/segmented-control';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip';
 import { agent, getAuditLog, getWebMcpStatus, subscribeAuditLog, subscribeWebMcpStatus } from './agent';
-import { componentStatus, copyText, DRIVERS, errorMessage, isEmbedded, LABELS, post } from './api';
+import { componentStatus, DRIVERS, LABELS, post } from './api';
 import type { ChannelStats, Component, Config, Driver, DriverName, ExitNodeEdit, Status, UpdatesStatus } from './api';
 import { SCHEMES } from './theme';
 import type { Scheme } from './theme';
@@ -130,7 +129,7 @@ export function Settings({
                 </TabsPanel>
                 <TabsPanel value="process" keepMounted className="view-panel">
                   <ProcessInfo config={config} status={status} components={components}
-                    embedded={isEmbedded(status, components, updates)} onRestart={onRestart} toaster={toaster} />
+                    onRestart={onRestart} toaster={toaster} />
                 </TabsPanel>
                 <TabsPanel value="agent" className="view-panel">
                   {active && tab === 'agent' && <AgentDiagnostics />}
@@ -149,7 +148,7 @@ export function Settings({
 type ConfigProps = SettingsServices & { config: Config };
 
 export function ChannelSettings({
-  config, status, components = [], openDrivers, onOpenDriversChange, updates, refresh, toaster,
+  config, components = [], openDrivers, onOpenDriversChange, refresh, toaster,
 }: ConfigProps & {
   status: Status | null;
   components?: Component[];
@@ -160,7 +159,6 @@ export function ChannelSettings({
   const [localOpenDrivers, setLocalOpenDrivers] = useState<string[]>([]);
   const expandedDrivers = openDrivers ?? localOpenDrivers;
   const setExpandedDrivers = onOpenDriversChange ?? setLocalOpenDrivers;
-  const embedded = isEmbedded(status, components, updates);
 
   return (
     <div className="network-channels">
@@ -168,7 +166,7 @@ export function ChannelSettings({
         <h2>连接通道</h2>
         <p>设备已能互连时，无需额外配置。需要更多连接方式时，再启用其他通道。</p>
       </div>
-      <DriversForm embedded={embedded} config={config} components={components}
+      <DriversForm config={config} components={components}
         openDrivers={expandedDrivers} onOpenDriversChange={setExpandedDrivers}
         refresh={refresh} toaster={toaster} />
     </div>
@@ -346,8 +344,7 @@ const channelInfo: Record<DriverName, [string, string]> = {
   zerotier: ['ZT', '网络 ID'],
 };
 
-function DriversForm({ embedded, config, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
-  embedded: boolean;
+function DriversForm({ config, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
   components: Component[];
   openDrivers: string[];
   onOpenDriversChange: (next: string[]) => void;
@@ -389,7 +386,7 @@ function DriversForm({ embedded, config, components, openDrivers, onOpenDriversC
         const { label: state, tone } = status;
         const label = LABELS[driver];
         const summary = isDirect
-          ? (live?.direct_addr ?? (embedded ? null : saved?.listen ?? '[::]:7733'))
+          ? (live?.direct_addr ?? null)
           : sidecar?.start?.self_underlay_ip;
 
         return (
@@ -785,64 +782,35 @@ function Appearance({ scheme, onSchemeChange }: Pick<SettingsProps, 'scheme' | '
   );
 }
 
-function ChannelProcess({ live, config, embedded, toaster }: {
-  live: Component; config?: Driver; embedded: boolean; toaster: SettingsServices['toaster'];
-}) {
+function ChannelProcess({ live }: { live: Component }) {
   const label = LABELS[live.driver] ?? live.driver;
-  const isDirect = live.driver === 'direct';
   const sidecar = live.sidecar;
-  const sha = embedded ? null : sidecar?.sha256;
   const residency = live?.residency ?? live?.pinned_by;
-  if (embedded && !residency?.length && !live.generation && sidecar?.restart_count == null
+  if (!residency?.length && !live.generation && sidecar?.restart_count == null
     && sidecar?.restart_delay_ms == null && !live.stats) return null;
-
-  async function copySha() {
-    if (!sha) return;
-    try {
-      await copyText(sha);
-      toaster.success(`${label} SHA-256 已复制`);
-    } catch (error) {
-      toaster.error('复制失败', { description: errorMessage(error) });
-    }
-  }
 
   return (
     <section className="settings-panel surface">
       <h4>{label}</h4>
       <dl className="driver-runtime-meta">
-        {!embedded && sidecar?.pid != null && <div><dt>PID</dt><dd className="mono">{sidecar.pid}</dd></div>}
         {!!residency?.length && <div><dt>常驻原因</dt><dd className="mono">{residency.join(' · ')}</dd></div>}
         {!!live.generation && <div><dt>实例序号</dt><dd className="mono">{live.generation}</dd></div>}
         {sidecar?.restart_count != null && <div><dt>通道重启次数</dt><dd className="mono">{sidecar.restart_count}</dd></div>}
         {sidecar?.restart_delay_ms != null && <div><dt>重试间隔</dt><dd className="mono">{sidecar.restart_delay_ms} ms</dd></div>}
-        {!embedded && <div><dt>程序</dt><dd className="mono">{isDirect ? '内置' : live.binary ?? config?.binary ?? '—'}</dd></div>}
-        {sha && (
-          <div>
-            <dt>SHA-256</dt>
-            <dd>
-              <Tooltip type="description">
-                <TooltipTrigger aria-label={`复制 ${label} SHA-256`} className="ops-checksum mono" onClick={() => void copySha()}>
-                  {sha.length > 20 ? `${sha.slice(0, 12)}…${sha.slice(-6)}` : sha}
-                </TooltipTrigger>
-                <TooltipContent className="mono">{sha}</TooltipContent>
-              </Tooltip>
-            </dd>
-          </div>
-        )}
       </dl>
       {live.stats && <ChannelCounters label={label} stats={live.stats} />}
     </section>
   );
 }
 
-function ProcessInfo({ config, status, components, embedded, onRestart, toaster }:
+function ProcessInfo({ config, status, components, onRestart, toaster }:
   Pick<SettingsProps, 'status' | 'onRestart' | 'toaster'> & {
-    config: Config; components: Component[]; embedded: boolean;
+    config: Config; components: Component[];
   }) {
   return (
     <div className="settings-system-stack" role="region" aria-label="运行详情">
       <section className="settings-panel surface">
-        {embedded && <ProcessSummary status={status} />}
+        <ProcessSummary status={status} />
         <div className="setting-row">
           <div>
             <h4>后台服务</h4>
@@ -870,8 +838,7 @@ function ProcessInfo({ config, status, components, embedded, onRestart, toaster 
           </dl>
         </div>}
       </section>
-      {components.map(live => <ChannelProcess key={live.driver} live={live} embedded={embedded}
-        config={config.drivers.find(driver => driver.driver === live.driver)} toaster={toaster} />)}
+      {components.map(live => <ChannelProcess key={live.driver} live={live} />)}
     </div>
   );
 }

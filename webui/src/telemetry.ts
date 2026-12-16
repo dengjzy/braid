@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, errorMessage, getUpdates, historyKey, isEmbedded, post, visibleUpdates } from './api';
+import { api, errorMessage, getUpdates, historyKey, post, visibleUpdates } from './api';
 import type { Component, Config, ExitNodeEdit, ExitNodeStatus, Histories, Status, UpdatesStatus } from './api';
 
 export const POLL_INTERVAL = 1_500;
@@ -168,6 +168,6 @@ export function useTelemetry() {
 
   // Apply the same filter to polls, scans and edits before counting upgrades
   // or mounting controls (including controls on inactive tabs).
-  const offers = updates && visibleUpdates(updates, isEmbedded(live.status, live.components, updates));
+  const offers = updates && visibleUpdates(updates);
   return { ...live, config, configError, updates: offers, updatesError, onUpdatesChange, refresh, editExitNode, exitNodeBusy };
 }

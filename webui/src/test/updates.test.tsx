@@ -76,44 +76,28 @@ async function openUpdates() {
 
 it('displays local ranks, both upgrade counts, ABI guards and staged packages for other platforms', async () => {
   const { updates } = fixture();
+  updates.components[0].available = release('core',{ compatible:false, notes:'改善通道重连', incompatible_reason:'当前核心仅支持 ABI 1' });
   updates.serve_error = '端口正被使用';
   updates.serve_active = false;
   updates.pending_core_upgrade = true;
   render(<App />);
   const top = within(screen.getByRole('tab', { name: /^设置/ }));
-  expect(await top.findByLabelText('3 个组件可更新')).toHaveTextContent('3');
+  expect(await top.findByLabelText('1 个组件可更新')).toHaveTextContent('1');
   const local = await openUpdates();
-  expect(within(screen.getByRole('tab', { name: /^组件更新/ })).getByLabelText('3 个组件可更新')).toHaveTextContent('3');
+  expect(within(screen.getByRole('tab', { name: /^组件更新/ })).getByLabelText('1 个组件可更新')).toHaveTextContent('1');
   expect(local.getByText(target)).toBeVisible();
   expect(local.getByText(/7737/)).toBeVisible();
   expect(local.getByText(/端口正被使用/)).toBeVisible();
   expect(local.getByText(/正在等待新版本启动确认/)).toBeVisible();
 
-  const labels = [/核心程序/, /Tailscale/, /NetBird/, /EasyTier/, /ZeroTier/, /VNT/];
-  for (const [i, label] of labels.entries()) {
-    const row = local.getByRole('row', { name: label });
-    if (i === 4) {
-      expect(row).toHaveTextContent('未安装');
-      expect(row).toHaveTextContent('暂无可用包');
-    } else {
-      expect(row).toHaveTextContent(`v0.1.0 · 等级 ${i + 1}`);
-    }
-  }
-  const tail = local.getByRole('row', { name: /Tailscale/ });
-  expect(tail).toHaveTextContent('braid-ts');
-  expect(tail).toHaveTextContent('v0.1.0 · 等级 12');
-  expect(tail).toHaveTextContent('14.1 MB');
-  expect(tail).toHaveTextContent(/dell.*nas/);
-  expect(tail).toHaveTextContent('改善通道重连');
-  expect(tail).toHaveTextContent('使用它的连接可能中断');
-  expect(local.getByRole('row', { name: /EasyTier/ })).toHaveTextContent('已是最新');
-  const incompatible = within(local.getByRole('row', { name: /NetBird/ }));
-  expect(incompatible.getByText('当前核心仅支持 ABI 1')).toBeVisible();
-  expect(incompatible.getByRole('button', { name: /加密更新/ })).toBeDisabled();
-
+  const core = local.getByRole('row', { name: /Braid/ });
+  for(const text of ['v0.1.0 · 等级 12','14.1 MB','改善通道重连','所有通道的连接都可能短暂中断','当前核心仅支持 ABI 1']) expect(core).toHaveTextContent(text);
+  expect(core).toHaveTextContent(/dell.*nas/);
+  expect(within(core).getByRole('button',{name:/加密更新/})).toBeDisabled();
+  for (const name of ['Tailscale','NetBird','EasyTier','ZeroTier','VNT']) expect(local.queryByRole('row',{name:new RegExp(name)})).toBeNull();
   const cache = screen.getByRole('region', { name: '跨平台分发缓存' });
-  for (const value of ['darwin-arm64', '等级 24', 'Mac 核心更新', 'dell', '本机已缓存',
-    'windows-x86_64', '等级 18', 'Windows 通道更新', 'desktop', '远端节点']) expect(cache).toHaveTextContent(value);
+  for (const value of ['darwin-arm64', '等级 24', 'Mac 核心更新', 'dell', '本机已缓存']) expect(cache).toHaveTextContent(value);
+  expect(cache).not.toHaveTextContent('Windows 通道更新');
 });
 
 it.each([true, false])('offers only the whole Braid update and warns about all channels when managed = %s', async managed => {
@@ -176,10 +160,10 @@ it('does not expose a channel-only cache after an embedded scan or through off-p
 it('discovers update controls through Agent Bridge while both navigation panels are closed', async () => {
   fixture();
   render(<App />);
-  await within(screen.getByRole('tab', { name: /^设置/ })).findByLabelText('3 个组件可更新');
+  await within(screen.getByRole('tab', { name: /^设置/ })).findByLabelText('1 个组件可更新');
   const controls = await waitFor(() => agent.query({ closed: true }), { timeout: 15_000 });
   expect(controls).toContainEqual(expect.objectContaining({
-    label: '加密更新 Tailscale', offPage: true, confirm: expect.stringContaining('等级 12'),
+    label: '加密更新 Braid', offPage: true, confirm: expect.stringContaining('等级 12'),
   }));
   expect(controls).toContainEqual(expect.objectContaining({ label: '扫描本地缓存', offPage: true }));
   expect(screen.getByRole('tab', { name: '设备' })).toHaveAttribute('aria-selected', 'true');
@@ -258,45 +242,45 @@ it('keeps rejected signer input editable and shows the daemon validation error i
   expect(field).toHaveValue('ed25519:invalid');
 });
 
-it('requires Agent approval before applying the selected channel release and refreshes its installed rank', async () => {
+it('requires Agent approval before applying the Braid release and refreshes its installed rank', async () => {
   const { fetcher } = fixture((_path, _init, updates) => {
-    const channel = updates.components.find(c => c.component === 'tailscale')!;
+    const channel = updates.components.find(c => c.component === 'core')!;
     const { rank, semver, sha256 } = channel.available!;
     Object.assign(channel.installed!, { rank, semver, sha256 });
     channel.available!.is_upgrade = false;
     return Response.json({ ok: true, component: channel.component, rank, semver,
-      hot_reloaded: true, restart_triggered: false, restart_required: false });
+      hot_reloaded: false, restart_triggered: false, restart_required: true });
   });
   render(<App />);
   const local = await openUpdates();
-  const apply = local.getByRole('button', { name: '加密更新 Tailscale' });
+  const apply = local.getByRole('button', { name: '加密更新 Braid' });
   expect(apply).toHaveAttribute('data-agent-confirm', expect.stringContaining('等级 12'));
   let pending!: ReturnType<typeof agent.act>;
-  await act(async () => { pending = agent.act({ steps: [{ ref: '加密更新 Tailscale', action: 'press' }] }); });
+  await act(async () => { pending = agent.act({ steps: [{ ref: '加密更新 Braid', action: 'press' }] }); });
   const approval = await screen.findByRole('alertdialog', { name: '确认 Agent 操作' });
-  expect(approval).toHaveTextContent('使用它的连接可能中断');
+  expect(approval).toHaveTextContent('所有通道的连接都可能短暂中断');
   expect(fetcher.mock.calls.some(([url]) => url === '/api/updates/apply')).toBe(false);
   fireEvent.click(within(approval).getByRole('button', { name: '允许执行' }));
   expect(await act(() => pending)).toMatchObject({ ok: true });
   expect(fetcher).toHaveBeenCalledWith('/api/updates/apply', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ component: 'tailscale', sha256: 'a'.repeat(64) }),
+    method: 'POST', body: JSON.stringify({ component: 'core', sha256: 'b'.repeat(64) }),
   }));
-  const row = within(local.getByRole('row', { name: /Tailscale/ }));
-  expect(await row.findByText('通道已重新加载，请在「网络」的「连接质量」中检查连接状态。')).toBeVisible();
-  expect(await row.findByText('已是最新')).toBeVisible();
+  const row = within(local.getByRole('row', { name: /Braid/ }));
+  expect(await row.findByText('更新已安装，请手动重启 Braid 使更新生效。')).toBeVisible();
+  expect(await row.findByText('暂无可用更新')).toBeVisible();
   expect(row.getByText('v0.1.0 · 等级 12')).toBeVisible();
 });
 
 it.each([
-  [true, '核心程序已替换，服务正在重启，数秒后请刷新页面'],
-  [false, '已替换完成，请重启 braid 进程生效'],
+  [true, '已请求重启服务。重启后请刷新页面，核对 Braid 版本和链路状态。'],
+  [false, '更新已安装，请手动重启 Braid 使更新生效。'],
 ] as const)('shows the core apply outcome when managed = %s', async (managed, message) => {
   const { fetcher, updates } = fixture(() => Response.json({ ok: true, component: 'core', semver: '0.1.0', rank: 12,
     hot_reloaded: false, restart_triggered: managed, restart_required: !managed }));
   updates.managed = managed;
   render(<App />);
   const local = await openUpdates();
-  fireEvent.click(local.getByRole('button', { name: '加密更新 核心程序' }));
+  fireEvent.click(local.getByRole('button', { name: '加密更新 Braid' }));
   expect(await local.findByText(message)).toBeVisible();
   expect(fetcher).toHaveBeenCalledWith('/api/updates/apply', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ component: 'core', sha256: 'b'.repeat(64) }),
@@ -312,8 +296,8 @@ it('prevents duplicate applies while busy and allows retry after a failed verifi
   fixture(post);
   render(<App />);
   const local = await openUpdates();
-  const row = within(local.getByRole('row', { name: /核心程序/ }));
-  const apply = row.getByRole('button', { name: '加密更新 核心程序' });
+  const row = within(local.getByRole('row', { name: /Braid/ }));
+  const apply = row.getByRole('button', { name: '加密更新 Braid' });
   fireEvent.click(apply);
   expect(apply).toBeDisabled();
   fireEvent.click(apply);
@@ -322,7 +306,7 @@ it('prevents duplicate applies while busy and allows retry after a failed verifi
   expect(await row.findByRole('alert')).toHaveTextContent('软件包校验失败');
   expect(apply).toBeEnabled();
   fireEvent.click(apply);
-  expect(await row.findByText('核心程序已替换，服务正在重启，数秒后请刷新页面')).toBeVisible();
+  expect(await row.findByText('已请求重启服务。重启后请刷新页面，核对 Braid 版本和链路状态。')).toBeVisible();
   expect(row.queryByRole('alert')).toBeNull();
   expect(post).toHaveBeenCalledTimes(2);
 });

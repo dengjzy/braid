@@ -66,10 +66,10 @@ function fixture(exitConfig?: Partial<ExitNodeStatus>, cleanupError?: string) {
     },
   };
   const components: Component[] = [
-    { driver: 'direct', direct_addr: '[::]:7733' },
+    { driver: 'direct', state:'running', direct_addr: '[::]:7733' },
     {
-      driver: 'tailscale', binary: '/var/lib/braid/bin/braid-tailscale',
-      sidecar: { pid: 4242, start: { self_underlay_ip: '100.64.0.20' }, restart_count: 2, restart_delay_ms: 500 },
+      driver: 'tailscale', state:'running',
+      sidecar: { start: { self_underlay_ip: '100.64.0.20' }, restart_count: 2, restart_delay_ms: 500 },
     },
   ];
 
@@ -167,7 +167,8 @@ beforeEach(() => {
 });
 
 it('renders V2+V3 fusion overview, filters Links & Events, and displays all drivers in Network accordion', async () => {
-  fixture();
+  const {status}=fixture();
+  status.pid=4242;
   render(<App />);
   expect(await screen.findByRole('region', { name: '网络拓扑' })).toBeVisible();
   expect(screen.getByRole('region', { name: '节点 nas' })).toBeVisible();

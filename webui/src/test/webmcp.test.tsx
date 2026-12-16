@@ -37,8 +37,8 @@ it('registers live status, component updates and the WebMCP controls with their 
     expect(readUpdates.annotations).toMatchObject({ readOnlyHint: true, untrustedContentHint: true });
     for (const rank of [2, 3]) {
       const updates = {
-        trusted_signers: ['ed25519:release-key'],
-        components: [{ component: 'core', installed: { rank: 1 }, available: { rank, is_upgrade: true } }],
+        embedded:true, staged_releases:[], trusted_signers: ['ed25519:release-key'],
+        components: [{ component: 'core', installed: { rank: 1 }, available: { component:"core", rank, is_upgrade: true } }],
       };
       fetcher.mockResolvedValueOnce(Response.json(updates));
       expect(await readUpdates.execute({})).toEqual(updates);

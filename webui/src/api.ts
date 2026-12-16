@@ -163,7 +163,7 @@ export function componentStatus(live?: Component, enabled = false) {
   if (state === 'disabled') return { label: '未开启', tone: 'neutral' };
   if (state === 'stopping') return { label: '停止中', tone: 'warn' };
   if (state === 'running' && live?.online === false) return { label: '运行中 · 离线', tone: 'warn' };
-  if (state === 'running' || (!state && !live?.embedded && (live?.driver === 'direct' || live?.sidecar?.pid != null))) {
+  if (state === 'running') {
     return { label: '运行中', tone: 'ok' };
   }
   if (live?.last_error || live?.sidecar?.last_error) return { label: '启动异常', tone: 'bad' };
@@ -229,14 +229,7 @@ export interface UpdatesStatus extends UpdateConfig {
   staged_releases: AvailableRelease[];
 }
 
-// Status, channels and updates arrive independently. A legacy config path may
-// still be present even when there is no separately runnable channel.
-export function isEmbedded(status: Status | null, components: Component[], updates?: UpdatesStatus | null) {
-  return Boolean(status?.embedded || updates?.embedded || components.some(item => item.embedded));
-}
-
-export function visibleUpdates(updates: UpdatesStatus, embedded = updates.embedded): UpdatesStatus {
-  if (!embedded) return updates;
+export function visibleUpdates(updates: UpdatesStatus): UpdatesStatus {
   return {
     ...updates,
     embedded: true,
@@ -244,7 +237,7 @@ export function visibleUpdates(updates: UpdatesStatus, embedded = updates.embedd
       ...item,
       available: item.available?.component === 'core' ? item.available : null,
     })),
-    staged_releases: updates.staged_releases.filter(release => release.component === 'core'),
+    staged_releases: (updates.staged_releases ?? []).filter(release => release.component === 'core'),
   };
 }
 
