@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Enable desktop Direct STUN discovery by default, with configurable servers, opt-out and live mapping status independent of pairing and power saving.
 - Add a per-device power saving switch in General settings, preserve custom channel policy, and show Direct STUN configuration separately.
 - Record per-channel Linux samples and two-host wake, recovery and memory measurements.
 - Ask glibc and macOS to reclaim idle allocator pages after channel shutdown, outside the routing task.

@@ -219,11 +219,29 @@ async fn config_reports_every_driver_and_live_state() {
 }
 
 #[tokio::test]
+async fn direct_stun_defaults_and_custom_server_survive_toggle() {
+    let panel = start_panel().await;
+    let view = get(&panel, "/api/config").await.json();
+    assert_eq!(view["drivers"][0]["options"]["stun_servers"], json!(["stun.cloudflare.com:3478"]));
+    let edit = json!({"driver":"direct","stun_enabled":false,"stun_servers":["stun.example.org:4567"]});
+    assert_eq!(post(&panel, "/api/driver", edit).await.status, 200);
+    assert!(!panel.config().drivers.direct.uses_stun());
+    for invalid in ["https://bad:1", "bad..host:3478", "example.org:0", "example.org:99999"] {
+        let edit = json!({"driver":"direct","stun_servers":[invalid]});
+        assert_eq!(post(&panel, "/api/driver", edit).await.status, 400);
+    }
+    let on = json!({"driver":"direct","stun_enabled":true});
+    assert_eq!(post(&panel, "/api/driver", on).await.status, 200);
+    assert!(panel.config().drivers.direct.uses_stun());
+    assert_eq!(panel.config().drivers.direct.stun_hosts(), ["stun.example.org:4567"]);
+}
+
+#[tokio::test]
 async fn power_saving_defaults_off_and_restores_custom_policy() {
     let panel = start_panel().await;
     let view = get(&panel, "/api/config").await.json();
     assert_eq!(view["lazy"]["mode"], "off");
-    assert_eq!(view["drivers"][0]["options"]["stun_configured"], false);
+    assert_eq!(view["drivers"][0]["options"]["stun_enabled"], true);
     for (enabled, expected) in [(true, "symmetric"), (false, "off"), (true, "symmetric")] {
         let response = post(&panel, "/api/overlay", json!({"power_saving":enabled})).await;
         assert_eq!(response.status, 200);

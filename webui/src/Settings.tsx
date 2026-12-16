@@ -148,7 +148,7 @@ export function Settings({
 type ConfigProps = SettingsServices & { config: Config };
 
 export function ChannelSettings({
-  config, components = [], openDrivers, onOpenDriversChange, refresh, toaster,
+  config, status, components = [], openDrivers, onOpenDriversChange, refresh, toaster,
 }: ConfigProps & {
   status: Status | null;
   components?: Component[];
@@ -166,7 +166,7 @@ export function ChannelSettings({
         <h2>连接通道</h2>
         <p>设备已能互连时，无需额外配置。需要更多连接方式时，再启用其他通道。</p>
       </div>
-      <DriversForm config={config} components={components}
+      <DriversForm config={config} components={components} stunMapped={status?.stun_mapped}
         openDrivers={expandedDrivers} onOpenDriversChange={setExpandedDrivers}
         refresh={refresh} toaster={toaster} />
     </div>
@@ -348,8 +348,9 @@ const channelInfo: Record<DriverName, [string, string]> = {
   zerotier: ['ZT', '网络 ID'],
 };
 
-function DriversForm({ config, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
+function DriversForm({ config, stunMapped, components, openDrivers, onOpenDriversChange, refresh, toaster }: ConfigProps & {
   components: Component[];
+  stunMapped?: boolean;
   openDrivers: string[];
   onOpenDriversChange: (next: string[]) => void;
 }) {
@@ -409,6 +410,7 @@ function DriversForm({ config, components, openDrivers, onOpenDriversChange, ref
                 driver={driver}
                 config={saved}
                 live={live}
+                stunMapped={stunMapped}
                 refresh={refresh}
                 toaster={toaster}
               />
@@ -448,7 +450,8 @@ function ChannelCounters({ label, stats }: { label: string; stats: ChannelStats 
   );
 }
 
-function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServices & {
+function DriverDetail({ driver, config, live, stunMapped, refresh, toaster }: SettingsServices & {
+  stunMapped?: boolean;
   driver: DriverName;
   config?: Driver;
   live?: Component;
@@ -460,11 +463,18 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
   const isDirect = driver === 'direct';
   const expiry = expiryStatusOf(sidecar?.key_expiry ?? config?.credentials?.find((c) => c.expiry)?.expiry);
   const boundPort = sidecar?.start?.listen_port;
+  const defaultStun = String(options?.stun_default ?? 'stun.cloudflare.com:3478');
+  const savedStun = [
+    ...(typeof options?.stun_socket === 'string' ? [options.stun_socket] : []),
+    ...(Array.isArray(options?.stun_servers) ? options.stun_servers : []),
+  ].join(', ') || defaultStun;
   const lastError = live?.last_error ?? sidecar?.last_error;
 
   const draft = useDraft({
     enabled: Boolean(config?.enabled),
     listen: config?.listen ?? '[::]:7733',
+    stun_enabled: options?.stun_enabled !== false,
+    stun_servers: savedStun,
     listen_port: (config?.listen_port ?? 7733) as number | null,
     network_id: typeof options?.network_id === 'string' ? options.network_id : '',
     network_name: typeof options?.network_name === 'string' ? options.network_name : '',
@@ -490,6 +500,11 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
       setPortError(isDirect ? '请输入监听地址。' : '端口须为 0–65535 之间的整数。');
       return;
     }
+    const servers = stringList(value.stun_servers.replaceAll('，', ','));
+    if (isDirect && value.stun_enabled && !servers.length) {
+      setPortError('请填写 STUN 地址或恢复默认。');
+      return;
+    }
     const ip = value.ip.trim();
     if ((driver === 'easytier' || driver === 'vnt') && (ip || options?.ip) && ipv4(ip) === null) {
       setIpError('请输入有效的 IPv4 地址。');
@@ -499,7 +514,10 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
       await post('/api/driver', {
         driver,
         enabled: value.enabled,
-        ...(isDirect ? { listen } : { listen_port: port }),
+        ...(isDirect ? {
+          listen, stun_enabled: value.stun_enabled,
+          ...(value.stun_servers !== savedStun && value.stun_enabled ? { stun_servers: servers } : {}),
+        } : { listen_port: port }),
         ...(driver === 'zerotier' && (value.network_id.trim() || options?.network_id) ? { network_id: value.network_id.trim() } : {}),
         ...(driver === 'easytier' ? {
           ...(value.network_name.trim() || options?.network_name ? { network_name: value.network_name.trim() } : {}),
@@ -524,8 +542,8 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
 
       {(live || expiry) && (
         <dl className="driver-runtime-meta">
-          {isDirect && typeof config?.options?.stun_configured === 'boolean' && (
-            <div><dt>STUN 地址发现</dt><dd>{config.options.stun_configured ? '已配置' : '未配置'}</dd></div>
+          {isDirect && live?.direct_addr && (
+            <div><dt>公网地址发现</dt><dd>{stunMapped == null ? '未运行' : stunMapped ? '已获取映射' : '暂未获取映射'}</dd></div>
           )}
           {live?.direct_addr && <div><dt>监听地址</dt><dd className="mono">{live.direct_addr}</dd></div>}
           {sidecar?.start?.self_underlay_ip && <div><dt>通道 IP</dt><dd className="mono">{sidecar.start.self_underlay_ip}</dd></div>}
@@ -541,7 +559,14 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
         <fieldset className="settings-fields" disabled={save.pending}>
           <ToggleField name="enabled" label={`启用 ${label}`} checked={value.enabled} onChange={(next) => update('enabled', next)} />
           {isDirect ? (
+            <>
+            <ToggleField name="stun_enabled" label="STUN 地址发现" checked={value.stun_enabled} onChange={(next) => update('stun_enabled', next)} description="帮助异地设备尝试直连。服务商会看到本机的公网地址和端口。仅限局域网时可关闭。保存并重启后生效。" />
+            {value.stun_enabled && <>
+              <TextField name="stun_servers" label="STUN 服务器" value={value.stun_servers} onChange={(next) => update('stun_servers', next)} placeholder={defaultStun} description="默认使用 Cloudflare。可填最多 5 个公网域名和端口，用逗号分隔。" required />
+              <Button type="button" data-variant="ghost" onClick={() => update('stun_servers', defaultStun)}>恢复 Cloudflare 默认地址</Button>
+            </>}
             <TextField name="listen" label="Direct 监听地址" value={value.listen} onChange={(next) => update('listen', next)} placeholder="[::]:7733" error={portError} required />
+            </>
           ) : (
             <NumericField name="listen_port" label={`${label} 监听端口`} value={value.listen_port} onChange={(next) => update('listen_port', next)} min={0} max={65535} error={portError} />
           )}

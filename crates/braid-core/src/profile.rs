@@ -109,6 +109,13 @@ pub(crate) fn accept_remote(
             serde_json::json!({"ip":peer.overlay_ip,"pubkey":peer.public_key}),
         )?;
     }
+    // An invitation must never override a local opt-out or a custom server.
+    let direct = &cfg.drivers.direct;
+    if direct.stun_enabled.is_none() && direct.stun.is_none()
+        && direct.stun_servers.is_empty() && !remote.stun.is_empty()
+    {
+        doc["drivers"]["direct"]["stun_servers"] = serde_yaml::to_value(&remote.stun)?;
+    }
     if cfg.drivers.direct.derp.is_none(){
         doc["drivers"]["direct"]["derp"] = serde_yaml::to_value(&route)?;
     }else{
@@ -116,7 +123,6 @@ pub(crate) fn accept_remote(
         extra.push(route.clone());
         doc["drivers"]["direct"]["derp_peers"]=serde_yaml::to_value(extra)?;
     }
-    doc["drivers"]["direct"]["stun_servers"] = serde_yaml::to_value(&remote.stun)?;
     let yaml = serde_yaml::to_string(&doc)?;
     BraidConfig::from_yaml(&yaml)?.validate()?;
     crate::config::rewrite(path, &yaml)?;

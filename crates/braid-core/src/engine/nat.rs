@@ -26,11 +26,18 @@ impl Nat {
         }
     }
     pub(super) fn configured(config: &crate::config::DirectConfig) -> Option<Self> {
-        if config.stun_servers.is_empty() {
+        if !config.uses_stun() {
+            return None;
+        }
+        // A loopback-only socket cannot reach a public resolver target.
+        if config.listen.ip().is_loopback() {
+            return config.stun.filter(|a| a.ip().is_loopback()).map(Self::new);
+        }
+        let hosts = config.stun_hosts();
+        if hosts.is_empty() {
             return config.stun.map(Self::new);
         }
-        let servers = config
-            .stun_servers
+        let servers = hosts
             .iter()
             .take(5)
             .cloned()
@@ -113,7 +120,7 @@ impl Nat {
         }
         None
     }
-    fn current(&self, now: Instant) -> Option<SocketAddr> {
+    pub(super) fn current(&self, now: Instant) -> Option<SocketAddr> {
         self.mapped
             .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(40))
             .map(|p| p.0)
@@ -237,4 +244,15 @@ fn transaction_and_bounds() {
     b[9] ^= 1;
     assert!(s.response(&b, now).is_none());
     assert!(!suitable("127.0.0.1:44".parse().unwrap()));
+}
+
+#[test]
+fn local_only_socket_does_not_send_public_stun() {
+    let mut config = crate::config::DirectConfig::default();
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    assert!(Nat::configured(&config).is_none());
+    config.stun = Some("127.0.0.1:3478".parse().unwrap());
+    assert!(Nat::configured(&config).is_some());
+    config.stun_enabled = Some(false);
+    assert!(Nat::configured(&config).is_none());
 }

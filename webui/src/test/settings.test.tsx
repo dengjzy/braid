@@ -26,8 +26,10 @@ function response(data: unknown, status = 200) {
 }
 
 function services() {
+  const toaster = createToaster();
+  render(<ToastRegion aria-label="操作通知" toaster={toaster}>{() => <Toast><ToastTitle /></Toast>}</ToastRegion>);
   return {
-    config, refresh: vi.fn(async () => {}), toaster: createToaster(), onClose: vi.fn(),
+    config, refresh: vi.fn(async () => {}), toaster, onClose: vi.fn(),
     updates: null, upgradeCount: 0, updatesError: null, onUpdatesChange: vi.fn(),
   };
 }
@@ -300,7 +302,6 @@ it('edits complete node addresses and retains the remove confirmation after an A
   });
   vi.stubGlobal('fetch', fetcher);
   const props = services();
-  render(<ToastRegion aria-label="操作通知" toaster={props.toaster}>{() => <Toast><ToastTitle /></Toast>}</ToastRegion>);
   const { rerender } = render(<SettingsDialogs {...props} dialog={{ kind: 'edit', peer: 'nas' }} />);
   const edit = within(screen.getByRole('dialog', { name: '编辑节点 nas' }));
   fireEvent.input(edit.getByLabelText('nas 直连地址'), { target: { value: '192.168.1.11:7733\n[fd00::1]:7733' } });
@@ -345,4 +346,28 @@ it('only offers linked channels when the daemon supplies its build profile', () 
   />);
   expect(screen.getByRole('button', { name: /VNT/i })).toBeTruthy();
   expect(screen.queryByRole('button', { name: /EasyTier/i })).toBeNull();
+});
+
+it('keeps the Direct STUN server across toggles and supports resetting to Cloudflare', async () => {
+  const fetcher = vi.fn(async () => response({ ok: true, restart_required: true }));
+  vi.stubGlobal('fetch', fetcher);
+  const props = services();
+  render(<ChannelSettings {...props} status={null} config={{ ...config, drivers: [{
+    driver: 'direct', enabled: true, credentials: [], listen: '[::]:7733',
+    options: { stun_enabled: true, stun_servers: ['stun.example.org:4567'] },
+  }] }} />);
+  fireEvent.click(screen.getByRole('button', { name: /Direct/ }));
+  const toggle = screen.getByRole('switch', { name: 'STUN 地址发现' });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  expect(screen.queryByLabelText('STUN 服务器')).toBeNull();
+  fireEvent.click(toggle);
+  expect(screen.getByLabelText('STUN 服务器')).toHaveValue('stun.example.org:4567');
+  fireEvent.click(screen.getByRole('button', { name: '恢复 Cloudflare 默认地址' }));
+  expect(screen.getByLabelText('STUN 服务器')).toHaveValue('stun.cloudflare.com:3478');
+  fireEvent.click(screen.getByRole('button', { name: '保存 Direct 配置' }));
+  await waitFor(() => expect(props.refresh).toHaveBeenCalledTimes(1));
+  expect(fetcher).toHaveBeenCalledWith('/api/driver', expect.objectContaining({
+    body: expect.stringContaining('"stun_servers":["stun.cloudflare.com:3478"]'),
+  }));
 });

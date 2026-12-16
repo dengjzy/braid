@@ -86,6 +86,7 @@ export interface ExitNodeEdit {
 }
 
 export interface Status {
+  stun_mapped?: boolean;
   node: string;
   embedded?: boolean;
   pid?: number | null;

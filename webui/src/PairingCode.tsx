@@ -96,7 +96,6 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   const [busy,setBusy] = useState(false);
   const [remote,setRemote]=useState(()=>localStorage.getItem("pairOffline")!=="1");
   const [origin,setOrigin]=useState('');
-  const [stun,setStun]=useState('stun.cloudflare.com:3478');
   const [choices,setChoices]=useState<string[]>([]);
   const [remaining,setRemaining] = useState(180);
   const callbacks = useRef(props);
@@ -163,7 +162,7 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
       if(action==='start'){
         setStatus({state:'connecting'});
         const relay=remote?(origin.trim()||await directory()):"";
-        const options=relay?{remote:{origin:relay,stun:stun.split(/[,，\s]+/).filter(Boolean)}}:{};
+        const options=relay?{remote:{origin:relay,stun:[]}}:{};
         setInvite(await post<Invitation>('/api/pair',{action,...options}));
         setBusy(false);
       }else{
@@ -180,14 +179,12 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   if(!invite)return <>
     {error && <FormError>{error}</FormError>}
     <p>扫码后核对两端数字，再允许设备加入。</p>
-    <p className="muted">{remote?'优先直连，自动查询 Tailcat 目录并准备备用中继。中继和 STUN 服务可见连接地址。':'仅使用本地网络，不查询公网服务。'}</p>
+    <p className="muted">{remote?'优先直连，自动查询 Tailcat 目录并准备备用中继。中继可见连接地址。STUN 在「网络 → 通道 → Direct」单独设置。':'本次配对不查询中继目录。STUN 地址发现请在「网络 → 通道 → Direct」单独关闭。'}</p>
     <details><summary>连接选项</summary>
     <label className="online-choice"><input type="checkbox" checked={remote} disabled={busy} onChange={e=>{setRemote(e.target.checked);localStorage.setItem("pairOffline",e.target.checked?"0":"1");}}/> 允许使用公网辅助服务</label>
     {remote && <div className="online-pair">
       {choices.length>0 && <select aria-label="中继节点" value={origin} onChange={e=>setOrigin(e.target.value)}>{choices.map(host=><option key={host}>{host}</option>)}</select>}
       <label>中继地址<input value={origin} placeholder="自动选择" onChange={e=>setOrigin(e.target.value)}/></label>
-      <label>STUN · 可选，多个地址用逗号分隔<input value={stun} placeholder="域名:端口" onChange={e=>setStun(e.target.value)}/></label>
-      <Button data-variant="ghost" onClick={()=>setStun('stun.cloudflare.com:3478')}>使用 Cloudflare STUN 尝试直连</Button>
     </div>}
     </details>
     <Button disabled={busy} onClick={()=>void submit('start')}>生成一次性二维码</Button>

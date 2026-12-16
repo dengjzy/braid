@@ -3,7 +3,7 @@
 已有对应平台的 Braid 程序就可以直接使用。每台设备使用自己的身份，不要复制另一台设备的配置或私钥。[下载对应平台的预览版](https://github.com/dengjzy/braid/releases/tag/v0.1.0)。Windows 解压打开 Start.cmd，Mac 解压打开 Start.command，Linux 解压运行 `bash start.sh`。选 1 使用系统隧道，选 2 仅配对和管理。
 
 1. **打开 Braid**。在电脑上打开 Braid 面板。另一台电脑打开自己的面板，Android 手机安装并打开 APK。
-2. **邀请设备**。第一台电脑点击「创建网络」，已有网络则点击「添加设备」。在「扫码配对」中生成一次性二维码。仅在局域网使用时，可在「连接选项」关闭公网辅助。
+2. **邀请设备**。第一台电脑点击「创建网络」，已有网络则点击「添加设备」。在「扫码配对」中生成一次性二维码。仅在局域网使用时，可在「连接选项」关闭公网辅助。桌面开发版还需在「网络 → 通道 → Direct」关闭 STUN 并重启。
 3. **扫码加入**。另一台设备点击「扫码加入」，扫描二维码或导入图片。也可以复制一次性邀请码，在另一台电脑的「导入节点邀请码」中粘贴、校验并确认。邀请三分钟内有效。
 4. **核对并连接**。确认两端六位数字一致，在邀请端点击「允许加入」。Android 首次连接需要允许系统 VPN。回到设备列表，确认对方可达并测试延迟。
 
@@ -14,7 +14,7 @@
 Use the Braid program for each platform. Keep device identities and private keys separate. [Download the preview for your platform](https://github.com/dengjzy/braid/releases/tag/v0.1.0). Extract and launch Start.cmd on Windows, Start.command on Apple Silicon, or `bash start.sh` on Linux. Choose 1 for a system tunnel or 2 for management only.
 
 1. Open the desktop panel and launch Braid on the other computer or Android phone.
-2. Choose Create network or Add device, then generate a one-time QR code. For local-only pairing, disable public assistance under connection options.
+2. Choose Create network or Add device, then generate a one-time QR code. For local-only pairing, disable public assistance under connection options. In desktop development builds, also disable STUN in Network → Channels → Direct and restart.
 3. On the second device, scan or import the image within three minutes. A second computer can also validate and accept a pasted invitation.
 4. Compare all six digits before approving. Allow the Android VPN when prompted. Check reachability and latency in the device list.
 

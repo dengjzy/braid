@@ -240,6 +240,7 @@ impl BraidConfig {
             "routing hysteresis must be between 0 and 1"
         );
         self.lazy.validate()?;
+        self.drivers.direct.validate_stun()?;
 
         self.drivers.validate_embedded()?;
 
@@ -674,6 +675,7 @@ impl DriversConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DirectConfig {
+    pub stun_enabled: Option<bool>,
     pub stun: Option<SocketAddr>,
     pub stun_servers: Vec<String>,
     pub relay_server: Option<String>,
@@ -683,7 +685,41 @@ pub struct DirectConfig {
     pub listen: SocketAddr,
 }
 
+pub const DEFAULT_STUN: &str = "stun.cloudflare.com:3478";
+
 impl DirectConfig {
+    pub fn uses_stun(&self) -> bool {
+        self.stun_enabled.unwrap_or_else(|| {
+            !cfg!(any(target_os = "android", target_os = "ios"))
+                || self.stun.is_some()
+                || !self.stun_servers.is_empty()
+        })
+    }
+
+    pub fn stun_hosts(&self) -> Vec<String> {
+        if self.stun_servers.is_empty() && self.stun.is_none() {
+            vec![DEFAULT_STUN.to_owned()]
+        } else {
+            self.stun_servers.clone()
+        }
+    }
+
+    fn validate_stun(&self) -> Result<()> {
+        ensure!(self.stun_servers.len() <= 5, "最多填写五个 STUN 地址");
+        for server in &self.stun_servers {
+            let (host, port) = server.rsplit_once(':').context("请输入 STUN 域名:端口")?;
+            ensure!(
+                host.len() <= 253 && host.contains('.')
+                    && host.split('.').all(|part| !part.is_empty() && part.len() <= 63
+                        && !part.starts_with('-') && !part.ends_with('-')
+                        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+                    && port.parse::<u16>().is_ok_and(|p| p > 0),
+                "请输入有效的 STUN 域名和端口，例如 stun.cloudflare.com:3478"
+            );
+        }
+        Ok(())
+    }
+
     pub fn relays(&self) -> impl Iterator<Item = &crate::derp::Route> {
         self.derp.iter().chain(self.derp_peers.iter())
     }
@@ -691,6 +727,7 @@ impl DirectConfig {
 impl Default for DirectConfig {
     fn default() -> Self {
         Self {
+            stun_enabled: None,
             stun: None,
             stun_servers: Vec::new(),
             relay_server: None,
@@ -1539,6 +1576,8 @@ pub struct OverlayEdit {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriverEdit {
+    pub stun_enabled: Option<bool>,
+    pub stun_servers: Option<Vec<String>>,
     pub driver: DriverKind,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -1560,6 +1599,8 @@ impl Default for DriverEdit {
     fn default() -> Self {
         Self {
             driver: DriverKind::Direct,
+            stun_enabled: None,
+            stun_servers: None,
             enabled: None,
             listen: None,
             listen_port: None,
@@ -1774,6 +1815,13 @@ impl BraidConfig {
         }
         match edit.driver {
             DriverKind::Direct => {
+                if let Some(enabled) = edit.stun_enabled {
+                    entry.insert("stun_enabled".into(), enabled.into());
+                }
+                if let Some(servers) = &edit.stun_servers {
+                    entry.remove("stun");
+                    entry.insert("stun_servers".into(), string_sequence(servers));
+                }
                 if let Some(listen) = edit.listen {
                     entry.insert("listen".into(), serde_yaml::Value::from(listen.to_string()));
                 }

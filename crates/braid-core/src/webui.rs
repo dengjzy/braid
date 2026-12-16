@@ -203,11 +203,12 @@ impl SettingsView {
             listen: Some(config.drivers.direct.listen.to_string()),
             binary: "built in".into(),
             credentials: Vec::new(),
-            options: Map::from_iter([(
-                "stun_configured".into(),
-                Value::Bool(config.drivers.direct.stun.is_some()
-                    || !config.drivers.direct.stun_servers.is_empty()),
-            )]),
+            options: Map::from_iter([
+                ("stun_enabled".into(), json!(config.drivers.direct.uses_stun())),
+                ("stun_servers".into(), json!(config.drivers.direct.stun_hosts())),
+                ("stun_default".into(), json!(crate::config::DEFAULT_STUN)),
+                ("stun_socket".into(), json!(config.drivers.direct.stun)),
+            ]),
         }];
         // Disabled channels stay visible so the panel can switch them on.
         for (driver, options) in config.drivers.all_library_channels() {

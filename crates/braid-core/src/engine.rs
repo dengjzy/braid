@@ -135,6 +135,8 @@ impl EngineOptions {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EngineStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_mapped: Option<bool>,
     /// PID and resident memory refer to this node process as a whole.
     #[serde(default)]
     pub embedded: bool,
@@ -2462,6 +2464,7 @@ impl EngineActor {
                     })
                     .collect();
                 let _ = reply.send(EngineStatus {
+                    stun_mapped: self.nat.as_ref().map(|s| s.current(Instant::now()).is_some()),
                     embedded: true,
                     pid: Some(std::process::id()),
                     rss_bytes: process_rss(std::process::id()),
