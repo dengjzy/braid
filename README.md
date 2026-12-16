@@ -14,7 +14,6 @@ Give each device one private IP. Braid measures the paths between devices and ca
 | macOS · Apple Silicon | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip) | Extract and open Start.command. Not notarized. |
 | Linux x64 | [TAR.XZ](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz) | Extract and run bash start.sh. Requires glibc 2.39+. |
 | Android ARM64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk) | Most phones. Test signature. |
-| Android x86_64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-x86_64.apk) | Emulators. Test signature. |
 
 [SHA-256](https://github.com/dengjzy/braid/releases/download/v0.1.0/SHA256SUMS) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Developer build guide](docs/BUILD.md)
 

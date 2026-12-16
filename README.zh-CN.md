@@ -14,7 +14,6 @@
 | macOS · Apple Silicon | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip) | 解压后打开 Start.command，未公证 |
 | Linux x64 | [TAR.XZ](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz) | 解压后运行 bash start.sh，需 glibc 2.39+ |
 | Android ARM64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk) | 大多数安卓手机，测试签名 |
-| Android x86_64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-x86_64.apk) | 模拟器，测试签名 |
 
 [SHA-256](https://github.com/dengjzy/braid/releases/download/v0.1.0/SHA256SUMS) · [MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md) · [开发者构建指南](docs/BUILD.md)
 

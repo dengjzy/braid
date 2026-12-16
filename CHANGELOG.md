@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Publish Android ARM64 for phones. Keep x86_64 emulator builds for internal testing.
 - Show one network process and one Braid package in Settings, including when reading a populated update cache.
 - Run desktop channels exclusively as in-process libraries. Remove standalone drivers, process supervision, loopback packet forwarding and individual driver installation.
 - Consolidate desktop architecture, channel lifecycle and upgrade guidance around the shipped product. Retire superseded design notes.
