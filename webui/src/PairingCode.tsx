@@ -94,9 +94,9 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   const [status,setStatus] = useState<PairStatus>({state:''});
   const [error,setError] = useState('');
   const [busy,setBusy] = useState(false);
-  const [remote,setRemote]=useState(false);
+  const [remote,setRemote]=useState(()=>localStorage.getItem("pairOffline")!=="1");
   const [origin,setOrigin]=useState('');
-  const [stun,setStun]=useState('');
+  const [stun,setStun]=useState('stun.cloudflare.com:3478');
   const [choices,setChoices]=useState<string[]>([]);
   const [remaining,setRemaining] = useState(180);
   const callbacks = useRef(props);
@@ -133,11 +133,10 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   },[invite]);
 
   async function directory(){
-    setBusy(true);
-    setError('');
     try{
       const {url}=await post<{url:string}>('/api/pair',{action:'directory'});
-      const res=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(7000)});
+      if(!url)throw Error();
+      const res=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(2300)});
       if(!res.ok)throw Error();
       const map=await res.json();
       const hosts:string[]=[];
@@ -148,9 +147,13 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
       }
       if(!hosts.length)throw Error();
       setChoices(hosts);
-      setOrigin(hosts[0]);
-    }catch{setError('无法获取 Tailcat 目录，请检查网络或手动输入可信中继域名。');}
-    finally{setBusy(false);}
+      const fastest=await Promise.any(hosts.slice(0,8).map(async host=>{
+        await fetch(host+'/',{mode:'no-cors',credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(2200)});
+        return host;
+      }));
+      setOrigin(fastest);
+      return fastest;
+    }catch{return '';}
   }
   async function submit(action:'start'|'deny'|'approve'){
     if(busy)return;
@@ -159,7 +162,8 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
     try{
       if(action==='start'){
         setStatus({state:'connecting'});
-        const options=remote?{remote:{origin:origin.trim(),stun:stun.split(/[,，\s]+/).filter(Boolean)}}:{};
+        const relay=remote?(origin.trim()||await directory()):"";
+        const options=relay?{remote:{origin:relay,stun:stun.split(/[,，\s]+/).filter(Boolean)}}:{};
         setInvite(await post<Invitation>('/api/pair',{action,...options}));
         setBusy(false);
       }else{
@@ -175,16 +179,18 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   const device=status.device;
   if(!invite)return <>
     {error && <FormError>{error}</FormError>}
-    <label className="online-choice"><input type="checkbox" checked={remote} disabled={busy} onChange={e=>{setRemote(e.target.checked);setError('');}}/> 异地加入 · 手机使用流量或其他 Wi-Fi</label>
+    <p>扫码后核对两端数字，再允许设备加入。</p>
+    <p className="muted">{remote?'优先直连，自动查询 Tailcat 目录并准备备用中继。中继和 STUN 服务可见连接地址。':'仅使用本地网络，不查询公网服务。'}</p>
+    <details><summary>连接选项</summary>
+    <label className="online-choice"><input type="checkbox" checked={remote} disabled={busy} onChange={e=>{setRemote(e.target.checked);localStorage.setItem("pairOffline",e.target.checked?"0":"1");}}/> 允许使用公网辅助服务</label>
     {remote && <div className="online-pair">
-      <p className="muted">双方会连接所选中继。仅配对可信设备，每台电脑目前支持一台中继设备。</p>
-      <Button disabled={busy} onClick={()=>void directory()}>从 Tailcat 加载中继目录</Button>
       {choices.length>0 && <select aria-label="中继节点" value={origin} onChange={e=>setOrigin(e.target.value)}>{choices.map(host=><option key={host}>{host}</option>)}</select>}
-      <label>中继地址<input value={origin} placeholder="请输入完整的 HTTPS 地址" onChange={e=>setOrigin(e.target.value)}/></label>
+      <label>中继地址<input value={origin} placeholder="自动选择" onChange={e=>setOrigin(e.target.value)}/></label>
       <label>STUN · 可选，多个地址用逗号分隔<input value={stun} placeholder="域名:端口" onChange={e=>setStun(e.target.value)}/></label>
       <Button data-variant="ghost" onClick={()=>setStun('stun.cloudflare.com:3478')}>使用 Cloudflare STUN 尝试直连</Button>
     </div>}
-    <Button disabled={busy || (remote && !origin.trim())} onClick={()=>void submit('start')}>生成一次性二维码</Button>
+    </details>
+    <Button disabled={busy} onClick={()=>void submit('start')}>生成一次性二维码</Button>
     <Button data-variant="ghost" disabled={busy} onClick={()=>setManual(true)}>手动交换卡片</Button>
   </>;
   if(status.state==='connecting')return <p>正在准备安全连接…</p>;
@@ -195,5 +201,5 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
     <Button disabled={busy} onClick={()=>void submit('deny')}>拒绝</Button>
     <Button disabled={busy} data-agent-confirm="true" onClick={()=>void submit('approve')}>允许加入</Button>
   </div>;
-  return <><PairingCode value={invite.code}/><p>仅限一台手机 · {remaining} 秒后失效，请勿转发</p></>;
+  return <>{remote && invite.code.startsWith("braid4:") && <p>中继目录不可用，本次请在同一网络扫码。</p>}<PairingCode value={invite.code}/><p>仅限一台手机 · {remaining} 秒后失效，请勿转发</p></>;
 }

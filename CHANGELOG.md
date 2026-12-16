@@ -2,6 +2,7 @@
 
 ## 0.1.0-r27.1 · Development preview
 
+- Desktop discovers a relay when generating an invitation. A remembered offline option skips directory and STUN. Typecheck, production build and 102 UI tests passed.
 - One signed braid5 invitation now accepts local TCP and DERP with one approval. Android accepts both braid4 and braid5. Core library suite passed.
 - Share relay connections by origin and bind incoming traffic to individual peers. Existing single-route profiles remain readable. Core and mobile library tests passed (90 + 1).
 - Branch `codex/r27-unified` starts from `e9f0794`. Cargo workspace and Android use the same preview version. Android version code is 27. Wire versions and the iOS build number are independent.

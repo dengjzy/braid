@@ -43,7 +43,7 @@ it('waits for approval and binds it to the displayed request', async () => {
   fireEvent.click(screen.getByText('生成一次性二维码'));
   await screen.findByText('001234');
   expect(screen.queryByRole('img')).toBeNull();
-  expect(request.mock.calls.map(([,init])=>JSON.parse(String(init.body)).action)).toEqual(['start','poll']);
+  expect(request.mock.calls.map(([,init])=>JSON.parse(String(init.body)).action)).toEqual(['directory','start','poll']);
   fireEvent.click(screen.getByText('允许加入'));
   expect(request).toHaveBeenLastCalledWith('/api/pair',expect.objectContaining({body:JSON.stringify({action:'approve',control:'nonce',request:'phone'})}));
   unmount();
