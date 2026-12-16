@@ -1,6 +1,8 @@
 # Braid change log
 
-## Unreleased
+## 0.1.0 · First public preview
+
+- Package the R27 pairing and path changes for desktop and Android. Android version code 28.
 
 - Lead with pairing for existing builds. Move the Linux build exercise to docs/CLI_LAB.md and point the website and assistant prompt at the R27 guide.
 ## 0.1.0-r27.1 · Development preview

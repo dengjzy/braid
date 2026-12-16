@@ -556,7 +556,7 @@ checksum = "102dbef1187b1893e6dfe05a774e79fd52265f49f214f6879c8ff49f52c8188b"
 
 [[package]]
 name = "braid-cli"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "braid-core"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "braid-direct"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "socket2 0.6.5",
  "tokio",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "braid-identity"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "crypto_box",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "braid-mobile"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "braid-core",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "braid-proto"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "braid-udp4"
-version = "0.1.0-r27.1"
+version = "0.1.0"
 dependencies = [
  "pnet_packet",
 ]
