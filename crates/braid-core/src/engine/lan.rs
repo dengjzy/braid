@@ -48,6 +48,8 @@ impl EngineActor {
         {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        self.race_interfaces(name, addr, now);
         if let Some((_, frame)) = self.admin_probe(name, now) {
             self.send(Path::new(DriverKind::Direct, addr), &frame);
         }
@@ -62,6 +64,10 @@ impl EngineActor {
         if now >= lan.next {
             lan.next = now + Duration::from_secs(8);
             lan.nets.clear();
+            #[cfg(target_os = "linux")]
+            {
+                self.interfaces.links.clear();
+            }
             for interface in if_addrs::get_if_addrs().unwrap_or_default() {
                 if let if_addrs::IfAddr::V6(ref v) = interface.addr {
                     if lan.listen.is_ipv6()
@@ -84,6 +90,19 @@ impl EngineActor {
                 {
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if lan.listen.ip().is_unspecified()
+                    && !interface.is_p2p
+                    && self.interfaces.links.len() < 8
+                    && std::path::Path::new("/sys/class/net")
+                        .join(&interface.name)
+                        .join("device")
+                        .exists()
+                {
+                    if let Some(index) = interface.index {
+                        self.interfaces.links.push((index, v.ip, v.netmask));
+                    }
+                }
                 lan.nets.push((v.ip, v.netmask));
                 let mut b = b"BRLAN01".to_vec();
                 b.extend(unix_time_ms().to_be_bytes());
@@ -93,6 +112,10 @@ impl EngineActor {
                 let _ = lan.socket.send_to(&b, (broadcast, PORT));
                 candidates.push(SocketAddr::from((v.ip, lan.listen.port())));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !candidates.is_empty() || self.interfaces.links.is_empty() {
+            self.interfaces.refresh(now);
         }
         for _ in 0..4 {
             let mut b = [0; 86];
@@ -122,6 +145,27 @@ impl EngineActor {
                 let addr = SocketAddr::from((ip, port));
                 self.attach_peer_endpoint(&name, DriverKind::Direct, addr, now);
                 break;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !candidates.is_empty() {
+            let known: Vec<_> = self
+                .peers
+                .iter()
+                .flat_map(|(name, peer)| {
+                    peer.paths
+                        .values()
+                        .filter(|p| {
+                            p.driver == DriverKind::Direct
+                                && p.addr.port() != 0
+                                && p.addr.ip().is_ipv4()
+                                && !p.addr.ip().is_loopback()
+                        })
+                        .map(move |p| (name.clone(), p.addr))
+                })
+                .collect();
+            for (name, addr) in known {
+                self.race_interfaces(&name, addr, now);
             }
         }
         if candidates.is_empty() {

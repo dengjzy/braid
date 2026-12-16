@@ -621,6 +621,7 @@ dependencies = [
 name = "braid-direct"
 version = "0.1.0"
 dependencies = [
+ "nix 0.29.0",
  "socket2 0.6.5",
  "tokio",
 ]

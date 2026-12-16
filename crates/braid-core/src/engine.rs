@@ -3,6 +3,8 @@
 mod backlog;
 mod bridge;
 mod channel;
+#[cfg(target_os="linux")]
+mod interfaces;
 mod lan;
 mod nat;
 mod updates;
@@ -497,6 +499,8 @@ impl BraidEngine {
             mailboxes: HashMap::new(),
             destinations: HashMap::new(),
             nat: direct_addr.and_then(|_| nat::Nat::configured(&config.drivers.direct)),
+            #[cfg(target_os="linux")]
+            interfaces: interfaces::Interfaces::new(direct.clone()),
             lan: direct_addr.and_then(|a| lan::Discovery::open(a).ok()),
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
             _device: device.clone(),
@@ -810,6 +814,8 @@ struct EngineActor {
     mailboxes: HashMap<String, Vec<SocketAddr>>,
     destinations: HashMap<SocketAddr, bridge::Destination>,
     nat: Option<nat::Nat>,
+    #[cfg(target_os="linux")]
+    interfaces: interfaces::Interfaces,
     lan: Option<lan::Discovery>,
     release_discovery: Arc<std::sync::Mutex<ReleaseDiscovery>>,
     local_offers: Vec<ReleaseOffer>,
@@ -1710,7 +1716,7 @@ impl EngineActor {
                     && kind == FrameType::ProbeReq
                     && path.driver != DriverKind::Direct;
                 let discovery_session = if discover
-                    || (self.nat.is_some()
+                    || ((self.nat.is_some() || self.lan.as_ref().is_some_and(|l| matches!(path.addr.ip(),IpAddr::V4(ip) if l.on_link(ip))))
                         && path.driver == DriverKind::Direct
                         && matches!(kind, FrameType::ProbeReq | FrameType::ProbeResp))
                 {
@@ -1774,6 +1780,10 @@ impl EngineActor {
                     FrameType::ProbeResp => {
                         if let Ok(payload) = ProbePayload::decode(&payload) {
                             if payload.probe_seq & ADMIN_PROBE_BIT != 0 {
+                                #[cfg(target_os="linux")]
+                                if path.driver == DriverKind::Direct {
+                                    self.interfaces.ack(payload.probe_seq,path.addr,now);
+                                }
                                 self.ping_ack(&name, &link, payload, now);
                             } else {
                                 self.router.probe_ack(&name, &link, payload.probe_seq, now);
