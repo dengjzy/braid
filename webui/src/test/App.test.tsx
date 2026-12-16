@@ -1065,3 +1065,22 @@ it('guides a first join through confirmation and returning the local QR without 
   fireEvent.click(screen.getByRole('button',{name:'关闭邀请码窗口'}));
   expect(await screen.findByText(/已保存 lab · 等待连接/)).toBeVisible();
 });
+
+it('separates LAN, public P2P and individual DERP paths in connection quality', async () => {
+  const { status } = fixture();
+  status.peers.nas.links = [
+    { id: 'direct/192.168.1.99:7733', direct_kind: 'lan', state: 'up', primary: true },
+    { id: 'direct/203.0.113.4:7733', direct_kind: 'p2p', state: 'down' },
+    { id: 'direct/derp@a.example.org', direct_kind: 'derp', state: 'up', relay: true },
+    { id: 'direct/derp@b.example.org', direct_kind: 'derp', state: 'down', relay: true },
+  ];
+  render(<App />);
+  await screen.findByRole('region', { name: '节点 nas' });
+  selectTab('连接质量');
+  const matrix = within(screen.getByRole('region', { name: '全部链路表' }));
+  expect(matrix.getByText('局域网直连')).toBeVisible();
+  expect(matrix.getByText('公网 P2P')).toBeVisible();
+  expect(matrix.getAllByText('DERP 中继')).toHaveLength(2);
+  expect(matrix.getByText('a.example.org')).toBeVisible();
+  expect(matrix.getByText('b.example.org')).toBeVisible();
+});

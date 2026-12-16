@@ -28,7 +28,16 @@ export const REASONS: Record<string, string> = {
   sidecar_sleeping: '通道按需休眠',
 };
 
+export const directLabels = {
+  lan: '局域网直连', p2p: '公网 P2P', derp: 'DERP 中继', private: '内网直连', tcp_relay: 'TCP 中继',
+};
+
+export function pathLabel(link: Link): string {
+  return (link.direct_kind && directLabels[link.direct_kind]) || driverLabel(link.id);
+}
+
 export interface Link {
+  direct_kind?: keyof typeof directLabels;
   id: string;
   state: string;
   mode?: string | null;
@@ -341,11 +350,13 @@ export function driverOf(id: string): string {
 }
 
 export function driverLabel(id: string): string {
+  if (id.startsWith('direct/derp@')) return directLabels.derp;
   const driver = driverOf(id);
   return LABELS[driver] ?? driver;
 }
 
 export function addressOf(id: string): string {
+  if (id.startsWith('direct/derp@')) return id.slice('direct/derp@'.length);
   const slash = id.indexOf('/');
   return slash >= 0 ? id.slice(slash + 1) : id;
 }

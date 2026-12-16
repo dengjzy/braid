@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Button } from '@ui-sdk/react/button';
 import { Dialog, DialogContent } from '@ui-sdk/react/dialog';
-import { driverLabel, fmtMs, type ExitNodeStatus, type Peer } from './api';
+import { pathLabel, fmtMs, type ExitNodeStatus, type Peer } from './api';
 import { card, fitCamera, makeScene, maxZoom, minZoom, zoomAt, type Box, type Camera, type Offsets, type Point } from './topology-layout';
 import { exitProblem, reachable, useInspection } from './ExitHealth';
 import { TopologyMinimap } from './TopologyMinimap';
@@ -73,7 +73,7 @@ function Braid({ hub, box, node, detailed, activeExit, stacked, highlight }: {
       {stacked && primary && horizontal && Math.abs(ex - sx) > 128 && (
         <g transform={`translate(${mx} ${my - (dy > 0 ? -16 : 16)})`}>
           <rect x="-55" y="-10" width="110" height="20" rx="10" className="topo-pill-bg" />
-          <text y="4" textAnchor="middle" className="topo-pill-text mono">{driverLabel(primary.id)} {fmtMs(primary.rtt_ms).replace(' ms', 'ms')}</text>
+          <text y="4" textAnchor="middle" className="topo-pill-text mono">{pathLabel(primary)} {fmtMs(primary.rtt_ms).replace(' ms', 'ms')}</text>
         </g>
       )}
     </g>
@@ -346,7 +346,7 @@ export function Topology({
                   <text x={card.width - 13} y="23" textAnchor="end" className={node.peer ? 'topo-node-ratio mono' : 'topo-local-badge-text'}>{node.peer ? `${up}/${node.peer.links.length}` : '本机'}</text>
                   <text x="14" y="44" className={`topo-node-note${node.note ? ' has-note' : ''}`}
                     clipPath={`url(#${canvasId}-${badge ? (compactBadge ? 'peer-badge' : 'local-badge') : 'detail'})`}>
-                    {ellipsizeNote(node.note || (node.peer ? route ? driverLabel(route.id) + (route.relay ? ' · 中继' : '') + ' · ' + fmtMs(route.rtt_ms) : pending ? '正在探测' : '未连通' : '点击添加本机备注'), badge ? (compactBadge ? 21 : 15) : 28)}
+                    {ellipsizeNote(node.note || (node.peer ? route ? pathLabel(route) + (route.relay && !route.direct_kind ? ' · 中继' : '') + ' · ' + fmtMs(route.rtt_ms) : pending ? '正在探测' : '未连通' : '点击添加本机备注'), badge ? (compactBadge ? 21 : 15) : 28)}
                   </text>
                   {badge && <g className="topo-exit-badge">
                     <rect x={card.width - (compactBadge ? 49 : 84)} y="30" width={compactBadge ? 36 : 71} height="18" rx="2" />

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { driverLabel, latestMeta, type Config, type Peer, type Status } from './api';
+import { pathLabel, latestMeta, type Config, type Peer, type Status } from './api';
 import { exitProblem, reachable } from './ExitHealth';
 import { Icon } from './Icons';
 import { connectionAdvice } from './ConnectionHelp';
@@ -227,7 +227,7 @@ export function Home({ config,status,stale,onPeer,onCopy,onOverview,onMeta,onInv
           const primary = up ? peer?.links.find(l => l.primary && l.state==='up') : undefined;
           const rtt = primary?.rtt_ms;
           const quality = primary && rtt != null
-            ? [driverLabel(primary.id), primary.relay ? '中继' : '', primary.loss_rate != null ? '丢包 ' + Math.round(100 * primary.loss_rate) + '%' : ''].filter(Boolean).join(' · ')
+            ? [pathLabel(primary), primary.relay && !primary.direct_kind ? '中继' : '', primary.loss_rate != null ? '丢包 ' + Math.round(100 * primary.loss_rate) + '%' : ''].filter(Boolean).join(' · ')
             : up ? '等待探测回包' : '';
           const stateLabel = state === 'stale' ? '待确认' : state === 'pending' ? '待加载' : up ? '在线' : '未连通';
           const dotClass = state === 'online' ? 'lit' : state === 'unreachable' ? 'off' : '';

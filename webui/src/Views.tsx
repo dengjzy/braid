@@ -15,7 +15,7 @@ import {
 } from '@ui-sdk/react/timeline';
 import type { Toaster } from '@ui-sdk/react/toast';
 import {
-  addressOf, api, componentStatus, copyText, driverLabel, DRIVERS, errorMessage, fmtMs, fmtPct,
+  addressOf, api, componentStatus, copyText, driverLabel, pathLabel, directLabels, DRIVERS, errorMessage, fmtMs, fmtPct,
   LABELS, latestMeta, REASONS, STATES,
   type Component, type Config, type DriverName, type ExitNodeEdit, type Histories, type Link, type Peer, type PingResult,
   type Pings, type PingState, type RouterEvent, type Status,
@@ -88,7 +88,7 @@ function LinkRole({ link }: { link: Link }) {
 
 function ChannelBadges({ link }: { link: Link }) {
   return <>
-    {link.relay && <span className="tag warn">中继</span>}
+    {link.relay && !link.direct_kind && <span className="tag warn">中继</span>}
     {link.tcp && <span className="tag neutral">TCP</span>}
   </>;
 }
@@ -237,7 +237,7 @@ function NodeInstrument({
             return (
               <li key={link.id} className={`node-path${expanded ? ' expanded' : ''}`}>
                 <span className={`node-path-role ${tone}`}>{role}</span>
-                <span className="node-path-driver">{driverLabel(link.id)}</span>
+                <span className="node-path-driver">{pathLabel(link)}</span>
                 <span className="node-path-address mono" title={address}>{address}</span>
                 <span className="node-path-rtt mono" title="往返延迟">
                   {active && link.rtt_ms != null ? <><span>{link.rtt_ms.toFixed(1)}</span> ms</> : '—'}
@@ -574,6 +574,7 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
 }) {
   const [search, setSearch] = useState('');
   const [peerFilter, setPeerFilter] = useState(ALL_NODES);
+  const [kind, setKind] = useState('all');
   const [stateFilter, setStateFilter] = useState('all');
   const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'rtt', dir: 'asc' });
 
@@ -618,7 +619,8 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
       if (stateFilter === 'asleep') return link.state === 'asleep' || link.state === 'sleeping';
       return stateFilter === 'all' || link.state === stateFilter;
     })
-    .filter(({ peer, ip, link }) => !term || `${peer} ${ip} ${link.id} ${driverLabel(link.id)}`.toLowerCase().includes(term))
+    .filter(({ link }) => kind === 'all' || link.direct_kind === kind)
+    .filter(({ peer, ip, link }) => !term || `${peer} ${ip} ${link.id} ${pathLabel(link)}`.toLowerCase().includes(term))
     .sort((left, right) => {
       const diff = sortValue(left.link, sort.key) - sortValue(right.link, sort.key);
       if (diff !== 0) return sort.dir === 'asc' ? diff : -diff;
@@ -667,6 +669,7 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
               value={search}
               onValueChange={setSearch}
             />
+            <CompactSelect label="路径类型" options={[{value:'all', label:'全部路径'}, ...Object.entries(directLabels).map(([value,label]) => ({value,label}))]} value={kind} onChange={setKind} />
             <CompactSelect label="筛选节点" options={nodeOptions(peers.map(([n]) => n))} value={peerFilter} onChange={setPeerFilter} />
             <SegmentedControl
               aria-label="链路状态"
@@ -718,7 +721,7 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
                     </td>
                     <td className="channel-cell">
                       <div className="channel-cell-driver">
-                        <span className="mono">{driverLabel(link.id)}</span>
+                        <span className="mono">{pathLabel(link)}</span>
                         <ChannelBadges link={link} />
                       </div>
                       <TruncatedAddress address={addressOf(link.id)} />
@@ -747,7 +750,10 @@ export function LinksView({ status, config, mode, onModeChange, active, onPeer, 
                 )) : (
                   <tr>
                     <td colSpan={9} className="ops-no-rows">
-                      {status ? '没有符合筛选条件的链路' : '正在读取链路状态…'}
+                      {!status ? '正在读取链路状态…'
+                        : kind === 'p2p' && !term && stateFilter === 'all' && status.stun_mapped
+                          ? '已获取本机公网映射，尚未发现匹配的公网 P2P 链路'
+                          : '没有符合筛选条件的链路'}
                     </td>
                   </tr>
                 )}
@@ -906,7 +912,7 @@ function DrawerPeerContent({ name, runtime, config, onEdit, onEditMeta, onRemove
           <span role="status">{copyResult}</span>
         </div>
         <div className="drawer-meta-bar">
-          <div><span>自动选路</span><strong>{primary ? driverLabel(primary.id) + (primary.relay ? ' · 中继' : '') : '—'}</strong></div>
+          <div><span>自动选路</span><strong>{primary ? pathLabel(primary) + (primary.relay && !primary.direct_kind ? ' · 中继' : '') : '—'}</strong></div>
           <div><span>延迟</span><strong>{fmtMs(primary?.rtt_ms)}</strong></div>
           <div><span>可用链路</span><strong>{upCount} / {sortedLinks.length}</strong></div>
         </div>
@@ -956,7 +962,7 @@ function DrawerPeerContent({ name, runtime, config, onEdit, onEditMeta, onRemove
               <li key={link.id}>
                 <div className="ops-detail-link-top">
                   <div className="ops-detail-link-id">
-                    <span className="ops-driver-name mono">{driverLabel(link.id)} <ChannelBadges link={link} /></span>
+                    <span className="ops-driver-name mono">{pathLabel(link)} <ChannelBadges link={link} /></span>
                     <TruncatedAddress address={addressOf(link.id)} />
                   </div>
                   <div className="ops-detail-link-state">

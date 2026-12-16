@@ -96,6 +96,7 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   const [busy,setBusy] = useState(false);
   const [remote,setRemote]=useState(()=>localStorage.getItem("pairOffline")!=="1");
   const [origin,setOrigin]=useState('');
+  const [fallbacks,setFallbacks]=useState('');
   const [choices,setChoices]=useState<string[]>([]);
   const [remaining,setRemaining] = useState(180);
   const callbacks = useRef(props);
@@ -146,13 +147,16 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
       }
       if(!hosts.length)throw Error();
       setChoices(hosts);
-      const fastest=await Promise.any(hosts.slice(0,8).map(async host=>{
+      const reachable:string[]=[];
+      await Promise.allSettled([...new Set(hosts)].slice(0,8).map(async host=>{
         await fetch(host+'/',{mode:'no-cors',credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(2200)});
-        return host;
+        reachable.push(host);
       }));
-      setOrigin(fastest);
-      return fastest;
-    }catch{return '';}
+      const [primary='', ...rest]=reachable.slice(0,3);
+      setOrigin(primary);
+      setFallbacks(rest.join(', '));
+      return reachable.slice(0,3);
+    }catch{return [];}
   }
   async function submit(action:'start'|'deny'|'approve'){
     if(busy)return;
@@ -161,8 +165,10 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
     try{
       if(action==='start'){
         setStatus({state:'connecting'});
-        const relay=remote?(origin.trim()||await directory()):"";
-        const options=relay?{remote:{origin:relay,stun:[]}}:{};
+        const [relay,...backups]=!remote ? [] : origin.trim()
+          ? [origin.trim(), ...fallbacks.split(/[,，\s]+/).filter(Boolean)]
+          : await directory();
+        const options=relay?{remote:{origin:relay,stun:[],...(backups.length ? {backups} : {})}}:{};
         setInvite(await post<Invitation>('/api/pair',{action,...options}));
         setBusy(false);
       }else{
@@ -183,8 +189,10 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
     <details><summary>连接选项</summary>
     <label className="online-choice"><input type="checkbox" checked={remote} disabled={busy} onChange={e=>{setRemote(e.target.checked);localStorage.setItem("pairOffline",e.target.checked?"0":"1");}}/> 允许使用公网辅助服务</label>
     {remote && <div className="online-pair">
-      {choices.length>0 && <select aria-label="中继节点" value={origin} onChange={e=>setOrigin(e.target.value)}>{choices.map(host=><option key={host}>{host}</option>)}</select>}
+      {choices.length>0 && <select aria-label="中继节点" value={origin} onChange={e=>{setOrigin(e.target.value);setFallbacks('');}}>{choices.map(host=><option key={host}>{host}</option>)}</select>}
       <label>中继地址<input value={origin} placeholder="自动选择" onChange={e=>setOrigin(e.target.value)}/></label>
+      {origin.trim() && <label>备用中继<input value={fallbacks} placeholder="最多两个 HTTPS 地址，用逗号分隔" onChange={e=>setFallbacks(e.target.value)}/></label>}
+      <small className="muted">留空自动选择。配对成功后，最多同时检测三个 DERP 节点。与旧版配对时请手填单个中继地址。</small>
     </div>}
     </details>
     <Button disabled={busy} onClick={()=>void submit('start')}>生成一次性二维码</Button>
