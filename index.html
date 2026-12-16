@@ -6,10 +6,10 @@
 <body><header><a class="brand" href="./"><svg width="41" height="30" viewBox="0 0 41 30" aria-hidden="true"><path d="M2 5C20 5 21 25 39 25M2 25C20 25 21 5 39 5" stroke="#5144dc" stroke-width="6" fill="none"/><path d="M2 15H39" stroke="#11ac86" stroke-width="5"/></svg>Braid</a>
 <nav><a href="#start" data-zh="快速上手">Quick start</a><a href="#faq" data-zh="常见问题">FAQ</a><a href="https://github.com/dengjzy/braid">GitHub ↗</a><button id="lang">中文</button></nav></header>
 <main><section class="hero">
-<div class="copy"><small data-zh="开发预览版   /   MIT 开源">DEVELOPER PREVIEW   /   MIT</small>
+<div class="copy"><small data-zh="v0.1.0   /   开发预览版   /   MIT 开源">v0.1.0   /   DEVELOPER PREVIEW   /   MIT</small>
 <h1><span data-zh="一个地址。">One IP.</span><br><em data-zh="多条路径。">Many paths.</em></h1>
 <p data-zh="电脑换了网络，连接它的地址依然不变。Braid 持续探测可用路径，当前线路中断时自动切换。">Keep using the same private address for SSH, file transfers and remote desktop. Braid checks available paths and switches when one fails.</p>
-<a class="cta" href="#start" data-zh="连接两台电脑 →">Connect two computers →</a><a class="text" href="https://github.com/dengjzy/braid/tree/main" data-zh="查看源码 ↗">Source ↗</a></div>
+<a class="cta" href="#download" data-zh="下载 Braid ↓">Download Braid ↓</a><a class="text" href="https://github.com/dengjzy/braid/tree/main" data-zh="查看源码 ↗">Source ↗</a></div>
 <article id="demo"><div class="row"><b data-zh="路径演示">Path simulator</b><small data-zh="模拟数据">SIMULATION</small></div>
 <div class="row nodes"><div>MacBook<br><code>10.173.0.2</code></div><div>Studio PC<br><code>10.173.0.8</code></div></div>
 <svg viewBox="0 0 440 180" role="img" aria-label="MacBook to Studio PC"><defs><path id="a" d="M28 90C118 90 104 22 220 22S322 90 412 90"/><path id="b" d="M28 90H412"/><path id="c" d="M28 90C118 90 104 158 220 158S322 90 412 90"/></defs>
@@ -19,12 +19,19 @@
 <div class="row live"><code>ssh 10.173.0.8</code><b aria-live="polite" id="route">Direct · 4 ms</b></div>
 <div class="tabs"><button aria-pressed="true" data-zh="同一 Wi-Fi">Same Wi-Fi</button><button aria-pressed="false" data-zh="切到流量">Cellular</button><button aria-pressed="false" data-zh="线路故障">Link failure</button></div></article></section>
 <div class="channels">Direct <i>✳</i> Tailscale <i>✳</i> NetBird <i>✳</i> ZeroTier <i>✳</i> EasyTier <i>✳</i> VNT</div>
+<section id="download"><small>v0.1.0 / DOWNLOAD</small><h2 data-zh="下载 Braid">Get Braid</h2>
+<a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-windows-x64.zip"><b>Windows x64</b><span data-zh="解压后打开 Start.cmd，已含 Wintun">Extract and open Start.cmd. Wintun included.</span><code>ZIP ↓</code></a>
+<a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip"><b>macOS · Apple Silicon</b><span data-zh="解压后打开 Start.command，未公证">Extract and open Start.command. Not notarized.</span><code>ZIP ↓</code></a>
+<a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz"><b>Linux x64</b><span data-zh="解压后运行 bash start.sh，需 glibc 2.39+">Extract and run bash start.sh. Requires glibc 2.39+.</span><code>TAR.XZ ↓</code></a>
+<a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk"><b>Android ARM64</b><span data-zh="大多数安卓手机，测试签名">Most phones. Test signature.</span><code>APK ↓</code></a>
+<a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-x86_64.apk"><b>Android x86_64</b><span data-zh="模拟器，测试签名">Emulators. Test signature.</span><code>APK ↓</code></a>
+<a href="https://github.com/dengjzy/braid/releases/tag/v0.1.0" data-zh="版本说明与校验值 ↗">Release notes and checksums ↗</a></section>
 <section id="start"><small>01 / QUICK START</small><h2 data-zh="先在同一网络试一试">Start on the same LAN</h2>
-<p data-zh="已有 R27 预览版？在电脑和另一台设备上打开 Braid。同一局域网内无需第三方账号。">Already have the R27 preview? Open Braid on both devices. No provider account is needed on the same LAN.</p>
+<p data-zh="在电脑和另一台设备上打开 Braid。同一局域网内无需第三方账号。">Open Braid on both devices. No provider account is needed on the same LAN.</p>
 <div class="steps"><div><b data-zh="01　创建网络">01　Create a network</b><p data-zh="在电脑上点击「创建网络」，生成一次性二维码。已有网络就点「添加设备」。">Choose Create network or Add device on your computer and generate a one-time QR code.</p></div>
 <div><b data-zh="02　扫码加入">02　Scan to join</b><p data-zh="用另一台设备扫码，或粘贴一次性邀请码。邀请三分钟内有效。">Scan on the other device or paste the invitation within three minutes.</p></div>
 <div><b data-zh="03　确认连接">03　Approve the device</b><p data-zh="核对两端六位数字，点击「允许加入」。在设备列表中查看对方是否可达。">Match the six digits, approve the request and check reachability in your device list.</p></div></div>
-<a class="cta" href="https://github.com/dengjzy/braid/blob/gh-pages/START.md" data-zh="查看配对指南 ↗">Pairing guide ↗</a>
+<a class="cta" href="https://github.com/dengjzy/braid/blob/v0.1.0/docs/START.md" data-zh="查看配对指南 ↗">Pairing guide ↗</a>
 <button id="prompt" data-zh="复制 AI 配对提示词">Copy AI pairing prompt</button><output id="result" aria-live="polite"></output></section>
 <!--results-->
 <section id="results"><small>02 / R27 FIELD NOTES</small><h2 data-zh="切换网络时，实际收到了多少回包？">What got through?</h2>
@@ -38,5 +45,5 @@
 <details open><summary data-zh="六个通道都要配置吗？">Do I need all six channels?</summary><p data-zh="同一局域网先用 Direct 即可。其他五个通道按需启用，各自可能需要账号、密钥或服务端。只有可达的备用路径才能接管流量。">Start with Direct. Other channels may need their own accounts, credentials or servers. Failover requires a reachable alternative.</p></details>
 <details><summary data-zh="切换路径会叠加带宽吗？">Does failover combine bandwidth?</summary><p data-zh="演示展示的是选路。线路切换时可能短暂中断，多条线路的带宽不能直接相加。">The demo illustrates path selection. A switch may briefly interrupt traffic. It does not promise combined throughput.</p></details>
 <details><summary data-zh="能用来远程桌面吗？">Can I use remote desktop?</summary><p data-zh="可以。在系统隧道可用且防火墙放行后，把 Braid 地址填到已有的远程桌面客户端。画面和输入由远程桌面软件处理。">Once the system tunnel and firewall allow it, enter the Braid IP in your remote desktop client. Your client handles display and input.</p></details>
-<details><summary data-zh="在哪里下载？">Where are the downloads?</summary><p data-zh="R27 是开发预览版，GitHub 暂未发布安装包。已有预览版的用户可以直接打开程序，按上方步骤配对。">R27 is a developer preview. There are no public installers on GitHub yet. If you have a preview build, open it and follow the pairing steps above.</p></details></section>
+<details><summary data-zh="启动后应该选 1 还是 2？">Which startup mode should I choose?</summary><p data-zh="选 1 启用系统虚拟网络，需要系统网络权限。选 2 可以先配对和测试，其他应用还不能使用虚拟地址。请保持终端窗口打开。">Choose 1 for a system tunnel with network privileges. Choose 2 for pairing and tests only. Keep the terminal open.</p></details></section>
 </main><footer><b>Braid</b><a href="https://github.com/dengjzy/braid/blob/main/docs/SINGLE_PROCESS.md" data-zh="架构">Architecture</a><a href="https://github.com/dengjzy/braid/issues" data-zh="反馈">Issues</a><a href="https://github.com/dengjzy/braid/blob/main/LICENSE">MIT ↗</a></footer></body></html>
