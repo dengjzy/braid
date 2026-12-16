@@ -6,11 +6,11 @@
 
 Give each device one private IP. Braid measures the paths between devices and can switch paths when a link fails. Keep using the same address for SSH, file transfers or remote desktop.
 
-**Developer preview** · Build from source · [MIT](LICENSE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
+**Developer preview** · [Developer build guide](docs/BUILD.md) · [MIT](LICENSE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
 
 ## Try two computers on a LAN
 
-Start with Direct. No provider account or relay is needed for this test. Exchange tickets between computers, then run three probes and compare the per-link and combined results.
+Start with Direct. No provider account or relay is needed for this test. Generate a one-time invitation and scan it on the second computer, then run three probes and compare the per-link and combined results.
 
 [Run the two-node walkthrough →](docs/START.md)
 

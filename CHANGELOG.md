@@ -1,5 +1,8 @@
 # Braid change log
 
+## Unreleased
+
+- Lead with pairing for existing builds. Move the Linux build exercise to docs/CLI_LAB.md and point the website and assistant prompt at the R27 guide.
 ## 0.1.0-r27.1 · Development preview
 
 - Verify IPv6-only invitation and data exchange under a disposable Linux namespace. Both directions returned 3/3 via ULA. Public IPv6 remains unverified.
