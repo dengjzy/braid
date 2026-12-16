@@ -30,17 +30,9 @@ executable is `bin/braid` or `bin/braid.exe`. Check its size and SHA-256
 against `manifest.lock`. Check glibc compatibility on the target Linux host.
 Windows system TUN needs Wintun. The ZeroTier channel runs in Rust inside Braid. See [tested scope and build options](CLOUD.md).
 
-**Upgrading an existing node?** Keep the original configuration names and
-state. Verify the whole Braid release before removing old
-`drivers.<name>.sha256` pins. An enabled channel with such a pin is rejected.
-Old `binary` paths are unused. Install updates as `core` and plan for a
-restart that can briefly interrupt all channels.
+See [desktop architecture](SINGLE_PROCESS.md) for runtime diagnostics, [channel profiles](CHANNEL_PROFILES.md) for smaller builds and [updating Braid](UPGRADING.md) for package verification. Cargo builds embed the checked-in web page. After editing the panel, run `pnpm typecheck`, `pnpm test` and `pnpm build` in `webui/`, then rebuild the executable.
 
-See [Single-process desktop guide](SINGLE_PROCESS.md) for migration,
-platform limits and diagnostics. The older [design](DESIGN.md) and
-[sidecar protocol](SIDECAR_PROTOCOL.md) describe the original process
-layout. Source-only builds without `embedded` remain for development and
-baseline tests. There is no runtime switch or channel worker fallback.
+For Apple Silicon, run `cargo build --locked -p braid-cli --features embedded --bin braid --release` on the Mac. Start the resulting binary with `braid desktop`. The Windows release archive includes Wintun. For a local Windows build, provide the official x64 Wintun DLL beside the executable for system tunnel mode.
 
 ## Repository layout
 

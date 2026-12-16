@@ -41,7 +41,7 @@ The embedded build runs all six channels in a single desktop process. This tree 
 
 [Build the desktop app](docs/BUILD.md) · [Pair a phone](docs/MOBILE_RELEASES.md) · [Channel support and limits](docs/CLOUD.md)
 
-[Architecture](docs/SINGLE_PROCESS.md) · [Channel protocol](docs/SIDECAR_PROTOCOL.md) · [Upgrading](docs/UPGRADING.md)
+[Architecture](docs/SINGLE_PROCESS.md) · [Channel lifecycle](docs/LAZY_CHANNELS.md) · [Upgrading](docs/UPGRADING.md)
 
 ## LAN pairing · Development preview
 

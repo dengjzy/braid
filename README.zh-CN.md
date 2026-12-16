@@ -41,7 +41,7 @@
 
 [桌面端构建](docs/BUILD.md) · [手机配对](docs/MOBILE_RELEASES.md) · [通道支持范围](docs/CLOUD.md)
 
-[技术设计](docs/SINGLE_PROCESS.md) · [通道协议](docs/SIDECAR_PROTOCOL.md) · [升级说明](docs/UPGRADING.md)
+[技术设计](docs/SINGLE_PROCESS.md) · [通道按需运行](docs/LAZY_CHANNELS.md) · [升级说明](docs/UPGRADING.md)
 
 ## 局域网配对 · 开发预览
 

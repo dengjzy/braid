@@ -1,64 +1,53 @@
-# Braid 桌面版单进程指南
+# Braid 桌面架构
 
-每个节点只运行一个常驻的 Braid 网络进程。Direct、Tailscale、NetBird、EasyTier、VNT 和 ZeroTier 都在这个进程内工作，各自维护连接、队列和运行状态。Braid 不会为通道启动其他程序，也不会再次启动自己来承载通道。启动失败时，通道会报告错误。
+每台设备运行一个 Braid 网络进程。完整版内置 Direct、Tailscale、NetBird、ZeroTier、EasyTier 和 VNT 六个通道。可以先用 Direct 组网，按需启用其他通道。安装和配对见[快速上手](START.md)。
 
-例如，Tailscale 休眠时，Direct 可以继续运行。能否继续传输取决于对端是否还有可用链路。原生库崩溃、进程内存耗尽或重启 Braid 都可能影响所有通道。
+## 数据如何到达另一台设备
 
-## 从旧版迁移
-
-1. **保留可回退的副本。** 一起备份原程序、配置、身份文件和各通道的状态目录。保持原有文件权限和相对路径。旧版和新版不要同时使用同一份身份或状态目录。
-2. **核对整个程序。** 按可信发布来源提供的摘要或签名验证 `braid` 或 `braid.exe`。旧的 `drivers.<通道名>.sha256` 只对应旧通道程序，无法验证已链接的代码。确认新版本后，在迁移用的配置副本中移除这些固定值。已启用的通道保留该字段会使配置校验失败，停用的通道也应在下次启用前处理。不要把主程序的哈希填回通道字段。
-3. **保留网络配置。** 沿用 `braid.yaml`、原来的驱动名、端口、授权配置、节点地址和选路策略。原 `binary` 路径不再使用，可以移除。NetBird 需重新注册，详见 [Cloud](CLOUD.md)。
-4. **先做离线检查。** 用新程序运行 `braid doctor --config braid.yaml --json`，查看 `embedded`、错误和警告。此检查不会登录第三方网络，也无法确认真实连接或动态库的 ABI。安排好可中断的时间再切换程序。切换后用下面的命令核对节点和各通道。
-
-## 查看进程和通道
-
-在本机管理页面的 **设置 → 通道** 查看 Braid 的 PID 和常驻内存。系统没有报告内存时，页面会省略这一项。展开通道可查看实际监听地址、端口、重试、密钥到期时间和本机收发统计。配置端口为 `0` 时，请以运行信息中报告的实际端口为准。
-
-```sh
-braid status --json
-braid components --json
+```mermaid
+flowchart LR
+  App[本机应用] <--> TUN[系统虚拟网卡]
+  subgraph Braid
+    TUN <--> Core[设备身份与加密会话]
+    Core <--> Router[选路与探测]
+    Router <--> Direct[Direct]
+    Router <--> Libraries[可选通道库]
+  end
+  Direct <--> Peer[对端设备]
+  Libraries <--> Peer
 ```
 
-使用自定义管理端点时，给两个命令都加上 `--admin-sock PATH`。命令行工具和浏览器可单独运行。它们通过本机管理接口查询节点，通道和核心之间无需控制套接字或本机 UDP 转发。
+1. 应用访问对端的 Braid 内网地址。系统隧道把数据包交给 Braid，核心根据地址找到对端及其加密会话。
+2. 选路器根据可达性、链路质量和路由策略选择发送路径。各通道拥有独立的收发队列，同一设备可以同时拥有多条可用路径。
+3. 接收端校验并解密数据，过滤重复包，再把有效数据交给虚拟网卡。
 
-| 想确认的事 | 查看位置 |
+管理模式可以配对和测试链路。要让 SSH、远程桌面等应用使用 Braid 地址，请启用系统隧道，并确认目标服务和防火墙允许访问。
+
+## 配对与选路
+
+一次性邀请包含设备身份和连接候选地址。加入端优先尝试可达的直连地址，邀请含有备用中继时可以通过中继完成配对。两端核对六位数字，邀请端批准后保存身份。每台设备分别生成邀请。
+
+Direct 支持 IPv4 和 IPv6。开启公网辅助时可以使用 STUN 发现地址、尝试 UDP 直连，并通过 DERP 中继转发加密数据。同一中继上的多台设备共享连接，按对端身份分发数据。公共服务可见连接元数据。仅在局域网配对时，可在「连接选项」关闭公网辅助。
+
+其他通道使用各自的网络配置和凭据，详见[通道配置与限制](CLOUD.md)。[按需休眠](LAZY_CHANNELS.md)可以减少闲置通道占用。切换路径需要可用的备用线路，过程中可能短暂丢包。通过同一台电脑配对的设备之间仍需分别验证可达性。
+
+## 如何确认连接有效
+
+| 想确认的事 | 查看方式 |
 | --- | --- |
-| 整个节点的资源占用 | `status` 或 `/api/status` 中的 `pid` 和可选的 `rss_bytes`，包含核心与各通道共享的内存。 |
-| 某条通道是否启动 | `components` 或 `/api/components` 中的 `state`。启动中、运行中、停止中和按需休眠分别显示。`generation` 是通道实例序号。 |
-| 通道是否报告在线 | `online`、`peer_count` 和 `last_error`。兼容字段 `sidecar.start` 保留非 Direct 通道的 IP 与端口。没有独立的通道 PID 或程序哈希。 |
-| 数据包是否进入发送队列 | `stats.tx_enqueued` 统计入队量，`tx_packets` 统计本机写入量。检查队列占用、丢弃数和错误数。两项计数都不能证明对端收到。 |
-| 指定节点是否可达 | 查看「链路」中的会话与探测结果，必要时用 `braid ping <节点名>` 实测。`braid explain <节点名>` 只预测选路。出口是否可用还要单独检查。 |
+| 应用是否能走虚拟网络 | 确认管理页显示系统隧道已启动，再访问目标服务 |
+| 对端是否可达 | 设备页测试延迟，或运行 `braid ping <节点名>`，分别查看各路径和综合回包 |
+| 选路器准备使用哪条路径 | `braid explain <节点名>` 展示决策，实际收发看探测结果 |
+| 通道是否运行 | `braid components --json` 查看状态、端口、最近错误与收发计数 |
+| 进程资源 | `braid status --json` 查看 PID 和系统可提供的常驻内存 |
+| 出口是否生效 | 单独检查目标流量的路由、出口地址和实际访问结果，见[出口验证](BUILD.md#check-which-traffic-uses-an-exit-node) |
 
-`braid sleep <通道名>` 和 `braid wake <通道名>` 请求休眠和唤醒已启用的通道，仍受常驻策略约束。这些命令不改写配置，休眠可能切断当前路径。修改通道配置后需重启 Braid。若通道报告 `restart_required: true`，说明未能确认它已停止。请先重启 Braid 进程再使用这条通道。
+使用自定义管理端点时，在命令后加 `--admin-sock PATH`。发送队列计数只能说明本机处理进度。端口配置为 0 时，以运行中的实际监听端口为准。
 
-## 构建和分发
+## 运行与维护
 
-在 x86-64 GNU/Linux 上，从项目根目录执行。需要 Rust、C 工具链和 protoc。
+单个通道启动失败可以独立重试。整个进程退出、重启或耗尽内存会影响全部通道。Web 面板随可执行文件发布，通过本机管理接口控制节点。关闭浏览器后应保留运行 Braid 的终端或服务。
 
-```sh
-cargo build -p braid-cli --features embedded
-bundle/build.sh
-bundle/build.sh --target x86_64-pc-windows-gnu
-```
-
-第一条命令构建开发用的单进程可执行文件。后两条分别构建 Linux 和 Windows 发布目录，都启用 `embedded` 并使用锁定的 Cargo 依赖。脚本遵循 `CARGO_TARGET_DIR`，未设置时使用 `target/bundle`。Windows 默认使用 `x86_64-w64-mingw32-gcc-posix`，可通过 `CC_x86_64_pc_windows_gnu` 和 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` 指定交叉编译器与链接器。
-
-每个 `dist/braid-<版本>-<系统>-amd64/` 目录只有一个可执行文件和一份 `manifest.lock`。清单中的版本来自 Cargo，路径、字节数和 SHA-256 对应打包的文件。脚本静态检查目标格式，不运行目标程序，不安装服务。重新打包会替换同名构建目录，请把配置和运行数据单独保存。清单本身没有签名。
-
-| 平台 | 可执行文件 | 另外需要的文件和限制 |
-| --- | --- | --- |
-| Linux x86-64 GNU | `bin/braid` | 需核对目标系统的 glibc 兼容性。系统组网需可用的 TUN 和相应权限。 |
-| Windows x64 GNU | `bin/braid.exe` | 系统 TUN 需匹配架构的 `wintun.dll` 和相应权限。EasyTier 的备用网卡枚举路径可能需要 `Packet.dll`。交叉编译不能验证真机联网和退出清理。 |
-
-脚本不附带上述原生库。请单独核对它们的来源、版本和完整性。缺少必要库时，相关功能不可用。两个桌面目标中，只有 Linux 支持全局 IPv4 出口路由和共享本机出口。Windows 上安装 Wintun 也不会增加这两项功能。Windows MSVC、macOS、Linux musl、ARM 和手机平台不在本次桌面构建范围内。
-
-ZeroTier 使用内置 Rust 实现。兼容范围见 [Cloud](CLOUD.md)。
-
-## 更新和开发
-
-- 「设置 → 组件更新」只安装 `core`。通道代码和 Web 界面随 Braid 一起更新。托管运行时会请求重启服务，前台运行时需手动重启。**重启期间所有通道的连接都可能短暂中断。** 重启后重新核对状态、链路和出口。额外的 DLL 或共享库需单独维护。
-- 发布者使用 `braid release pack`，用 `--key` 指定发布签名密钥，`--component core` 指定主程序，`--binary` 指向已核对的单进程文件。跨平台分发时要明确指定 `--target linux-x86_64` 或 `--target windows-x86_64`，与清单的 `target` 一致。若打包工具与程序版本不同，用 `--semver` 指定程序版本。请勿混入旧的独立通道包或仅供测试的构建。分发前核对[第三方组件说明](../THIRD_PARTY_NOTICES.md)及所需材料。
-- Tailscale 和 NetBird 通过 Rust 库接入，兼容范围见 [Cloud](CLOUD.md)。
-- 修改界面后在 `webui/` 下用 Node 22 和 pnpm 10 运行 `pnpm typecheck`、`pnpm test`、`pnpm build`，然后重新构建 Braid。普通 Rust 构建直接嵌入 [webui_page.html](../crates/braid-core/src/webui_page.html)，无需启动前端服务。
-- 除 Direct 外，其他五条通道仅在显式设置 `drivers.<通道名>.driver_config.mock_loopback: true` 时才启用模拟收发。`mock_bind_addr: "127.0.0.1:0"` 放在同一层。Direct 始终使用真实 UDP。`--no-tun` 只关闭系统 TUN，无法隔离网络。请在隔离环境中使用临时测试配置。模拟收发无法验证第三方登录、真实中继、系统 TUN 或公网连通性。
+- [桌面更新与校验](UPGRADING.md)
+- [源码导览](COMPONENTS.md) · [开发者构建](BUILD.md) · [按通道裁剪](CHANNEL_PROFILES.md)
+- [Android 配对与移动端范围](MOBILE_RELEASES.md) · [网络验收记录](R27.md)

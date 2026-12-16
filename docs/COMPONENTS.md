@@ -14,4 +14,12 @@
 | `bundle/`, `vendor/` | Packaging scripts, manifests and vendored dependencies |
 | `tests/` | Linux network namespace, NAT and roaming checks |
 
-[Original design](DESIGN.md) and [sidecar protocol](SIDECAR_PROTOCOL.md) document the earlier process layout.
+## Channel interface
+
+The router owns [channel lifecycles](../crates/braid-core/src/engine/channel.rs). The [I/O task](../crates/braid-core/src/engine/channel/io.rs) opens a Direct socket or a [library bridge](../crates/braid-native/src/lib.rs). Each bridge passes [typed packets](../crates/braid-proto/src/channel.rs) through bounded queues. [Control messages](../crates/braid-proto/src/control.rs) coordinate [channel residency](LAZY_CHANNELS.md) between peers.
+
+## Regression checks
+
+- `cargo test --locked -p braid-core --features embedded --test embedded` exercises the six-channel lifecycle, retry, sleep and recovery.
+- `cargo test --locked -p braid-cli --features minimal --test channel_profiles` checks the Direct-only build.
+- [Network test results and commands](R27.md) cover pairing, roaming and reachability.

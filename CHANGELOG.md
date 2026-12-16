@@ -1,5 +1,9 @@
 # Braid change log
 
+## Unreleased
+
+- Consolidate desktop architecture, channel lifecycle and upgrade guidance around the shipped product. Retire superseded design notes.
+
 ## 0.1.0 · First public preview
 
 - Lead the website and both READMEs with platform downloads, startup modes and checksums. Include Wintun in the Windows archive. Mac builds use an ad-hoc signature and Android packages use the existing test certificate.

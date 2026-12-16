@@ -22,7 +22,7 @@ drivers:
 
 ## NetBird 实验范围
 
-compact 版包含 Direct、NetBird 和 ZeroTier。cloud 版再加 Tailscale。embedded 完整版还包含 EasyTier 和 VNT。NetBird 由进程内 Rust 库实现，构建和运行无需 Go。首次使用请用独立配置和有效 Setup Key 注册新节点，确认管理员审批与策略。身份保存在 netbird 状态目录的 rust-v1.key。保留密钥文件和状态目录。旧 Go 节点身份不会自动迁移。
+compact 版包含 Direct、NetBird 和 ZeroTier。cloud 版再加 Tailscale。embedded 完整版还包含 EasyTier 和 VNT。NetBird 由进程内 Rust 库实现。首次使用请用独立配置和有效 Setup Key 注册新节点，确认管理员审批与策略。身份保存在 netbird 状态目录的 rust-v1.key。保留密钥文件和状态目录。
 
 支持登录、注册、策略同步、Signal、WebSocket Relay、IPv4 ICE 和 WireGuard。双方仍需能登录中继服务。已验证同一台 Dell 上两台独立设备身份的官方云注册、直连和双向通信。尚未验证跨运营商通信及官方客户端互通。对称 NAT 可能只能使用中继。没有 QUIC 或多中继切换。
 
@@ -56,7 +56,7 @@ bash bundle/test-nat.sh dist/braid-*-netbird /path/to/r9fixture/server fallback
 
 ## ZeroTier 实验范围
 
-Linux x86-64 版集成 Rust 通道。使用独立身份，直连 Planet、验证控制器签名和成员及地址证书、查询目标 IPv4 的节点身份并收发加密 UDP。应用无需安装 ZeroTier One 或加载 libzt。只在专用测试配置中试用，勿让两个进程同时使用同一个 identity.secret。
+Linux x86-64 版集成 Rust 通道。使用独立身份，直连 Planet、验证控制器签名和成员及地址证书、查询目标 IPv4 的节点身份并收发加密 UDP。只在专用测试配置中试用，勿让两个进程同时使用同一个 identity.secret。
 
 本版针对两个 Braid 节点。使用内置公开 Planet 快照、协议版本 11、单段网络配置、受管 IPv4 和控制器签发的地址归属证书。只接受全部放行或标准 IPv4、ARP、IPv6 以太类型过滤规则。遇到不支持的配置拒绝启动。单个 UDP 载荷上限为 1380 字节。未实现任意自定义流规则、分片重组、IPv6 业务流量、完整以太网桥、动态 Planet 更新。没有验证私有网络、官方客户端互通或异地跨运营商直连。
 

@@ -1,89 +1,22 @@
-# Updating the bundled channel engines
+# 更新 Braid
 
-Each channel is compiled from a pinned upstream. Nothing is installed system-wide, so an update
-is: bump the pin, rebuild the bundle, run the protocol tests. The Sidecar wire contract in
-[`SIDECAR_PROTOCOL.md`](SIDECAR_PROTOCOL.md) does not change unless a driver starts or stops
-talking to its engine in a new way.
+桌面程序包含 Web 面板和本次构建启用的通道。更新时备份设备配置、身份密钥和状态目录。每个设备使用自己的身份。
 
-## Pinned versions
+## 使用发布包
 
-| Channel | Pin lives in | Current pin |
-|---|---|---|
-| Tailscale | `crates/braid-native/Cargo.toml` | Rust |
-| NetBird | `crates/braid-netbird/Cargo.toml` | Rust |
-| EasyTier | `crates/braid-et/Cargo.toml` | git `8428a89d2dabc94c97d370ec607c6ca142473626` (2.6.4) |
-| VNT | `crates/braid-vnt/Cargo.toml` | git `a82933a7a8324febaa1f81cd3feec9387f3a6171` (1.2.17) |
-| ZeroTier | `crates/braid-zt/Cargo.toml`, `crates/braid-zt-wire/Cargo.toml` | Rust |
+1. 在 [GitHub Releases](https://github.com/dengjzy/braid/releases) 下载对应系统和架构的包及同版本的 `SHA256SUMS`。
+2. 核对下载文件的 SHA-256。Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256 文件名`。校验值应与清单中同名文件一致。
+3. 安排好可中断的时间，停止本机 Braid。若通过 Braid 远程管理这台设备，先准备其他访问方式。将安装包解压到单独目录，使用本机配置启动。自定义配置目录请继续指定 `--profile`。
+4. 查看设备身份、内网地址和通道状态。运行 `braid ping <节点名>`，再用实际应用访问一次。使用出口节点时还要检查实际出口。
 
-## Cloud channels
+Android 更新要求签名匹配。遇到签名不一致时，先确认来源并妥善保存设备身份，避免卸载造成数据丢失。
 
-See [CLOUD.md](CLOUD.md). Update Cargo.lock and check registration, policy revocation and relay reconnection against the reference server.
+## 使用受信任的签名更新
 
-## Rust sidecars (EasyTier, VNT)
+启用更新服务的节点可以在设置中管理可信签名密钥、扫描可用版本并确认安装。桌面端安装单元为 `core`，目标平台和协议版本必须匹配。普通下载包的 SHA-256 校验清单和签名更新服务使用的发布清单用途不同。
 
-The adapters touch upstream internals (`PeerManager::send_msg_by_ip`,
-`get_peer_packet_receiver`, VNT's custom device trait), so a bump usually needs a code change:
+发布者使用 `braid release pack --help` 查看打包参数。签名私钥留在发布端。安装程序校验签名、摘要和程序启动检查，记录更新状态。托管服务可请求重启，前台运行的实例需要手动重启。
 
-```sh
-cd crates/braid-et
-cargo update -p easytier            # or edit rev = "..." in Cargo.toml
-cargo test --locked --features embed
-```
+## 维护通道依赖
 
-Build with the feature on, or you silently get the mock driver: it starts, reports a synthetic
-`self_underlay_ip`, and forwards nothing. `tests/` in each crate drives a real engine.
-
-Build the Windows x64 EasyTier sidecar from the repository root with the Rust
-`x86_64-pc-windows-gnu` target, MinGW-w64 binutils and `protoc` on `PATH`.
-
-```sh
-cargo build --locked --manifest-path crates/braid-et/Cargo.toml \
-  --release --features embed --target x86_64-pc-windows-gnu
-```
-
-The GNU build generates a delay import for `Packet.dll` from `Packet.def`. The
-usual Windows adapter enumeration and UDP, TCP and WebSocket transports work
-without Npcap. EasyTier's fallback to pnet adapter enumeration requires a
-compatible `Packet.dll`. If a dependency bump changes the pnet Windows ABI,
-update `Packet.def` and run `braid-et.exe --self-test` on Windows.
-
-## ZeroTier
-
-```sh
-cargo test --locked --manifest-path crates/braid-zt/Cargo.toml --features native
-cargo test --locked --manifest-path crates/braid-zt-wire/Cargo.toml
-```
-
-See [CLOUD.md](CLOUD.md) before enabling live acceptance.
-and GCC 14 needs `<stdexcept>` in the vendored prometheus headers.
-
-## Rebuilding the bundle
-
-```sh
-bash bundle/build.sh
-dist/braid-<version>-<os>-<arch>/manifest.lock
-```
-
-`manifest.lock` records a SHA-256 per component; the supervisor refuses to launch a sidecar that
-does not match. Bump the versions in `Cargo.toml`, `go.mod` and the packaging script together so
-the manifest and the binaries describe the same build.
-
-## Verifying an update
-
-```sh
-cargo test --workspace
-cargo test --manifest-path crates/braid-netbird/Cargo.toml --locked
-(cd crates/braid-et && cargo test --locked --features embed)
-(cd crates/braid-vnt && cargo test --locked --features embed)
-(cd crates/braid-zt && cargo test --locked --features native)
-```
-
-Then start two nodes with only the bumped channel enabled and check `braid status` shows the
-expected `Up` link, plus `braid ping <peer>` returns replies on that link alone.
-
-## Credential lifetimes
-
-Tailscale auth keys expire (default 90 days) and a braid node is a separate tailnet device, so
-every node drops off at once when the key expires. ZeroTier members need authorizing unless the
-network allows auto-authorize. NetBird setup keys can be reusable and non-expiring; prefer that
-for nodes that run unattended.
+在相应 crate 的 Cargo.toml 中更新依赖，核对锁文件和第三方许可，按[构建指南](BUILD.md)生成目标平台的程序。执行六通道集成测试，再用目标网络验证受影响通道的注册、直连、中继和恢复行为。

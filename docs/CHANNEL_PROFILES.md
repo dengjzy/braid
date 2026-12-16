@@ -1,6 +1,6 @@
 # 按通道构建 Braid
 
-所有桌面版本都只有一个网络主进程，保留本地网页、设备身份、邀请码和路由管理。使用同一套配置格式。切换版本前先备份配置，停止旧实例。已启用的通道若未编入，新版会拒绝启动，原配置不被自动删改。请先用选定的程序运行 `braid check-config --config 路径`。首次体验请使用独立的 `desktop --profile 新目录 --mode panel`。
+所有桌面版本都只有一个网络主进程，保留本地网页、设备身份、邀请码和路由管理。使用同一套配置格式。程序启动时会校验所有已启用的通道是否包含在构建中。请先用选定的程序运行 `braid check-config --config 路径`。首次体验请使用独立的 `desktop --profile 新目录 --mode panel`。
 
 | BRAID_CHANNELS | 通道 | 用途 |
 | --- | --- | --- |
@@ -10,13 +10,13 @@
 | easytier、tailscale、netbird、zerotier 任选其一 | Direct 加指定通道 | 对接单个已有网络 |
 | compact | Direct、NetBird、ZeroTier | 不使用 Tailscale |
 | cloud | Direct、Tailscale、NetBird、ZeroTier | 三种云通道 |
-| embedded（默认） | 全部六条 | 兼容原有安装 |
+| embedded（默认） | 全部六条 | 桌面完整版 |
 
 Direct 无法保证跨 NAT 直连。额外通道需要配置对应网络。Windows 启用虚拟网卡另需 x64 wintun.dll 和管理员权限。Linux 需要 TUN 和相应权限。管理模式只用于配置和测试。
 
 ## 构建
 
-在 x86_64 GNU/Linux 的仓库根目录运行。交叉编译 Windows 需要 MinGW-w64 POSIX 和对应 Rust target。EasyTier 需要 protoc。完整构建依赖见 SINGLE_PROCESS.md。
+在 x86_64 GNU/Linux 的仓库根目录运行。交叉编译 Windows 需要 MinGW-w64 POSIX 和对应 Rust target。EasyTier 需要 protoc。完整构建依赖见[开发者构建](BUILD.md)。
 
 ```sh
 BRAID_CHANNELS=minimal bash bundle/build.sh
@@ -30,11 +30,11 @@ cargo test --locked -p braid-cli --features minimal --test channel_profiles
 cargo test --locked -p braid-cli --features embedded --test embedded
 ```
 
-输出在 dist 的独立版本目录。minimal 和 vnt 默认使用 z、fat LTO 和单代码生成单元。Linux 测试包开启 BRAID_PACK_RELR=1，适用于现代 glibc 系统。旧系统请在目标基线环境构建并保留默认 RELR 设置。
+输出在 dist 的独立版本目录。minimal 和 vnt 默认使用 z、fat LTO 和单代码生成单元。Linux 测试包开启 BRAID_PACK_RELR=1，适用于现代 glibc 系统。发布前请核对目标 glibc 版本。
 
 ## 实现边界
 
-braid-direct 提供双栈 UDP。braid-udp4 供 VNT 和 EasyTier 共用 IPv4/UDP 编解码与校验。braid-native 在进程内调度已选引擎。rust-only 表示通道使用 Rust 实现，未引入 Go 运行时或 libzt，仍可包含 ring 等底层原生依赖。Web UI 保留 TypeScript，在编译时由 Rust 压缩，首次打开时解压并缓存。
+braid-direct 提供双栈 UDP。braid-udp4 供 VNT 和 EasyTier 共用 IPv4/UDP 编解码与校验。braid-native 在进程内调度已选引擎。rust-only 组合包含 Direct、VNT 和 EasyTier，构建时可能链接 ring 等原生依赖。Web UI 保留 TypeScript，在编译时由 Rust 压缩，首次打开时解压并缓存。
 
 Tailscale、NetBird 和 ZeroTier 使用进程内 Rust 库。详见 [Cloud](CLOUD.md)。
 
