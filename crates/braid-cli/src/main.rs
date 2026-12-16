@@ -7,7 +7,7 @@ use braid_core::identity::Identity;
 use braid_core::lazy::DriverLifecycle;
 use braid_core::link_router::{LinkState, RouteExplanation, RouteReason, RouterEvent};
 use braid_core::ticket::{self, Ticket};
-use braid_core::tun::{ChannelPacketDevice, PacketDevice, TunDevice};
+use braid_core::tun::{ChannelPacketDevice, PacketDevice};
 use braid_core::update::{
     check_pending_core_upgrade_for_executable, confirm_core_upgrade_if_matches, RollbackOutcome,
 };
@@ -578,9 +578,15 @@ async fn run_node(
         let (device, channel) = ChannelPacketDevice::new(config.overlay.mtu, 16);
         (Arc::new(device), Some(channel))
     } else {
+        #[cfg(target_os = "android")]
+        anyhow::bail!("Android CLI requires --no-tun. Use the Android app for VpnService.");
+        #[cfg(not(target_os = "android"))]
+        {
+        use braid_core::tun::TunDevice;
         let tun = TunDevice::new(config.overlay.ip, config.overlay.cidr, config.overlay.mtu)?;
         options.tun_name = Some(tun.name().context("resolve TUN interface name")?);
         (Arc::new(tun), None)
+        }
     };
     let hosts_path = system_hosts_path();
     let mut hosts = if !no_tun && config.overlay.hosts_sync {
