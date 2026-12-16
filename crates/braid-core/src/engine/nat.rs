@@ -126,7 +126,7 @@ impl Nat {
             .map(|p| p.0)
     }
 }
-fn suitable(a: SocketAddr) -> bool {
+pub(super) fn suitable(a: SocketAddr) -> bool {
     if a.port() == 0 || a.ip().is_multicast() || a.ip().is_loopback() || a.ip().is_unspecified() {
         return false;
     }

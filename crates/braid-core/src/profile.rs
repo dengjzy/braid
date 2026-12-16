@@ -65,6 +65,7 @@ pub fn inspect(path: &Path, code: &str) -> Result<(Ticket, derp::Route)> {
             .map(|r| r.server.clone())
             .or(cfg.drivers.direct.relay_server)
             .context("请先配置中继地址，或使用局域网扫码")?,
+        backups: cfg.drivers.direct.derp.as_ref().map(|r| r.backups.clone()).unwrap_or_default(),
         peer: t.node.clone(),
         key,
     };
@@ -99,6 +100,7 @@ pub(crate) fn accept_remote(
     ensure!(peer.public_key != id.public_key_string(), "不能添加自己");
     let route = derp::Route {
         server: remote.origin.clone(),
+        backups: remote.backups.clone(),
         peer: peer.node.clone(),
         key,
     };

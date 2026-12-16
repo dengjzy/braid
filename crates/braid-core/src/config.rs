@@ -241,6 +241,9 @@ impl BraidConfig {
         );
         self.lazy.validate()?;
         self.drivers.direct.validate_stun()?;
+        for relay in self.drivers.direct.relays() {
+            crate::derp::origins(&relay.server, &relay.backups)?;
+        }
 
         self.drivers.validate_embedded()?;
 

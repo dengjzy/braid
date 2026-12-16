@@ -87,41 +87,50 @@ impl EngineActor {
 
 impl EngineActor {
     pub(super) fn start_derp(&mut self, route: crate::derp::Route) -> Result<()> {
-        let link = crate::derp::Link::new(&route, &self.identity)?;
-        let origin = crate::derp::validate_origin(&route.server)?.0.to_string();
-        let addr = SocketAddr::from((
-            Ipv4Addr::from(0x7f010001u32 + self.mailboxes.len() as u32),
-            0,
-        ));
         ensure!(
             self.mailboxes.len() < 128 && !self.mailboxes.contains_key(&route.peer),
-            "invalid or duplicate relay"
+            "invalid or duplicate relay peer"
         );
+        let origins = crate::derp::origins(&route.server, &route.backups)?;
+        let peer = self.peers.get(&route.peer).context("missing relay peer")?;
         ensure!(
-            self.attach_peer_endpoint(&route.peer, DriverKind::Direct, addr, Instant::now()),
-            "missing relay peer"
+            self.channels.contains_key(&DriverKind::Direct)
+                && peer.paths.len() + origins.len() <= MAX_PATHS_PER_PEER,
+            "no slots for DERP"
         );
-        self.router.set_link_path(
-            &route.peer,
-            &Path::new(DriverKind::Direct, addr).id(),
-            true,
-            true,
-            Instant::now(),
-        );
-        let remote = link.remote.clone();
-        let input = self.input_tx.clone();
-        let pool = self
-            .pools
-            .entry(origin)
-            .or_insert_with(|| Pool::open(link, input));
-        pool.members.send_modify(|v| v.push((remote.clone(), addr)));
-        self.mailboxes.insert(route.peer, addr);
-        self.destinations.insert(addr, (pool.tx.clone(), remote));
+        let mut addresses = Vec::new();
+        for origin in origins {
+            let mut target = route.clone();
+            target.server = origin.clone();
+            let link = crate::derp::Link::new(&target, &self.identity)?;
+            let addr = SocketAddr::from((
+                Ipv4Addr::from(0x7f010001u32 + self.destinations.len() as u32),
+                0,
+            ));
+            let id = format!("direct/derp@{}", origin.trim_start_matches("https://"));
+            let remote = link.remote.clone();
+            let input = self.input_tx.clone();
+            let pool = self
+                .pools
+                .entry(origin)
+                .or_insert_with(|| Pool::open(link, input));
+            pool.members.send_modify(|v| v.push((remote.clone(), addr)));
+            self.destinations
+                .insert(addr, (pool.tx.clone(), remote, id.clone()));
+            let now = Instant::now();
+            ensure!(
+                self.attach_peer_endpoint(&route.peer, DriverKind::Direct, addr, now),
+                "cannot attach DERP"
+            );
+            self.router.set_link_path(&route.peer, &id, true, true, now);
+            addresses.push(addr);
+        }
+        self.mailboxes.insert(route.peer, addresses);
         Ok(())
     }
 }
 type Key = ts_keys::NodePublicKey;
-pub(super) type Destination = (mpsc::Sender<(Key, Vec<u8>)>, Key);
+pub(super) type Destination = (mpsc::Sender<(Key, Vec<u8>)>, Key, String);
 pub(super) struct Pool {
     tx: mpsc::Sender<(Key, Vec<u8>)>,
     members: tokio::sync::watch::Sender<Vec<(Key, SocketAddr)>>,
@@ -152,6 +161,8 @@ impl Pool {
                         }
                     },
                 };
+                // Frames queued during an outage belong to expired probes or old routes.
+                while rx.try_recv().is_ok() {}
                 let session = link.session(client, &mut rx, &table, &input);
                 tokio::pin!(session);
                 loop {

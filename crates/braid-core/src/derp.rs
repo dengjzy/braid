@@ -12,9 +12,23 @@ use url::Url;
 #[serde(deny_unknown_fields)]
 pub struct Route {
     pub server: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<String>,
     pub peer: String,
     pub key: String,
 }
+pub(crate) fn origins(server: &str, backups: &[String]) -> Result<Vec<String>> {
+    ensure!(backups.len() <= 2, "最多两个备用 DERP 节点");
+    let mut result = Vec::new();
+    for value in std::iter::once(server).chain(backups.iter().map(String::as_str)) {
+        let url = validate_origin(value)?.0;
+        let canonical = url.origin().ascii_serialization();
+        ensure!(!result.contains(&canonical), "DERP 节点不能重复");
+        result.push(canonical);
+    }
+    Ok(result)
+}
+
 fn mailbox(id: &Identity) -> NodeKeyPair {
     let secret = Sha256::digest(id.sign(b"braid-derp-mailbox-v1\0").to_bytes());
     Export::<NodePrivateKey>::from_bytes(secret.into())

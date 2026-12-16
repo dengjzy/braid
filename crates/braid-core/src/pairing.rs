@@ -660,6 +660,8 @@ impl Session {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Remote {
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<String>,
     pub stun: Vec<String>,
     #[serde(default)]
     mailbox: String,
@@ -674,6 +676,11 @@ impl Remote {
                     .is_some_and(|d| d.contains('.') && !d.ends_with(".local")),
             "请输入 HTTPS 中继域名"
         );
+        derp::origins(&self.origin, &self.backups)?;
+        for backup in &self.backups {
+            let url = derp::validate_origin(backup)?.0;
+            ensure!(backup.len() < 256 && url.domain().is_some_and(|d| d.contains('.') && !d.ends_with(".local")), "无效的备用中继域名");
+        }
         ensure!(self.stun.len() <= 5, "最多五个 STUN 地址");
         for addr in &self.stun {
             let (host, port) = addr.rsplit_once(':').context("请输入 STUN 域名:端口")?;
@@ -693,6 +700,7 @@ impl Remote {
         derp::Link::new(
             &derp::Route {
                 server: self.origin.clone(),
+                backups: vec![],
                 peer: "pair".into(),
                 key: remote,
             },
@@ -875,11 +883,17 @@ mod tests {
         let c = profile::init(&dir.path().join("c")).unwrap();
         let mut remote = Remote {
             origin: "http://relay.example.org".into(),
+            backups: vec![],
             stun: vec![],
             mailbox: String::new(),
         };
         assert!(remote.check().is_err());
         remote.origin = "https://relay.example.org".into();
+        remote.backups = vec!["https://RELAY.example.org:443/".into()];
+        assert!(remote.check().is_err());
+        remote.backups = vec!["https://b.example.org".into(), "https://c.example.org".into(), "https://d.example.org".into()];
+        assert!(remote.check().is_err());
+        remote.backups.pop();
         remote.stun = vec!["stun.example.org:0".into()];
         assert!(remote.check().is_err());
         remote.stun = vec!["a.example.org:3478".into(), "b.example.org:3478".into()];
@@ -888,6 +902,8 @@ mod tests {
         assert!(profile::accept_remote(&a, &format!("{card}x"), &remote).is_err());
         let route = profile::accept_remote(&a, &card, &remote).unwrap();
         assert_eq!(route.server, remote.origin);
+        assert_eq!(route.backups, remote.backups);
+        assert_eq!(BraidConfig::load(&a).unwrap().drivers.direct.derp.unwrap().backups, remote.backups);
         let cfg = BraidConfig::load(&a).unwrap();
         assert_eq!(cfg.drivers.direct.stun_servers, remote.stun);
         let before = std::fs::read(&a).unwrap();

@@ -28,7 +28,7 @@ impl Discovery {
             seen: HashMap::new(),
         })
     }
-    fn on_link(&self, ip: Ipv4Addr) -> bool {
+    pub(super) fn on_link(&self, ip: Ipv4Addr) -> bool {
         ip.is_private()
             && self.nets.iter().any(|(local, mask)| {
                 let host = u32::from(ip) & !u32::from(*mask);
@@ -127,12 +127,12 @@ impl EngineActor {
         if candidates.is_empty() {
             return;
         }
-        for (name, mailbox) in self.mailboxes.clone() {
-            if self.control_path_for(&name).is_some() {
+        for name in self.mailboxes.keys().cloned().collect::<Vec<_>>() {
+            if let Some(path) = self.control_path_for(&name) {
                 for addr in candidates.iter().copied().take(4) {
                     self.send_control_on(
                         &name,
-                        Path::new(DriverKind::Direct, mailbox),
+                        path,
                         &ControlMessage::Candidate { addr, reply: false },
                     )
                     .await;

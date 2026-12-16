@@ -555,7 +555,7 @@ impl BraidEngine {
             .relays()
             .cloned()
             .collect::<Vec<_>>();
-        if !routes.is_empty() {
+        if actor.config.drivers.direct.enabled && !routes.is_empty() {
             for route in routes {
                 actor.start_derp(route)?;
             }
@@ -807,7 +807,7 @@ struct PendingWakeAck {
 struct EngineActor {
     bridge: Option<bridge::Bridge>,
     pools: HashMap<String, bridge::Pool>,
-    mailboxes: HashMap<String, SocketAddr>,
+    mailboxes: HashMap<String, Vec<SocketAddr>>,
     destinations: HashMap<SocketAddr, bridge::Destination>,
     nat: Option<nat::Nat>,
     lan: Option<lan::Discovery>,
@@ -948,7 +948,7 @@ impl EngineActor {
             return false;
         }
         let path = Path::new(driver, addr);
-        let link = path.id();
+        let link = self.path_id(&path);
         let Some(remote) = self.peers.get_mut(name) else {
             return false;
         };
@@ -1559,7 +1559,7 @@ impl EngineActor {
         announced: &[SocketAddr],
         now: Instant,
     ) -> bool {
-        let link = path.id();
+        let link = self.path_id(&path);
         let peer = self.peers.get_mut(name).expect("authenticated peer");
         if peer.paths.contains_key(&link) {
             return true;
@@ -1609,7 +1609,7 @@ impl EngineActor {
     /// stay down forever. The handshake still has to verify the peer's long-term key, so
     /// only an authenticated peer can extend its own path list.
     fn adopt_path(&mut self, name: &str, path: &Path, now: Instant) -> bool {
-        let link = path.id();
+        let link = self.path_id(path);
         let Some(remote) = self.peers.get(name) else {
             return false;
         };
@@ -1643,7 +1643,7 @@ impl EngineActor {
         else {
             return;
         };
-        let link = path.id();
+        let link = self.path_id(&path);
         match kind {
             FrameType::HandshakeInit => {
                 let now_ms = unix_time_ms();
@@ -1658,7 +1658,7 @@ impl EngineActor {
                     return;
                 };
                 if self.destinations.contains_key(&path.addr)
-                    && self.mailboxes.get(&name) != Some(&path.addr)
+                    && !self.mailboxes.get(&name).is_some_and(|v| v.contains(&path.addr))
                 {
                     return;
                 }
@@ -1687,7 +1687,7 @@ impl EngineActor {
                     return;
                 };
                 if self.destinations.contains_key(&path.addr)
-                    && self.mailboxes.get(&name) != Some(&path.addr)
+                    && !self.mailboxes.get(&name).is_some_and(|v| v.contains(&path.addr))
                 {
                     return;
                 }
@@ -1723,7 +1723,7 @@ impl EngineActor {
                 };
                 let frame = self.peers.iter_mut().find_map(|(name, remote)| {
                     if self.destinations.contains_key(&path.addr)
-                        && self.mailboxes.get(name) != Some(&path.addr)
+                        && !self.mailboxes.get(name).is_some_and(|v| v.contains(&path.addr))
                     {
                         return None;
                     }
@@ -1823,10 +1823,37 @@ impl EngineActor {
         remote.crypto.encrypt(kind, remote.link_epoch, bytes).ok()
     }
 
+    fn direct_kind(&self, path: Path) -> Option<crate::link_router::DirectKind> {
+        use crate::link_router::DirectKind;
+        if path.driver != DriverKind::Direct {
+            return None;
+        }
+        Some(if self.destinations.contains_key(&path.addr) {
+            DirectKind::Derp
+        } else if path.addr == bridge::ADDR {
+            DirectKind::TcpRelay
+        } else if matches!(path.addr.ip(), IpAddr::V4(ip) if self.lan.as_ref().is_some_and(|lan| lan.on_link(ip))) {
+            DirectKind::Lan
+        } else if nat::suitable(path.addr) {
+            DirectKind::P2p
+        } else {
+            DirectKind::Private
+        })
+    }
+
+    fn path_id(&self, path: &Path) -> String {
+        if path.driver == DriverKind::Direct && path.addr.port() == 0 {
+            if let Some((_, _, id)) = self.destinations.get(&path.addr) {
+                return id.clone();
+            }
+        }
+        path.id()
+    }
+
     /// Admission only. The transport counts completed writes independently.
     fn send(&self, path: Path, bytes: &[u8]) -> bool {
         if path.driver == DriverKind::Direct && path.addr.port() == 0 {
-            if let Some((tx, key)) = self.destinations.get(&path.addr) {
+            if let Some((tx, key, _)) = self.destinations.get(&path.addr) {
                 return tx.try_send((key.clone(), bytes.to_vec())).is_ok();
             }
             if path.addr != bridge::ADDR {
@@ -1896,7 +1923,7 @@ impl EngineActor {
                 driver,
                 addr: SocketAddr::new(endpoint.underlay_ip, endpoint.port),
             };
-            let link = path.id();
+            let link = self.path_id(&path);
             let Some(peer) = self.peers.get_mut(name) else {
                 continue;
             };
@@ -2457,7 +2484,10 @@ impl EngineActor {
                                     .as_ref()
                                     .map_or(0, |cap| cap.updated_ms),
                                 session_ids: peer.crypto.session_ids(),
-                                links: self.router.links(name),
+                                links: self.router.links(name).into_iter().map(|mut link| {
+                                    link.direct_kind = peer.paths.get(&link.id).and_then(|p| self.direct_kind(*p));
+                                    link
+                                }).collect(),
                                 explanation: Some(self.router.explain(name, now)),
                             },
                         )

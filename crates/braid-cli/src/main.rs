@@ -722,7 +722,16 @@ fn print_status(status: &EngineStatus) {
             } else {
                 "—"
             };
-            let path = if link.tcp {
+            use braid_core::link_router::DirectKind;
+            let path = if let Some(kind) = link.direct_kind {
+                match kind {
+                    DirectKind::Lan => "LAN",
+                    DirectKind::Private => "private",
+                    DirectKind::P2p => "P2P",
+                    DirectKind::Derp => "DERP",
+                    DirectKind::TcpRelay => "TCP",
+                }
+            } else if link.tcp {
                 "TCP"
             } else if link.relay {
                 "relay"

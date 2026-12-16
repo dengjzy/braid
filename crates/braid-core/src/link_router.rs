@@ -23,6 +23,16 @@ const MAX_BACKUP_LOSS_RATE: f64 = 0.2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DirectKind {
+    Lan,
+    Private,
+    P2p,
+    Derp,
+    TcpRelay,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProbeMode {
     ActiveProbe,
     IdleProbe,
@@ -47,6 +57,8 @@ impl LinkState {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LinkStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_kind: Option<DirectKind>,
     pub id: String,
     #[serde(flatten)]
     pub state: LinkState,
@@ -466,6 +478,7 @@ impl LinkRouter {
             .iter()
             .map(|(id, link)| LinkStatus {
                 id: id.clone(),
+                direct_kind: None,
                 state: link.state,
                 rtt_ms: link.metrics.rtt_ms,
                 loss_rate: link.metrics.loss(),
