@@ -205,7 +205,9 @@ type OverlayField = 'node' | 'cidr' | 'ip' | 'mtu';
 const overlayKeys = ['node', 'cidr', 'ip', 'mtu'] as const;
 
 function OverlayForm({ config, refresh, toaster, onEditMeta }: ConfigProps & { onEditMeta: () => void }) {
+  const powerSaving = (config.lazy?.mode ?? 'off') !== 'off';
   const draft = useDraft({
+    power_saving: powerSaving,
     node: config.node,
     ...config.overlay,
     mtu: config.overlay.mtu as number | null,
@@ -268,7 +270,8 @@ function OverlayForm({ config, refresh, toaster, onEditMeta }: ConfigProps & { o
     if (Object.values(nextErrors).some(Boolean)) return;
     await save.run(async () => {
       await post('/api/overlay', {
-        ...value, node: value.node.trim(), cidr: value.cidr.trim(), ip: value.ip.trim(),
+        ...value, power_saving: value.power_saving === powerSaving ? undefined : value.power_saving,
+        node: value.node.trim(), cidr: value.cidr.trim(), ip: value.ip.trim(),
       });
       await refresh();
       draft.reset();
@@ -295,6 +298,7 @@ function OverlayForm({ config, refresh, toaster, onEditMeta }: ConfigProps & { o
           <TextField name="cidr" label="网段" value={value.cidr} onChange={(next) => update('cidr', next)} onBlur={() => blur('cidr')} error={errors.cidr} description="虚拟内网 IP 范围。" required />
           <TextField name="ip" label="本机 IP" value={value.ip} onChange={(next) => update('ip', next)} onBlur={() => blur('ip')} error={errors.ip} required />
           <NumericField name="mtu" label="MTU" value={value.mtu} min={576} max={1500} onChange={(next) => update('mtu', next)} onBlur={() => blur('mtu')} error={errors.mtu} />
+          <ToggleField name="power_saving" label="省电模式" checked={value.power_saving} onChange={(next) => update('power_saving', next)} description="让闲置的备用通道休眠，唤醒时可能需要等待。关闭后，已启用的通道会保持运行。保存并重启后生效。" />
           <ToggleField name="hosts_sync" label="同步系统 hosts 文件" checked={value.hosts_sync} onChange={(next) => update('hosts_sync', next)} description="写入本机与各节点主机名映射。" />
           <ToggleField name="split_dns" label="Split DNS" checked={value.split_dns} disabled onChange={() => {}} description="此版本暂未实现分流解析，可使用 hosts 文件映射节点名称。" />
           <ToggleField name="sync_metadata" label="加密同步备注与标签" checked={value.sync_metadata} onChange={(next) => update('sync_metadata', next)} description="开启后与可信节点交换备注和标签。关闭并重启后，本机停止收发，其他节点已保存的内容会保留。" />
@@ -520,6 +524,9 @@ function DriverDetail({ driver, config, live, refresh, toaster }: SettingsServic
 
       {(live || expiry) && (
         <dl className="driver-runtime-meta">
+          {isDirect && typeof config?.options?.stun_configured === 'boolean' && (
+            <div><dt>STUN 地址发现</dt><dd>{config.options.stun_configured ? '已配置' : '未配置'}</dd></div>
+          )}
           {live?.direct_addr && <div><dt>监听地址</dt><dd className="mono">{live.direct_addr}</dd></div>}
           {sidecar?.start?.self_underlay_ip && <div><dt>通道 IP</dt><dd className="mono">{sidecar.start.self_underlay_ip}</dd></div>}
           {boundPort != null && boundPort > 0 && <div><dt>实际监听端口</dt><dd className="mono">{boundPort}</dd></div>}

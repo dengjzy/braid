@@ -219,6 +219,32 @@ async fn config_reports_every_driver_and_live_state() {
 }
 
 #[tokio::test]
+async fn power_saving_defaults_off_and_restores_custom_policy() {
+    let panel = start_panel().await;
+    let view = get(&panel, "/api/config").await.json();
+    assert_eq!(view["lazy"]["mode"], "off");
+    assert_eq!(view["drivers"][0]["options"]["stun_configured"], false);
+    for (enabled, expected) in [(true, "symmetric"), (false, "off"), (true, "symmetric")] {
+        let response = post(&panel, "/api/overlay", json!({"power_saving":enabled})).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["restart_required"], true);
+        let view = get(&panel, "/api/config").await.json();
+        assert_eq!(view["lazy"]["mode"], expected);
+        assert_eq!(view["lazy"]["top_k"], 1);
+        assert!(panel.config().drivers.direct.stun_servers.is_empty());
+    }
+
+    let panel = start_panel_with_lazy(true).await;
+    let original = panel.config().lazy;
+    for enabled in [false, true] {
+        let response = post(&panel, "/api/overlay", json!({"power_saving":enabled})).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(panel.config().lazy.mode != braid_core::config::LazyMode::Off, enabled);
+    }
+    assert_eq!(panel.config().lazy, original);
+}
+
+#[tokio::test]
 async fn overlay_edit_persists_split_dns_and_flags_a_restart() {
     let panel = start_panel().await;
 

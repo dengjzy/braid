@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a per-device power saving switch in General settings, preserve custom channel policy, and show Direct STUN configuration separately.
 - Record per-channel Linux samples and two-host wake, recovery and memory measurements.
 - Ask glibc and macOS to reclaim idle allocator pages after channel shutdown, outside the routing task.
 - Document a two-device resident-channel profile, its failover tradeoff and memory measurement procedure.

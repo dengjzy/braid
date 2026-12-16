@@ -268,6 +268,7 @@ export interface MeshConfig {
 }
 
 export interface Config {
+  lazy?: { mode: 'off' | 'asymmetric' | 'symmetric' };
   available_drivers?: DriverName[];
   node: string;
   update?: UpdateConfig;

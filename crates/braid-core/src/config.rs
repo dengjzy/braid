@@ -409,6 +409,8 @@ pub enum ProbeStrategy {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LazyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_mode: Option<LazyMode>,
     pub mode: LazyMode,
     pub top_k: usize,
     pub idle_peer_k: usize,
@@ -443,6 +445,7 @@ pub struct LazyConfig {
 impl Default for LazyConfig {
     fn default() -> Self {
         Self {
+            resume_mode: None,
             mode: LazyMode::Off,
             top_k: 2,
             idle_peer_k: 1,
@@ -1513,6 +1516,7 @@ impl From<ExitNodeConfig> for ExitNodeEdit {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayEdit {
+    pub power_saving: Option<bool>,
     #[serde(default)]
     pub node: Option<String>,
     #[serde(default)]
@@ -1709,6 +1713,31 @@ impl BraidConfig {
         }
         if let Some(split_dns) = edit.split_dns {
             overlay.insert("split_dns".into(), serde_yaml::Value::from(split_dns));
+        }
+        if let Some(enabled) = edit.power_saving {
+            let policy = BraidConfig::from_yaml(&text)?.lazy;
+            if enabled != (policy.mode != LazyMode::Off) {
+                let lazy = child_mapping(root, "lazy")?;
+                let mode = if enabled {
+                    // Leave implicit defaults intact when restoring an existing policy.
+                    if lazy.is_empty() {
+                        lazy.insert("top_k".into(), 1u64.into());
+                    }
+                    lazy.remove("resume_mode");
+                    match policy.resume_mode {
+                        Some(LazyMode::Asymmetric) => LazyMode::Asymmetric,
+                        _ => LazyMode::Symmetric,
+                    }
+                } else {
+                    if policy.mode == LazyMode::Asymmetric {
+                        lazy.insert("resume_mode".into(), serde_yaml::to_value(policy.mode)?);
+                    } else {
+                        lazy.remove("resume_mode");
+                    }
+                    LazyMode::Off
+                };
+                lazy.insert("mode".into(), serde_yaml::to_value(mode)?);
+            }
         }
         if edit.sync_metadata.is_some() || edit.sync_peers.is_some() {
             let mesh = child_mapping(root, "mesh")?;

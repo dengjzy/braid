@@ -197,6 +197,7 @@ it('renders V2+V3 fusion overview, filters Links & Events, and displays all driv
 
   selectTab('设置');
   expect(screen.getByLabelText('本机名')).toHaveValue('laptop');
+  expect(screen.getByRole('switch', { name: '省电模式' })).not.toBeChecked();
   expect(screen.getByRole('switch', { name: 'Split DNS' })).toBeDisabled();
   expect(screen.getByText(/暂未实现分流解析/)).toBeVisible();
   selectTab('网络');
@@ -799,6 +800,21 @@ it('discovers closed views and navigates and filters through the mounted Agent B
   expect(matrix.getAllByRole('row')).toHaveLength(2);
   expect(matrix.getByText('100.64.0.10:7733')).toBeVisible();
 }, 20_000);
+
+it('saves the power saving switch through network settings', async () => {
+  const { fetcher } = fixture();
+  window.history.replaceState(null, '', '#settings');
+  render(<App />);
+  const toggle = await screen.findByRole('switch', { name: '省电模式' });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  expect(toggle).toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: '保存网络设置' }));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/overlay', expect.objectContaining({
+    method: 'POST', body: expect.stringContaining('"power_saving":true'),
+  })));
+  expect(await screen.findByRole('button', { name: /立即重启/ })).toBeVisible();
+});
 
 it('requires Agent approval for an overlay save and the subsequent supervised restart', async () => {
   const { fetcher } = fixture();

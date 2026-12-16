@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { createToaster } from '@ui-sdk/react/toast';
+import { createToaster, Toast, ToastRegion, ToastTitle } from '@ui-sdk/react/toast';
 import { expect, it, vi } from 'vitest';
 import { ChannelSettings, Settings, SettingsDialogs } from '../Settings';
 import type { Config, ExitNodeEdit, ExitNodeStatus, Status } from '../api';
@@ -300,6 +300,7 @@ it('edits complete node addresses and retains the remove confirmation after an A
   });
   vi.stubGlobal('fetch', fetcher);
   const props = services();
+  render(<ToastRegion aria-label="操作通知" toaster={props.toaster}>{() => <Toast><ToastTitle /></Toast>}</ToastRegion>);
   const { rerender } = render(<SettingsDialogs {...props} dialog={{ kind: 'edit', peer: 'nas' }} />);
   const edit = within(screen.getByRole('dialog', { name: '编辑节点 nas' }));
   fireEvent.input(edit.getByLabelText('nas 直连地址'), { target: { value: '192.168.1.11:7733\n[fd00::1]:7733' } });
