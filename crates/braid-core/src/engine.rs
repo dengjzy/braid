@@ -38,7 +38,7 @@ use crate::update::ComponentKind;
 use anyhow::{ensure, Context, Result};
 use braid_proto::channel::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK};
 use braid_proto::control::{ControlMessage as LazyControlMessage, CONTROL_VERSION};
-use braid_proto::packet::{classify_ipv4_packet, PacketClass};
+use braid_proto::packet::{classify_ipv4_packet, Ipv4Summary, PacketClass};
 use braid_proto::rpc::{PathKind, PeerEndpoint};
 use braid_proto::wire::{
     glare_is_local_initiator, EncryptedHeader, FrameType, HandshakeInit, HandshakeResp,
@@ -1536,7 +1536,13 @@ impl EngineActor {
             }
             peer.clone()
         };
-        let links = self.router.plan(&peer, class, packet.len(), now);
+        let links = if multipath_enabled() {
+            let flow = ipv4_flow_key(&summary, &packet);
+            self.router
+                .plan_multipath(&peer, class, packet.len(), flow, now)
+        } else {
+            self.router.plan(&peer, class, packet.len(), now)
+        };
         if links.is_empty() || !self.peers[&peer].crypto.has_session() {
             // Never replay Internet traffic after a change of exit policy.
             if summary.src == self.config.overlay.ip
@@ -3078,6 +3084,39 @@ fn process_rss(_: u32) -> Option<u64> {
 
 fn remote_path(peers: &BTreeMap<String, Peer>, peer: &str, link: &str) -> Path {
     peers[peer].paths[link]
+}
+
+/// Process-wide experimental switch. Disabled unless explicitly set to "1".
+fn multipath_enabled() -> bool {
+    std::env::var_os("BRAID_EXPERIMENTAL_MULTIPATH")
+        .is_some_and(|value| value.to_str() == Some("1"))
+}
+
+/// Stable five-tuple hash used only for deterministic per-flow affinity.
+fn ipv4_flow_key(summary: &Ipv4Summary, packet: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&summary.src.octets());
+    feed(&summary.dst.octets());
+    feed(&[summary.proto]);
+    let transport = summary.header_len;
+    if matches!(summary.proto, 6 | 17)
+        && packet.len() >= transport.saturating_add(4)
+    {
+        feed(&packet[transport..transport + 4]);
+    } else if packet.len() >= 8 {
+        let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff;
+        if fragment != 0 {
+            // Non-initial fragments have no ports; group them by datagram id.
+            feed(&packet[4..8]);
+        }
+    }
+    hash
 }
 
 async fn read_device(
