@@ -18,7 +18,7 @@ buttons.forEach((button, i) => button.onclick = () => {
   select('#route').textContent = ['Direct · 4 ms','Tailscale · 38 ms','NetBird · 55 ms'][i];
 });
 select('#prompt').onclick = async () => {
-  const url = 'https://github.com/dengjzy/braid/blob/gh-pages/START.md';
+  const url = 'https://github.com/dengjzy/braid/blob/v0.1.0/docs/START.md';
   const prompt = zh ? '请参考 '+url+'，用已有的 Braid 程序引导我配对两台设备并验证连通性。由我核对数字和批准加入。' : 'Use '+url+' to guide me through pairing and verifying two devices with my existing Braid build. Leave verification and approval to me.';
   try {
     await navigator.clipboard.writeText(prompt);

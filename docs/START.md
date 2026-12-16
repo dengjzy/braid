@@ -1,6 +1,6 @@
-# Braid R27 · 快速上手 / Quick start
+# Braid 0.1.0 · 快速上手 / Quick start
 
-已有对应平台的 Braid 程序就可以直接使用。每台设备使用自己的身份，不要复制另一台设备的配置或私钥。R27 目前是预览版，GitHub 尚未发布安装包。
+已有对应平台的 Braid 程序就可以直接使用。每台设备使用自己的身份，不要复制另一台设备的配置或私钥。[下载对应平台的预览版](https://github.com/dengjzy/braid/releases/tag/v0.1.0)。Windows 解压打开 Start.cmd，Mac 解压打开 Start.command，Linux 解压运行 `bash start.sh`。选 1 使用系统隧道，选 2 仅配对和管理。
 
 1. **打开 Braid**。在电脑上打开 Braid 面板。另一台电脑打开自己的面板，Android 手机安装并打开 APK。
 2. **邀请设备**。第一台电脑点击「创建网络」，已有网络则点击「添加设备」。在「扫码配对」中生成一次性二维码。仅在局域网使用时，可在「连接选项」关闭公网辅助。
@@ -11,7 +11,7 @@
 
 ## English
 
-Use the Braid program for each platform. Keep device identities and private keys separate. R27 is a preview with no public installer on GitHub yet.
+Use the Braid program for each platform. Keep device identities and private keys separate. [Download the preview for your platform](https://github.com/dengjzy/braid/releases/tag/v0.1.0). Extract and launch Start.cmd on Windows, Start.command on Apple Silicon, or `bash start.sh` on Linux. Choose 1 for a system tunnel or 2 for management only.
 
 1. Open the desktop panel and launch Braid on the other computer or Android phone.
 2. Choose Create network or Add device, then generate a one-time QR code. For local-only pairing, disable public assistance under connection options.

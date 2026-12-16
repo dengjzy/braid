@@ -62,3 +62,9 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The offline WebUI includes jsQR 1.4.0 (Apache-2.0). See webui/licenses/jsqr.txt in source or web-licenses/jsqr.txt in the desktop bundle.
+
+## 0.1.0 desktop archives
+
+Windows includes the unmodified amd64 Wintun 0.14.1 DLL from https://www.wintun.net/builds/wintun-0.14.1.zip under the prebuilt binary terms in Wintun-LICENSE.txt. Other platforms do not include this driver.
+
+See https://github.com/dengjzy/braid/tree/v0.1.0 for corresponding source, vendored changes, Cargo.lock and build instructions. The desktop archives include the EasyTier and VNT license texts. Replace vendor/easytier with a compatible modified copy and rebuild using the embedded feature to relink.

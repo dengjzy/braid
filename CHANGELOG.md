@@ -2,6 +2,8 @@
 
 ## 0.1.0 · First public preview
 
+- Lead the website and both READMEs with platform downloads, startup modes and checksums. Include Wintun in the Windows archive. Mac builds use an ad-hoc signature and Android packages use the existing test certificate.
+
 - Package the R27 pairing and path changes for desktop and Android. Android version code 28.
 
 - Lead with pairing for existing builds. Move the Linux build exercise to docs/CLI_LAB.md and point the website and assistant prompt at the R27 guide.

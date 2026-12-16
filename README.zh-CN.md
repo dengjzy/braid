@@ -6,7 +6,19 @@
 
 给每台设备一个固定的内网地址。Braid 持续测量可用线路，一条线路失效时可以换用另一条。访问家里的 NAS、SSH 登录电脑或使用远程桌面，都可以继续使用同一个地址。
 
-**开发预览版** · [开发者构建指南](docs/BUILD.md) · [MIT 许可](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+## 下载 [v0.1.0](https://github.com/dengjzy/braid/releases/tag/v0.1.0) · 开发预览版
+
+| 平台 | 下载 | 如何打开 |
+| --- | --- | --- |
+| Windows x64 | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-windows-x64.zip) | 解压后打开 Start.cmd，已含 Wintun |
+| macOS · Apple Silicon | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip) | 解压后打开 Start.command，未公证 |
+| Linux x64 | [TAR.XZ](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz) | 解压后运行 bash start.sh，需 glibc 2.39+ |
+| Android ARM64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk) | 大多数安卓手机，测试签名 |
+| Android x86_64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-x86_64.apk) | 模拟器，测试签名 |
+
+[SHA-256](https://github.com/dengjzy/braid/releases/download/v0.1.0/SHA256SUMS) · [MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md) · [开发者构建指南](docs/BUILD.md)
+
+桌面启动后，选 1 启用虚拟网络（需要系统网络权限），选 2 仅配对和管理。请保留终端窗口。
 
 ## 先连接同一个局域网里的两台电脑
 
@@ -21,7 +33,7 @@
 | 查明连接慢在哪里 | 用 `braid status` 查看路径，`braid ping <设备名>` 测量延迟 |
 | 一条线路中断后继续通信 | 先配置两条独立可用的路径，再测试故障切换 |
 
-额外通道需要对应的引擎和网络配置。只有一条可用路径时，无法提供线路冗余。分配到内网地址也不代表已经连通。
+桌面包已内置六个通道，可选通道可能需要凭据或网络配置。只有一条可用路径时，无法提供线路冗余。分配到内网地址也不代表已经连通。
 
 ## 当前版本
 
@@ -33,7 +45,7 @@
 
 ## 局域网配对 · 开发预览
 
-下图来自同一台 Dell 上的两个桌面测试实例和一个 Android 模拟器。测试进程禁止访问公网，三个节点均通过 Direct 连通另外两个节点。手机使用相册识别二维码。此结果仅反映本地组网，蜂窝测试见官网，实体相机尚未验收。
+下图来自同一台 Dell 上的两个桌面测试实例和一个 Android 模拟器。测试进程禁止访问公网，三个节点均通过 Direct 连通另外两个节点。手机使用相册识别二维码。此结果仅反映本地组网，蜂窝测试见[验收记录](docs/R27.md)，实体相机尚未验收。
 
 <p align="center">
   <img src="docs/assets/desktop.png" width="70%" alt="Braid desktop · 2/2 online">

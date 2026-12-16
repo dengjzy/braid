@@ -1,6 +1,6 @@
 # Braid 移动开发预览
 
-Android 真机安装请用 adb install --no-incremental -r -t Braid-android-arm64.apk。使用测试签名，授权 VPN 会占用系统 VPN 槽位。iOS 包未签名，真机需要用 Xcode 为 App 和 Tunnel 两个目标配置签名、独立的 Bundle ID 和 Network Extension 权限。
+Android 真机请从 [v0.1.0](https://github.com/dengjzy/braid/releases/tag/v0.1.0) 下载 ARM64 APK 并安装。使用测试签名，授权 VPN 会占用系统 VPN 槽位。iOS 包未签名，真机需要用 Xcode 为 App 和 Tunnel 两个目标配置签名、独立的 Bundle ID 和 Network Extension 权限。
 
 ## Android 扫码加入
 

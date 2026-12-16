@@ -6,7 +6,19 @@
 
 Give each device one private IP. Braid measures the paths between devices and can switch paths when a link fails. Keep using the same address for SSH, file transfers or remote desktop.
 
-**Developer preview** · [Developer build guide](docs/BUILD.md) · [MIT](LICENSE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
+## Download [v0.1.0](https://github.com/dengjzy/braid/releases/tag/v0.1.0) · Developer preview
+
+| Platform | Download | Launch |
+| --- | --- | --- |
+| Windows x64 | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-windows-x64.zip) | Extract and open Start.cmd. Wintun included. |
+| macOS · Apple Silicon | [ZIP](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip) | Extract and open Start.command. Not notarized. |
+| Linux x64 | [TAR.XZ](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz) | Extract and run bash start.sh. Requires glibc 2.39+. |
+| Android ARM64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk) | Most phones. Test signature. |
+| Android x86_64 | [APK](https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-x86_64.apk) | Emulators. Test signature. |
+
+[SHA-256](https://github.com/dengjzy/braid/releases/download/v0.1.0/SHA256SUMS) · [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Developer build guide](docs/BUILD.md)
+
+Choose 1 for a system tunnel with network privileges, or 2 for pairing and management only. Keep the terminal open.
 
 ## Try two computers on a LAN
 
@@ -21,7 +33,7 @@ Start with Direct. No provider account or relay is needed for this test. Generat
 | Understand a slow connection | `braid status` and `braid ping <peer>` |
 | Keep traffic moving after a link fails | Configure a second independent path and test failover |
 
-Extra channels need their respective engines and network settings. Redundancy depends on having another working path. A private IP alone does not guarantee reachability.
+The desktop packages include all six engines. Optional channels may need credentials or network settings. Redundancy depends on having another working path. A private IP alone does not guarantee reachability.
 
 ## What’s in this repository?
 
@@ -33,7 +45,7 @@ The embedded build runs all six channels in a single desktop process. This tree 
 
 ## LAN pairing · Development preview
 
-Two desktop test instances and one Android emulator on a single Dell host. Public Internet access was blocked for these test processes. Each node reported two reachable peers over Direct. This is a local connectivity test, not a cellular benchmark or a published Android release.
+Two desktop test instances and one Android emulator on a single Dell host. Public Internet access was blocked for these test processes. Each node reported two reachable peers over Direct. For the cellular relay and Android preview test results, see [field notes](docs/R27.md).
 
 <p align="center">
   <img src="docs/assets/desktop.png" width="70%" alt="Braid desktop · 2/2 online">
