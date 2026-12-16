@@ -19,8 +19,6 @@ fn config(name: &str, ip: &str, listen: &[String], peers: &[String]) -> StartPar
     StartParams {
         node_name: name.into(),
         state_dir: String::new(),
-        core_data_addr: "127.0.0.1:0".parse().unwrap(),
-        ipc_token_hex: String::new(),
         listen_port: 7733,
         driver_config: config.as_object().unwrap().clone(),
     }
@@ -57,7 +55,6 @@ async fn exchange(a: &Bridge, b: &Bridge, bytes: &[u8]) -> Result<()> {
     let packet = timeout(Duration::from_secs(3), b.recv()).await??;
     assert_eq!(packet.peer_addr, endpoint(a));
     assert_eq!(packet.payload, bytes);
-    assert_eq!(packet.token, [0; 16]);
     assert_eq!(packet.flags, 0);
     Ok(())
 }

@@ -5,28 +5,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# The standalone protocol fixture is only for source-tree testing.
-[[bin]]
-name = "braid-et"
-path = "src/main.rs"
-required-features = ["sidecar"]
-
-[[test]]
-name = "protocol"
-path = "tests/protocol.rs"
-required-features = ["sidecar"]
-
 [features]
-default = ["sidecar"]
-sidecar = ["dep:async-trait", "dep:clap", "dep:hex", "tokio/io-util"]
+default = ["embed"]
 embed = ["dep:easytier", "dep:braid-udp4", "dep:url", "dep:cidr"]
 
 [dependencies]
 anyhow = "1"
-async-trait = { version = "0.1", optional = true }
 braid-proto = { path = "../braid-proto" }
-clap = { version = "4.5", optional = true, features = ["derive"] }
-hex = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }

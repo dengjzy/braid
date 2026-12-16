@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Run desktop channels exclusively as in-process libraries. Remove standalone drivers, process supervision, loopback packet forwarding and individual driver installation.
 - Consolidate desktop architecture, channel lifecycle and upgrade guidance around the shipped product. Retire superseded design notes.
 
 ## 0.1.0 · First public preview

@@ -5,14 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-tailscale-rs = ["single-process", "braid-native/tailscale-rs"]
+tailscale-rs = ["braid-native/tailscale-rs"]
 embedded = ["easytier", "vnt", "zerotier", "tailscale-rs", "netbird"]
-single-process = []
-easytier = ["single-process", "braid-native/easytier"]
-vnt = ["single-process", "braid-native/vnt"]
-zerotier = ["single-process", "braid-native/zerotier"]
+easytier = ["braid-native/easytier"]
+vnt = ["braid-native/vnt"]
+zerotier = ["braid-native/zerotier"]
 tailscale = ["tailscale-rs"]
-netbird = ["single-process", "braid-native/netbird"]
+netbird = ["braid-native/netbird"]
 
 [build-dependencies]
 miniz_oxide = "0.8.9"

@@ -3,13 +3,12 @@
 mod backlog;
 mod bridge;
 mod channel;
-mod nat;
 mod lan;
+mod nat;
 mod updates;
 pub use channel::ChannelStats;
 use channel::{Channel, Event as ChannelEvent};
-#[cfg(not(feature = "single-process"))]
-use updates::DriverUpdate;
+
 pub use updates::{ApplyUpdateResult, AvailableRelease, ComponentUpdateStatus, UpdatesStatus};
 use updates::{ReleaseDiscovery, UpdateManager, UpdateRequest};
 
@@ -31,12 +30,12 @@ use crate::sync::{
     is_meta_newer, normalize_meta, ControlMessage, ReleaseOffer, SignedExitCap, SignedMeta,
     SignedPeer, MAX_SYNCED_PEERS,
 };
-use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot};
+use crate::transport::{DirectTransport, ChannelOptions, ChannelSnapshot};
 use crate::tun::{clamp_packet_mss, PacketDevice};
 use crate::update::ComponentKind;
 use anyhow::{ensure, Context, Result};
+use braid_proto::channel::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK};
 use braid_proto::control::{ControlMessage as LazyControlMessage, CONTROL_VERSION};
-use braid_proto::ipc::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK};
 use braid_proto::packet::{classify_ipv4_packet, PacketClass};
 use braid_proto::rpc::{PathKind, PeerEndpoint};
 use braid_proto::wire::{
@@ -67,8 +66,8 @@ const QUEUE_CAPACITY: usize = 256;
 pub struct EngineOptions {
     /// OS interface managed by the packet device, absent for in-memory devices.
     pub tun_name: Option<String>,
-    /// Per-driver settings. The name is retained for callers of the original API.
-    pub sidecars: BTreeMap<DriverKind, SidecarOptions>,
+    /// Configuration for enabled channel libraries.
+    pub libraries: BTreeMap<DriverKind, ChannelOptions>,
     /// Optional path to `braid.yaml` so synced notes/tags and peers persist automatically.
     pub config_path: Option<PathBuf>,
     /// Root for release artifacts, installed component state and default binary paths.
@@ -80,31 +79,20 @@ pub struct EngineOptions {
 impl EngineOptions {
     /// Resolve credentials and state relative to the configuration directory.
     pub fn from_config(config: &BraidConfig, base: &FsPath) -> Result<Self> {
-        #[cfg(feature = "single-process")]
         config.drivers.validate_embedded()?;
         let mut options = Self {
             base_dir: Some(base.to_path_buf()),
             ..Self::default()
         };
-        for (driver, sidecar) in config.drivers.sidecars() {
-            #[cfg(feature = "single-process")]
-            let binary = PathBuf::new();
-            #[cfg(not(feature = "single-process"))]
-            let binary = sidecar.binary.as_ref().map_or_else(
-                || base.join("bin").join(driver.binary_name()),
-                |path| base.join(path),
-            );
-            options.sidecars.insert(
+        for (driver, sidecar) in config.drivers.enabled_libraries() {
+            options.libraries.insert(
                 driver,
-                SidecarOptions {
-                    binary,
+                ChannelOptions {
                     sha256: sidecar.sha256.clone(),
-                    socket_dir: base.join("sock"),
                     node_name: config.node.clone(),
                     state_dir: base.join("state").join(driver.as_str()),
                     listen_port: sidecar.listen_port,
                     driver_config: config.drivers.driver_options(driver, base)?,
-                    env: BTreeMap::new(),
                 },
             );
         }
@@ -114,24 +102,24 @@ impl EngineOptions {
     fn prepare(&mut self, config: &BraidConfig) -> Result<()> {
         // Programmatic callers must not silently omit a configured channel
         // or enable an unconfigured one via stale options.
-        #[cfg(feature = "single-process")]
-        for (driver, _) in config.drivers.sidecars() {
+
+        for (driver, _) in config.drivers.enabled_libraries() {
             ensure!(
-                self.sidecars.contains_key(&driver),
+                self.libraries.contains_key(&driver),
                 "missing {driver} settings. Resolve the node with EngineOptions::from_config"
             );
         }
-        for (&driver, options) in &mut self.sidecars {
+        for (&driver, options) in &mut self.libraries {
             ensure!(
                 driver != DriverKind::Direct,
                 "Direct uses its own UDP transport"
             );
-            #[cfg(feature = "single-process")]
+
             {
                 ensure!(
                     config
                         .drivers
-                        .sidecars()
+                        .enabled_libraries()
                         .any(|(enabled, _)| enabled == driver),
                     "unexpected settings for disabled channel {driver}"
                 );
@@ -140,8 +128,6 @@ impl EngineOptions {
                     crate::config::IncompatiblePin(driver)
                 );
             }
-            #[cfg(not(feature = "single-process"))]
-            options.env.extend(config.lazy.sidecar_env(driver));
         }
         Ok(())
     }
@@ -253,7 +239,7 @@ pub struct ComponentStatus {
     pub driver: DriverKind,
     pub binary: Option<PathBuf>,
     pub direct_addr: Option<SocketAddr>,
-    pub sidecar: Option<SidecarSnapshot>,
+    pub sidecar: Option<ChannelSnapshot>,
     #[serde(default = "running_state")]
     pub state: DriverLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,11 +359,22 @@ impl EngineHandle {
         .await?
     }
 
-    pub(crate) async fn accept_mobile(&self, path: std::path::PathBuf, card: String, remote:Option<crate::pairing::Remote>) -> Result<()> {
-        self.request(|reply| Command::AcceptMobile { path, card, remote, reply }).await?
+    pub(crate) async fn accept_mobile(
+        &self,
+        path: std::path::PathBuf,
+        card: String,
+        remote: Option<crate::pairing::Remote>,
+    ) -> Result<()> {
+        self.request(|reply| Command::AcceptMobile {
+            path,
+            card,
+            remote,
+            reply,
+        })
+        .await?
     }
 
-    pub async fn network_changed(&self)->Result<()> {
+    pub async fn network_changed(&self) -> Result<()> {
         self.request(Command::NetworkChanged).await?
     }
     pub async fn trigger_probe_all(&self) -> Result<()> {
@@ -459,7 +456,7 @@ impl BraidEngine {
         let started = Instant::now();
         let lazy = LazyController::new(
             config.lazy.clone(),
-            options.sidecars.keys().copied().collect(),
+            options.libraries.keys().copied().collect(),
             Vec::new(),
             started,
         );
@@ -472,7 +469,7 @@ impl BraidEngine {
         };
         let updater = UpdateManager::new(&config, &options, handle.clone())?;
         let mut channels: BTreeMap<_, _> = options
-            .sidecars
+            .libraries
             .into_iter()
             .map(|(driver, settings)| {
                 (
@@ -493,15 +490,17 @@ impl BraidEngine {
             );
         }
         let mut actor = EngineActor {
-            bridge:None,pools:HashMap::new(),mailboxes:HashMap::new(),destinations:HashMap::new(),
-            nat: direct_addr.and_then(|_|nat::Nat::configured(&config.drivers.direct)),
-            lan:direct_addr.and_then(|a|lan::Discovery::open(a).ok()),
+            bridge: None,
+            pools: HashMap::new(),
+            mailboxes: HashMap::new(),
+            destinations: HashMap::new(),
+            nat: direct_addr.and_then(|_| nat::Nat::configured(&config.drivers.direct)),
+            lan: direct_addr.and_then(|a| lan::Discovery::open(a).ok()),
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
             _device: device.clone(),
             release_discovery: updater.discovery.clone(),
             local_offers: Vec::new(),
-            #[cfg(not(feature = "single-process"))]
-            updating_driver: None,
+
             local_exit_cap,
             exit_proxies: ExitProxies::default(),
             underlay_ips: BTreeSet::new(),
@@ -547,9 +546,17 @@ impl BraidEngine {
         }
         drop(direct);
         actor.configure_peers();
-        let routes=actor.config.drivers.direct.relays().cloned().collect::<Vec<_>>();
-        if !routes.is_empty(){
-            for route in routes {actor.start_derp(route)?;}
+        let routes = actor
+            .config
+            .drivers
+            .direct
+            .relays()
+            .cloned()
+            .collect::<Vec<_>>();
+        if !routes.is_empty() {
+            for route in routes {
+                actor.start_derp(route)?;
+            }
         } else if let Some(file) = std::env::var_os("BRAID_RELAY_FILE") {
             actor.start_bridge(serde_json::from_slice(&std::fs::read(file)?)?)?;
         }
@@ -621,10 +628,7 @@ enum Command {
         request_sync: bool,
         reply: oneshot::Sender<()>,
     },
-    #[cfg(not(feature = "single-process"))]
-    BeginDriverUpdate(DriverKind, oneshot::Sender<Result<DriverUpdate>>),
-    #[cfg(not(feature = "single-process"))]
-    EndDriverUpdate(DriverKind, Option<String>, oneshot::Sender<()>),
+
     Status(oneshot::Sender<EngineStatus>),
     UpdateExitNode(ExitNodeConfig, oneshot::Sender<Result<ExitNodeStatus>>),
     Events(usize, oneshot::Sender<Vec<RouterEvent>>),
@@ -644,7 +648,7 @@ enum Command {
     AcceptMobile {
         path: std::path::PathBuf,
         card: String,
-        remote:Option<crate::pairing::Remote>,
+        remote: Option<crate::pairing::Remote>,
         reply: oneshot::Sender<Result<()>>,
     },
     NetworkChanged(oneshot::Sender<Result<()>>),
@@ -655,7 +659,7 @@ enum Command {
 
 pub(crate) enum Input {
     Relay(Vec<u8>),
-    Derp(SocketAddr,Vec<u8>),
+    Derp(SocketAddr, Vec<u8>),
     Packet(Vec<u8>),
     Channel(DriverKind, u64, ChannelEvent),
     DeviceError(std::io::Error),
@@ -689,7 +693,10 @@ impl Path {
     }
 
     fn id(self) -> String {
-        if self.driver == DriverKind::Direct && self.addr.port()==0 && self.addr.ip().is_loopback() {
+        if self.driver == DriverKind::Direct
+            && self.addr.port() == 0
+            && self.addr.ip().is_loopback()
+        {
             return "direct/tcp-relay".into();
         }
         format!("{}/{}", self.driver, self.addr)
@@ -797,15 +804,14 @@ struct PendingWakeAck {
 
 struct EngineActor {
     bridge: Option<bridge::Bridge>,
-    pools:HashMap<String,bridge::Pool>,
-    mailboxes:HashMap<String,SocketAddr>,
-    destinations:HashMap<SocketAddr,bridge::Destination>,
+    pools: HashMap<String, bridge::Pool>,
+    mailboxes: HashMap<String, SocketAddr>,
+    destinations: HashMap<SocketAddr, bridge::Destination>,
     nat: Option<nat::Nat>,
-    lan:Option<lan::Discovery>,
+    lan: Option<lan::Discovery>,
     release_discovery: Arc<std::sync::Mutex<ReleaseDiscovery>>,
     local_offers: Vec<ReleaseOffer>,
-    #[cfg(not(feature = "single-process"))]
-    updating_driver: Option<DriverKind>,
+
     exit_routes: ExitRouteManager,
     // Keep the TUN alive through route cleanup, even if the packet I/O tasks stop first.
     _device: Arc<dyn PacketDevice>,
@@ -1015,7 +1021,7 @@ impl EngineActor {
         if let Some(runtime) = self.peers.get(name) {
             for path in runtime.paths.values() {
                 if path.driver == DriverKind::Direct {
-                    if path.addr.port()!=0 && !static_direct.contains(&path.addr) {
+                    if path.addr.port() != 0 && !static_direct.contains(&path.addr) {
                         static_direct.push(path.addr);
                     }
                 } else {
@@ -1079,10 +1085,6 @@ impl EngineActor {
     async fn maintain_channels(&mut self, now: Instant) {
         let mut changed = Vec::new();
         for (&driver, channel) in &mut self.channels {
-            #[cfg(not(feature = "single-process"))]
-            if self.updating_driver == Some(driver) {
-                continue;
-            }
             let mut refresh = channel.reap(now).await;
             if !channel.desired && !channel.sleeping() {
                 channel.stop(now);
@@ -1137,20 +1139,19 @@ impl EngineActor {
                 )
                 .await;
             }
-            #[cfg(feature = "single-process")]
+
             ChannelEvent::Ready(start) => channel.ready(start),
             ChannelEvent::Status(status) => {
                 let online = status.online;
                 channel.status(status);
                 self.channel_online(driver, online, now);
             }
-            #[cfg(feature = "single-process")]
+
             ChannelEvent::StatusUnavailable => {
                 channel.status_unavailable();
                 self.channel_online(driver, false, now);
             }
-            #[cfg(not(feature = "single-process"))]
-            ChannelEvent::Online(online) => self.channel_online(driver, online, now),
+
             ChannelEvent::Peers(peers) => self.channel_peers(driver, peers, now),
         }
     }
@@ -1626,7 +1627,11 @@ impl EngineActor {
                 else {
                     return;
                 };
-                if self.destinations.contains_key(&path.addr) && self.mailboxes.get(&name) != Some(&path.addr) { return; }
+                if self.destinations.contains_key(&path.addr)
+                    && self.mailboxes.get(&name) != Some(&path.addr)
+                {
+                    return;
+                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if let Some(response) =
                     remote
@@ -1651,7 +1656,11 @@ impl EngineActor {
                 else {
                     return;
                 };
-                if self.destinations.contains_key(&path.addr) && self.mailboxes.get(&name) != Some(&path.addr) { return; }
+                if self.destinations.contains_key(&path.addr)
+                    && self.mailboxes.get(&name) != Some(&path.addr)
+                {
+                    return;
+                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if remote.crypto.receive_response(frame, now) && self.adopt_path(&name, &path, now)
                 {
@@ -1683,7 +1692,11 @@ impl EngineActor {
                     None
                 };
                 let frame = self.peers.iter_mut().find_map(|(name, remote)| {
-                    if self.destinations.contains_key(&path.addr) && self.mailboxes.get(name) != Some(&path.addr) { return None; }
+                    if self.destinations.contains_key(&path.addr)
+                        && self.mailboxes.get(name) != Some(&path.addr)
+                    {
+                        return None;
+                    }
                     if !remote.paths.contains_key(&link)
                         && !discovery_session
                             .is_some_and(|id| remote.crypto.accepts_session(id, now))
@@ -1782,11 +1795,13 @@ impl EngineActor {
 
     /// Admission only. The transport counts completed writes independently.
     fn send(&self, path: Path, bytes: &[u8]) -> bool {
-        if path.driver==DriverKind::Direct && path.addr.port()==0 {
-            if let Some((tx,key))=self.destinations.get(&path.addr){
-                return tx.try_send((key.clone(),bytes.to_vec())).is_ok()
+        if path.driver == DriverKind::Direct && path.addr.port() == 0 {
+            if let Some((tx, key)) = self.destinations.get(&path.addr) {
+                return tx.try_send((key.clone(), bytes.to_vec())).is_ok();
             }
-            if path.addr!=bridge::ADDR{return false}
+            if path.addr != bridge::ADDR {
+                return false;
+            }
             return self
                 .bridge
                 .as_ref()
@@ -1815,11 +1830,7 @@ impl EngineActor {
         let Some(channel) = self.channels.get_mut(&driver) else {
             return;
         };
-        #[cfg(not(feature = "single-process"))]
-        let online = online
-            && channel
-                .supervisor()
-                .is_some_and(|s| s.snapshot().start.is_some());
+
         if channel.online != online {
             channel.online = online;
             if online && driver == DriverKind::Tailscale {
@@ -2026,20 +2037,25 @@ impl EngineActor {
 
     // Only the paired mailbox contact receives these addresses. No provider credentials.
     async fn share_channel_addresses(&mut self) {
-        for peer in self.mailboxes.keys().cloned().collect::<Vec<_>>(){
-            if !self.peers.get(&peer).is_some_and(|p|p.crypto.has_session()){continue}
-        let paths = self
-            .channels
-            .iter()
-            .filter(|(d, _)| **d != DriverKind::Direct)
-            .filter_map(|(d, c)| Some((*d, c.ready_addr()?)))
-            .collect::<BTreeMap<_, _>>();
-        if !paths.is_empty() {
-            self.send_control(&peer, &ControlMessage::ChannelAddresses { paths })
-                .await;
+        for peer in self.mailboxes.keys().cloned().collect::<Vec<_>>() {
+            if !self
+                .peers
+                .get(&peer)
+                .is_some_and(|p| p.crypto.has_session())
+            {
+                continue;
+            }
+            let paths = self
+                .channels
+                .iter()
+                .filter(|(d, _)| **d != DriverKind::Direct)
+                .filter_map(|(d, c)| Some((*d, c.ready_addr()?)))
+                .collect::<BTreeMap<_, _>>();
+            if !paths.is_empty() {
+                self.send_control(&peer, &ControlMessage::ChannelAddresses { paths })
+                    .await;
+            }
         }
-    }
-
     }
     async fn handle_control(&mut self, sender: &str, path: Path, payload: &[u8], now: Instant) {
         let Ok(msg) = ControlMessage::decode(payload) else {
@@ -2048,8 +2064,7 @@ impl EngineActor {
         };
         match msg {
             ControlMessage::ChannelAddresses { paths } => {
-                if !self.mailboxes.contains_key(sender)
-                {
+                if !self.mailboxes.contains_key(sender) {
                     return;
                 }
                 for (driver, addr) in paths {
@@ -2385,45 +2400,7 @@ impl EngineActor {
                 }
                 let _ = reply.send(());
             }
-            #[cfg(not(feature = "single-process"))]
-            Command::BeginDriverUpdate(driver, reply) => {
-                let result = if self.updating_driver.is_some()
-                    || self
-                        .channels
-                        .get(&driver)
-                        .is_some_and(|c| c.state == DriverLifecycle::Stopping)
-                {
-                    Err(anyhow::anyhow!(
-                        "{driver} is changing state, retry the update"
-                    ))
-                } else {
-                    self.updating_driver = Some(driver);
-                    Ok(DriverUpdate {
-                        supervisor: self
-                            .channels
-                            .get(&driver)
-                            .and_then(Channel::supervisor)
-                            .cloned(),
-                        pin: self
-                            .channels
-                            .get(&driver)
-                            .and_then(|c| c.options.as_ref()?.sha256.clone()),
-                    })
-                };
-                let _ = reply.send(result);
-            }
-            #[cfg(not(feature = "single-process"))]
-            Command::EndDriverUpdate(driver, pin, reply) => {
-                if let Some(options) = self
-                    .channels
-                    .get_mut(&driver)
-                    .and_then(|c| c.options.as_mut())
-                {
-                    options.sha256 = pin;
-                }
-                self.updating_driver = None;
-                let _ = reply.send(());
-            }
+
             Command::Status(reply) => {
                 let now = Instant::now();
                 let peers = self
@@ -2457,7 +2434,7 @@ impl EngineActor {
                     })
                     .collect();
                 let _ = reply.send(EngineStatus {
-                    embedded: cfg!(feature = "single-process"),
+                    embedded: true,
                     pid: Some(std::process::id()),
                     rss_bytes: process_rss(std::process::id()),
                     node: self.config.node.clone(),
@@ -2503,17 +2480,28 @@ impl EngineActor {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::AcceptMobile { path, card, remote, reply } => {
-                let result = self.accept_mobile(&path, &card,remote).await;
+            Command::AcceptMobile {
+                path,
+                card,
+                remote,
+                reply,
+            } => {
+                let result = self.accept_mobile(&path, &card, remote).await;
                 let _ = reply.send(result);
             }
             Command::NetworkChanged(reply) => {
-                self.nat=nat::Nat::configured(&self.config.drivers.direct);
-                if let Some(lan)=self.lan.as_mut(){lan.refresh();}
-                if let Some(bridge)=self.bridge.as_ref(){bridge.refresh();}
-                for pool in self.pools.values(){pool.refresh.send_replace(());}
-                let _=self.lazy.trigger_probe_all();
-                let _=reply.send(Ok(()));
+                self.nat = nat::Nat::configured(&self.config.drivers.direct);
+                if let Some(lan) = self.lan.as_mut() {
+                    lan.refresh();
+                }
+                if let Some(bridge) = self.bridge.as_ref() {
+                    bridge.refresh();
+                }
+                for pool in self.pools.values() {
+                    pool.refresh.send_replace(());
+                }
+                let _ = self.lazy.trigger_probe_all();
+                let _ = reply.send(Ok(()));
             }
             Command::ProbeAll(reply) => {
                 let _ = reply.send(self.lazy.trigger_probe_all());
@@ -2533,7 +2521,7 @@ impl EngineActor {
             .get_mut(&driver)
             .with_context(|| format!("{driver} is not enabled"))?;
         channel.can_wake()?;
-        #[cfg(feature = "single-process")]
+
         if driver == DriverKind::Direct || self.config.lazy.mode == LazyMode::Off {
             ensure!(
                 awake || !self.config.lazy.always_on.contains(&driver),
@@ -2705,24 +2693,48 @@ impl EngineActor {
         })
     }
 
-    async fn accept_mobile(&mut self, path: &FsPath, card: &str,remote:Option<crate::pairing::Remote>) -> Result<()> {
-        ensure!(self.config.drivers.direct.enabled && self.channels.contains_key(&DriverKind::Direct), "请先启用 Direct");
+    async fn accept_mobile(
+        &mut self,
+        path: &FsPath,
+        card: &str,
+        remote: Option<crate::pairing::Remote>,
+    ) -> Result<()> {
+        ensure!(
+            self.config.drivers.direct.enabled && self.channels.contains_key(&DriverKind::Direct),
+            "请先启用 Direct"
+        );
         let (ticket, _) = crate::profile::verify_card(path, card)?;
-        ensure!(!self.peers.contains_key(&ticket.node) && !self.overlay_peers.contains_key(&ticket.overlay_ip)
-            && !self.public_peers.contains_key(&crate::identity::parse_public_key(&ticket.public_key)?.to_bytes()),
-            "设备已存在或地址冲突");
-        ensure!(self.config.overlay.cidr.contains(&ticket.overlay_ip)
-            && ticket.overlay_ip != self.config.overlay.ip, "请先应用本机网络设置");
-        let route=if let Some(r)=remote {
-            ensure!(self.bridge.is_none(),"中继已占用");
-            Some(crate::profile::accept_remote(path,card,&r)?)
-        }else{crate::ticket::merge_peer(path,&ticket)?;None};
+        ensure!(
+            !self.peers.contains_key(&ticket.node)
+                && !self.overlay_peers.contains_key(&ticket.overlay_ip)
+                && !self.public_peers.contains_key(
+                    &crate::identity::parse_public_key(&ticket.public_key)?.to_bytes()
+                ),
+            "设备已存在或地址冲突"
+        );
+        ensure!(
+            self.config.overlay.cidr.contains(&ticket.overlay_ip)
+                && ticket.overlay_ip != self.config.overlay.ip,
+            "请先应用本机网络设置"
+        );
+        let route = if let Some(r) = remote {
+            ensure!(self.bridge.is_none(), "中继已占用");
+            Some(crate::profile::accept_remote(path, card, &r)?)
+        } else {
+            crate::ticket::merge_peer(path, &ticket)?;
+            None
+        };
         let updated = BraidConfig::load(path)?;
-        self.handle_local_hot_add_peer(ticket.node.clone(), updated.peers[&ticket.node].clone(), Instant::now()).await?;
-        if let Some(route)=route{
+        self.handle_local_hot_add_peer(
+            ticket.node.clone(),
+            updated.peers[&ticket.node].clone(),
+            Instant::now(),
+        )
+        .await?;
+        if let Some(route) = route {
             self.start_derp(route.clone())?;
-            self.config.drivers.direct=updated.drivers.direct;
-            self.nat=nat::Nat::configured(&self.config.drivers.direct);
+            self.config.drivers.direct = updated.drivers.direct;
+            self.nat = nat::Nat::configured(&self.config.drivers.direct);
         }
 
         Ok(())

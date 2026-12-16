@@ -2,17 +2,14 @@
 //! borrows the router. Every pending operation is interrupted on shutdown.
 use super::{Datagram, Event, Events, Outcome, QUEUE_CAPACITY, STOP_DEADLINE};
 use crate::transport::DirectTransport;
-#[cfg(not(feature = "single-process"))]
-use crate::transport::SidecarSupervisor;
-#[cfg(feature = "single-process")]
-use crate::{config::DriverKind, transport::SidecarOptions};
+
+use crate::{config::DriverKind, transport::ChannelOptions};
 use anyhow::{bail, Result};
-#[cfg(feature = "single-process")]
+
 use anyhow::{ensure, Context};
-#[cfg(feature = "single-process")]
+
 use braid_proto::rpc::StartParams;
-#[cfg(not(feature = "single-process"))]
-use braid_proto::rpc::{EventKind, NotificationMethod};
+
 use braid_proto::rpc::{PeersResult, StatusResult};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -22,27 +19,23 @@ use tokio::time::{sleep, timeout, MissedTickBehavior};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(feature = "single-process")]
+
 const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) enum Source {
     Direct(Arc<DirectTransport>),
-    #[cfg(feature = "single-process")]
-    Library(SidecarOptions),
-    #[cfg(not(feature = "single-process"))]
-    Legacy(Arc<SidecarSupervisor>),
+
+    Library(ChannelOptions),
 }
 
 enum Backend {
     Direct(Arc<DirectTransport>),
     #[cfg(feature = "braid-native")]
     Native(braid_native::Bridge),
-    #[cfg(not(feature = "single-process"))]
-    Legacy(Arc<SidecarSupervisor>),
 }
 
-impl From<braid_proto::ipc::IpcDatagram> for Datagram {
-    fn from(frame: braid_proto::ipc::IpcDatagram) -> Self {
+impl From<braid_proto::channel::ChannelPacket> for Datagram {
+    fn from(frame: braid_proto::channel::ChannelPacket) -> Self {
         Self {
             peer_addr: frame.peer_addr,
             flags: frame.flags,
@@ -52,10 +45,9 @@ impl From<braid_proto::ipc::IpcDatagram> for Datagram {
 }
 
 impl Backend {
-    #[cfg(feature = "single-process")]
     async fn open(
         driver: DriverKind,
-        options: SidecarOptions,
+        options: ChannelOptions,
         _stop: watch::Receiver<bool>,
     ) -> Result<Self> {
         let mock = options.driver_config.get("mock_loopback");
@@ -83,8 +75,6 @@ impl Backend {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("channel state path must be UTF-8"))?,
-            core_data_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
-            ipc_token_hex: "00".repeat(braid_proto::ipc::IPC_TOKEN_LEN),
             listen_port: options.listen_port,
             driver_config: options.driver_config,
         };
@@ -115,8 +105,6 @@ impl Backend {
             Self::Direct(socket) => Ok(socket.send_to(payload, *peer_addr).await?),
             #[cfg(feature = "braid-native")]
             Self::Native(bridge) => bridge.send_to(payload, *peer_addr, *flags).await,
-            #[cfg(not(feature = "single-process"))]
-            Self::Legacy(supervisor) => supervisor.send_to(payload, *peer_addr, *flags).await,
         }
     }
 
@@ -132,8 +120,6 @@ impl Backend {
             }
             #[cfg(feature = "braid-native")]
             Self::Native(bridge) => bridge.recv().await.map(Into::into),
-            #[cfg(not(feature = "single-process"))]
-            Self::Legacy(supervisor) => supervisor.recv().await.map(Into::into),
         }
     }
 
@@ -142,8 +128,6 @@ impl Backend {
             Self::Direct(_) => unreachable!("Direct has no control plane"),
             #[cfg(feature = "braid-native")]
             Self::Native(bridge) => bridge.status().await,
-            #[cfg(not(feature = "single-process"))]
-            Self::Legacy(supervisor) => supervisor.status().await,
         }
     }
 
@@ -152,8 +136,6 @@ impl Backend {
             Self::Direct(_) => unreachable!("Direct has no control plane"),
             #[cfg(feature = "braid-native")]
             Self::Native(bridge) => bridge.peers().await,
-            #[cfg(not(feature = "single-process"))]
-            Self::Legacy(supervisor) => supervisor.peers().await,
         }
     }
 
@@ -162,8 +144,6 @@ impl Backend {
             Self::Direct(_) => Ok(()),
             #[cfg(feature = "braid-native")]
             Self::Native(bridge) => bridge.stop().await,
-            #[cfg(not(feature = "single-process"))]
-            Self::Legacy(supervisor) => supervisor.stop().await,
         }
     }
 }
@@ -171,7 +151,7 @@ impl Backend {
 /// The adapter owns cancellation while opening. A normal return confirms
 /// either a clean failure or a live handle we can explicitly close. Dropping
 /// an unfinished open requests cancellation but does not prove teardown.
-#[cfg(feature = "single-process")]
+
 async fn await_open(
     driver: DriverKind,
     open: impl std::future::Future<Output = Result<Backend>>,
@@ -210,9 +190,7 @@ pub(super) async fn run(
 ) -> Outcome {
     let backend = match source {
         Source::Direct(socket) => Backend::Direct(socket),
-        #[cfg(not(feature = "single-process"))]
-        Source::Legacy(supervisor) => Backend::Legacy(supervisor),
-        #[cfg(feature = "single-process")]
+
         Source::Library(options) => {
             let open = Backend::open(events.driver, options, stopped.clone());
             match await_open(events.driver, open, &mut stopped).await {
@@ -241,7 +219,6 @@ pub(super) async fn run(
 }
 
 async fn serve(backend: &Backend, events: &Events, tx: mpsc::Receiver<Datagram>) -> Result<()> {
-    #[cfg(feature = "single-process")]
     {
         let start: Option<braid_proto::rpc::StartResult> = match backend {
             Backend::Direct(_) => None,
@@ -344,12 +321,7 @@ async fn poll(backend: &Backend, events: &Events) -> Result<()> {
         timer.tick().await;
         let Ok(Ok(status)) = timeout(OPERATION_TIMEOUT, backend.status()).await else {
             events.stats.poll_errors.fetch_add(1, Relaxed);
-            // The development supervisor handles its own startup and retries.
-            #[cfg(not(feature = "single-process"))]
-            if matches!(backend, Backend::Legacy(_)) {
-                continue;
-            }
-            #[cfg(feature = "single-process")]
+
             events.emit(Event::StatusUnavailable).await?;
             failures += 1;
             if failures >= 3 {
@@ -371,36 +343,9 @@ async fn poll(backend: &Backend, events: &Events) -> Result<()> {
     }
 }
 
-#[cfg(feature = "single-process")]
 use self::poll as monitor;
 
-#[cfg(not(feature = "single-process"))]
-async fn monitor(backend: &Backend, events: &Events) -> Result<()> {
-    tokio::select! {
-        result = poll(backend, events) => result,
-        result = notices(backend, events) => result,
-    }
-}
-
-#[cfg(not(feature = "single-process"))]
-async fn notices(backend: &Backend, events: &Events) -> Result<()> {
-    let Backend::Legacy(supervisor) = backend else {
-        unreachable!("Direct has no notifications")
-    };
-    while let Some(notification) = supervisor.recv_notification().await {
-        if let NotificationMethod::Event(event) = notification.method {
-            match event.kind {
-                EventKind::Offline => events.emit(Event::Online(false)).await?,
-                EventKind::Ready | EventKind::Online => events.emit(Event::Online(true)).await?,
-                _ => {}
-            }
-            events.emit(Event::Peers(event.peers)).await?;
-        }
-    }
-    bail!("supervisor stopped unexpectedly")
-}
-
-#[cfg(all(test, feature = "single-process"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

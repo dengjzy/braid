@@ -205,8 +205,8 @@ impl SettingsView {
             credentials: Vec::new(),
             options: Map::new(),
         }];
-        // Disabled sidecars stay visible so the panel can switch them on.
-        for (driver, options) in config.drivers.all_sidecars() {
+        // Disabled channels stay visible so the panel can switch them on.
+        for (driver, options) in config.drivers.all_library_channels() {
             if !crate::config::DriversConfig::available(driver) {
                 continue;
             }
@@ -216,7 +216,7 @@ impl SettingsView {
                 enabled: options.enabled,
                 listen_port: Some(options.listen_port),
                 listen: None,
-                binary: resolve_binary(base, options.binary.as_deref(), driver),
+                binary: "built in".into(),
                 credentials: credentials_of(config, driver, &public),
                 options: redact(&public),
             });
@@ -292,17 +292,6 @@ impl SettingsView {
                 socks: base.join("sock").display().to_string(),
             },
         }
-    }
-}
-
-fn resolve_binary(base: &Path, configured: Option<&Path>, driver: DriverKind) -> String {
-    match configured {
-        Some(path) => base.join(path).display().to_string(),
-        None => base
-            .join("bin")
-            .join(driver.binary_name())
-            .display()
-            .to_string(),
     }
 }
 

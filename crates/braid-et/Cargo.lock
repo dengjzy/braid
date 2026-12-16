@@ -427,13 +427,10 @@ name = "braid-et"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "braid-proto",
  "braid-udp4",
  "cidr",
- "clap",
  "easytier",
- "hex",
  "serde",
  "serde_json",
  "tempfile",

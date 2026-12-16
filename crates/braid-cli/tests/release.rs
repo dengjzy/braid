@@ -70,11 +70,7 @@ fn keygen_pack_and_inspect_a_configured_store() {
     fs::write(base.join("braid.yaml"), yaml).unwrap();
     let binary = b"cross-compiled release fixture";
     fs::write(base.join("fixture"), binary).unwrap();
-    let component = if cfg!(feature = "single-process") {
-        "core"
-    } else {
-        "netbird"
-    };
+    let component = "core";
     let packed = success(release(
         base,
         &[
@@ -117,23 +113,21 @@ fn keygen_pack_and_inspect_a_configured_store() {
     assert!(list["installed"]["core"]["rank"].is_number());
     let human = success(release(base, &["list", "--store", "packages"]));
     assert!(human.contains(&format!("{component} darwin-arm64 1.3.4 rank 32")));
-    if cfg!(feature = "single-process") {
-        assert_eq!(list["installed"].as_object().unwrap().len(), 1);
-        let blocked = release(
-            base,
-            &[
-                "pack",
-                "--key",
-                "release.key",
-                "--component",
-                "netbird",
-                "--binary",
-                "fixture",
-            ],
-        );
-        assert!(!blocked.status.success());
-        assert!(String::from_utf8_lossy(&blocked.stderr).contains("built into Braid"));
-    }
+    assert_eq!(list["installed"].as_object().unwrap().len(), 1);
+    let blocked = release(
+        base,
+        &[
+            "pack",
+            "--key",
+            "release.key",
+            "--component",
+            "netbird",
+            "--binary",
+            "fixture",
+        ],
+    );
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("built into Braid"));
     assert!(human.contains("untrusted"));
     assert!(human.contains("core:"));
     assert!(!release(

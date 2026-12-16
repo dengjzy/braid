@@ -166,7 +166,7 @@ fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
                 );
             }
         }
-        return Ok(serde_json::json!({"name":cfg.node,"ip":cfg.overlay.ip,"running":guard.is_some(),"peers":peers,"events":history,"drivers":cfg.drivers.sidecars().map(|(k,_)|k.as_str()).collect::<Vec<_>>(),"paired":cfg.drivers.direct.relays().next().is_some()}).to_string());
+        return Ok(serde_json::json!({"name":cfg.node,"ip":cfg.overlay.ip,"running":guard.is_some(),"peers":peers,"events":history,"drivers":cfg.drivers.enabled_libraries().map(|(k,_)|k.as_str()).collect::<Vec<_>>(),"paired":cfg.drivers.direct.relays().next().is_some()}).to_string());
     }
     if cmd == "channel" {
         return channels::apply(&path, arg);
@@ -174,7 +174,7 @@ fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
     if cmd == "channels" {
         let cfg = BraidConfig::load(&path)?;
         let mut names = vec!["Direct"];
-        names.extend(cfg.drivers.sidecars().map(|(k, _)| k.as_str()));
+        names.extend(cfg.drivers.enabled_libraries().map(|(k, _)| k.as_str()));
         return Ok(names.join(" · "));
     }
     if cmd == "card" {

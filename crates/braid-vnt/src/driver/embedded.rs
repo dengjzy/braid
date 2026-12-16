@@ -1,7 +1,7 @@
 use crate::udp4;
 use anyhow::{ensure, Result};
 use braid_proto::{
-    ipc::FLAG_RELAY_PATH,
+    channel::FLAG_RELAY_PATH,
     rpc::{PathKind, PeerEndpoint, PeersResult, StartParams},
 };
 use serde::Deserialize;
@@ -172,27 +172,6 @@ pub async fn open(params: &StartParams) -> Result<Engine> {
         anyhow::bail!("VNT registration did not assign the requested IPv4 address");
     }
     Ok(socket)
-}
-
-#[cfg(feature = "sidecar")]
-pub async fn self_test() -> Result<&'static str> {
-    // Keep registration traffic on the host and out of any live VNT network.
-    let server = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let mut socket = launch(
-        Settings {
-            server: server.local_addr()?,
-            tcp: false,
-            token: "self-test".into(),
-            ip: "10.26.0.2".parse()?,
-            device_id: "self-test".into(),
-            password: None,
-            stun_servers: vec![],
-        },
-        "self-test".into(),
-        7733,
-    )?;
-    socket.shutdown().await?;
-    Ok("VNT custom device initialized; no registration attempted with a live server")
 }
 
 impl Engine {

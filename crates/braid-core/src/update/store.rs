@@ -280,7 +280,7 @@ pub fn component_binary(config: &BraidConfig, base: &Path, kind: ComponentKind) 
     };
     let configured = config
         .drivers
-        .all_sidecars()
+        .all_library_channels()
         .find(|(d, _)| *d == driver)
         .and_then(|(_, o)| o.binary.as_ref());
     Ok(configured.map_or_else(
@@ -412,7 +412,7 @@ impl InstalledLedger {
                 },
             );
         } else if kind != ComponentKind::Core && existing.is_some_and(|record| record.rank == 0) {
-            // The supervisor may have reported StartResult after the initial inventory.
+            // The channel may have reported StartResult after the initial inventory.
             if let Some(version) = reported_version.filter(|v| parse_semver(v).is_ok()) {
                 let record = self.components.get_mut(&kind).expect("matched record");
                 if record.semver != version {

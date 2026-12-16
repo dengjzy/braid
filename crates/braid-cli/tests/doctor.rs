@@ -83,7 +83,7 @@ fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
-fn checks_config_relative_paths_and_pin_without_executing_sidecars() {
+fn checks_config_relative_paths_and_pin_without_executing_enabled_libraries() {
     let f = Fixture::new();
     Identity::generate().write(f.file("custom.key")).unwrap();
     f.binary(DriverKind::Netbird);
@@ -107,35 +107,18 @@ drivers:
         assert_eq!(check(&f.report(1), "config")["status"], "error");
         return;
     }
-    if cfg!(feature = "single-process") {
-        let report = f.report(1);
-        assert_eq!(check(&report, "netbird.sha256")["status"], "error");
-        assert!(f.run(false, 1).contains("SHA-256"));
-        let check = Command::new(env!("CARGO_BIN_EXE_braid"))
-            .arg("check-config")
-            .arg("--config")
-            .arg(f.file("braid.yaml"))
-            .output()
-            .unwrap();
-        assert!(!check.status.success());
-        assert!(String::from_utf8_lossy(&check.stderr).contains("drivers.netbird.sha256"));
-        assert_eq!(fs::read_to_string(f.file("braid.yaml")).unwrap(), yaml);
-        return;
-    }
-    let report = f.report(0);
-    assert_eq!(report["warnings"], 0);
-    assert_eq!(report["checks"].as_array().unwrap().len(), 4);
-    assert_eq!(check(&report, "netbird.binary")["status"], "ok");
-    assert_eq!(check(&report, "netbird.credentials")["status"], "ok");
-    assert!(f.run(false, 0).contains("SHA-256 verified"));
+    let report = f.report(1);
+    assert_eq!(check(&report, "netbird.sha256")["status"], "error");
+    assert!(f.run(false, 1).contains("SHA-256"));
+    let check = Command::new(env!("CARGO_BIN_EXE_braid"))
+        .arg("check-config")
+        .arg("--config")
+        .arg(f.file("braid.yaml"))
+        .output()
+        .unwrap();
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("drivers.netbird.sha256"));
     assert_eq!(fs::read_to_string(f.file("braid.yaml")).unwrap(), yaml);
-    assert_eq!(fs::read_to_string(f.file("setup.key")).unwrap(), SECRET);
-    fs::write(
-        f.file("bin").join(DriverKind::Netbird.binary_name()),
-        "changed",
-    )
-    .unwrap();
-    assert!(f.run(false, 1).contains("SHA-256 mismatch"));
 }
 
 #[test]
@@ -164,13 +147,8 @@ fn aggregates_errors_and_redacts_values_and_paths() {
         return;
     }
     let report = f.report(1);
-    if cfg!(feature = "single-process") {
-        assert_eq!(report["errors"], 6);
-        assert_eq!(check(&report, "netbird.runtime")["status"], "warning");
-    } else {
-        assert_eq!(report["errors"], 10);
-        assert_eq!(check(&report, "netbird.binary")["status"], "error");
-    }
+    assert_eq!(report["errors"], 6);
+    assert_eq!(check(&report, "netbird.runtime")["status"], "warning");
     for name in [
         "identity",
         "netbird.credentials",
@@ -208,7 +186,7 @@ fn invalid_config_and_identity_are_reported_without_echoing_input() {
 }
 
 #[test]
-fn unpinned_tailscale_with_possible_prior_login_only_warns() {
+fn tailscale_requires_credentials_even_with_a_binary_path() {
     let f = Fixture::new();
     Identity::generate().write(f.file("identity.key")).unwrap();
     f.binary(DriverKind::Tailscale);
@@ -223,21 +201,9 @@ fn unpinned_tailscale_with_possible_prior_login_only_warns() {
         assert_eq!(check(&f.report(1), "config")["status"], "error");
         return;
     }
-    if cfg!(feature = "single-process") {
-        let report = f.report(1);
-        assert_eq!(check(&report, "tailscale.credentials")["status"], "error");
-        assert_eq!(check(&report, "tailscale.runtime")["status"], "warning");
-        return;
-    }
-    let report = f.report(0);
-    assert_eq!(report["warnings"], 2);
-    assert_eq!(check(&report, "tailscale.credentials")["status"], "warning");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(f.file(name), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(f.run(false, 1).contains("execute permissions"));
-    }
+    let report = f.report(1);
+    assert_eq!(check(&report, "tailscale.credentials")["status"], "error");
+    assert_eq!(check(&report, "tailscale.runtime")["status"], "warning");
 }
 
 #[test]

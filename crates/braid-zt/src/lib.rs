@@ -303,7 +303,7 @@ async fn live_gather() -> Result<()> {
     Ok(())
 }
 mod transport;
-pub use transport::{open, self_test, Engine};
+pub use transport::{open, Engine};
 #[cfg(test)]
 #[tokio::test]
 #[ignore]
@@ -337,7 +337,7 @@ async fn live_data() -> Result<()> {
                 }
             })
             .await??;
-            ensure!(!relay || flag == braid_proto::ipc::FLAG_RELAY_PATH);
+            ensure!(!relay || flag == braid_proto::channel::FLAG_RELAY_PATH);
             eprintln!("attempts {tries}");
             eprintln!("authenticated IPv4 UDP payload verified flags={flag}");
         }

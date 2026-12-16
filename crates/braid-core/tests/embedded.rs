@@ -1,6 +1,6 @@
 #![cfg(feature = "embedded")]
 //! Real packet devices are never needed here. The wire protocol, routing,
-//! crypto, shared Go archive and native adapters are the product versions.
+//! crypto, embedded channel libraries are the product versions.
 #[path = "common/packets.rs"]
 #[allow(dead_code)]
 mod packets;

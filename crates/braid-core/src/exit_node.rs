@@ -610,7 +610,7 @@ impl ExitRouteManager {
                     // Socket pinning and explicit routes remain available without pf.
                     self.rollback_to(before_pf)?;
                     self.os_route_error =
-                        Some(format!("sidecar pf routing unavailable: {error:#}"));
+                        Some(format!("channel pf routing unavailable: {error:#}"));
                 }
                 for half in ["0.0.0.0/1", "128.0.0.0/1"] {
                     self.run_and_undo(
@@ -680,7 +680,7 @@ impl ExitRouteManager {
                 format!("group {}", group.trim())
             } else {
                 anyhow::bail!(
-                    "a dedicated braid user or group is required for the pf sidecar rule"
+                    "a dedicated braid user or group is required for the pf channel rule"
                 );
             };
             rules.push_str(&format!("pass out quick on {tun} route-to ({iface} {gateway}) inet proto {{ tcp, udp }} from any to ! {overlay} {owner} keep state\n"));

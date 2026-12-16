@@ -38,54 +38,26 @@ pub enum RollbackOutcome {
     RolledBack(PathBuf),
 }
 
-/// The sidecar lock stays with the transaction until the caller completes its health checks.
+/// Journaled replacement of the Braid executable.
 #[derive(Debug)]
 pub struct BinarySwap {
     pub old_sha256: Option<String>,
     target: PathBuf,
     new_sha256: String,
-    state_dir: Option<PathBuf>,
-    _sidecar_lock: Option<File>,
+    state_dir: PathBuf,
 }
 
 impl BinarySwap {
     pub fn rollback(&self) -> Result<()> {
-        if let Some(state) = &self.state_dir {
-            let _lock = state_lock(state)?;
-            let pending: PendingCoreUpgrade = read_json(&state.join(PENDING))?;
-            ensure!(
-                pending.target_path == self.target && pending.to_sha256 == self.new_sha256,
-                "pending release has changed"
-            );
-            restore_core(state, &pending)
-        } else {
-            // This transaction still owns the sidecar lock. Failed startup may leave the
-            // new image missing or damaged, so restoration depends only on the backup.
-            if let Some(hash) = &self.old_sha256 {
-                restore_backup(&self.target, hash)?;
-            } else if let Err(error) = fs::remove_file(&self.target) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(error.into());
-                }
-            }
-            Ok(())
-        }
+        let state = &self.state_dir;
+        let _lock = state_lock(state)?;
+        let pending: PendingCoreUpgrade = read_json(&state.join(PENDING))?;
+        ensure!(
+            pending.target_path == self.target && pending.to_sha256 == self.new_sha256,
+            "pending release has changed"
+        );
+        restore_core(state, &pending)
     }
-}
-
-#[cfg(not(feature = "single-process"))]
-pub async fn stage_and_swap_sidecar(
-    store: &ReleaseStore,
-    manifest: &SignedReleaseManifest,
-    trusted: &[VerifyingKey],
-    target: &Path,
-) -> Result<BinarySwap> {
-    ensure!(
-        manifest.component.driver().is_some(),
-        "expected sidecar release"
-    );
-    let staged = stage(store, manifest, trusted, target, "--self-test").await?;
-    tokio::task::spawn_blocking(move || staged.swap(None)).await?
 }
 
 pub async fn stage_and_swap_core(
@@ -101,14 +73,14 @@ pub async fn stage_and_swap_core(
     );
     let staged = stage(store, manifest, trusted, target, "--version").await?;
     let state_dir = state_dir.to_owned();
-    tokio::task::spawn_blocking(move || staged.swap(Some(&state_dir))).await?
+    tokio::task::spawn_blocking(move || staged.swap(&state_dir)).await?
 }
 
 struct Staged {
     target: PathBuf,
     staged: TempPath,
     manifest: SignedReleaseManifest,
-    lock: File,
+    _lock: File,
 }
 
 async fn stage(
@@ -157,7 +129,7 @@ async fn stage(
             target,
             staged: TempPath::try_from_path(path)?,
             manifest,
-            lock,
+            _lock: lock,
         })
     })
     .await??;
@@ -179,15 +151,15 @@ async fn stage(
 }
 
 impl Staged {
-    fn swap(self, state_dir: Option<&Path>) -> Result<BinarySwap> {
+    fn swap(self, state: &Path) -> Result<BinarySwap> {
         // Reopen the exact preflighted image. Reject a probe that modified/replaced it.
         check_regular_if_present(&self.staged)?;
         ensure!(
             file_sha256(&self.staged)? == self.manifest.sha256,
             "staged binary changed during preflight"
         );
-        let _state_lock = state_dir.map(state_lock).transpose()?;
-        if let Some(state) = state_dir {
+        let _state_lock = state_lock(state)?;
+        {
             ensure!(
                 !state.join(PENDING).try_exists()?,
                 "a core upgrade is awaiting confirmation"
@@ -202,7 +174,7 @@ impl Staged {
         } else {
             None
         };
-        if let Some(state) = state_dir {
+        {
             // Journal before publishing the executable. Startup can distinguish an interrupted
             // rename from a crashed new binary by checking the target's on-disk digest.
             write_json(
@@ -220,7 +192,7 @@ impl Staged {
             )?;
         }
         if let Err(e) = self.staged.persist(&self.target) {
-            if let Some(state) = state_dir {
+            {
                 fs::remove_file(state.join(PENDING))
                     .context("failed to cancel core upgrade journal")?;
             }
@@ -230,12 +202,7 @@ impl Staged {
             old_sha256: previous,
             target: self.target,
             new_sha256: self.manifest.sha256,
-            state_dir: state_dir.map(PathBuf::from),
-            _sidecar_lock: if state_dir.is_none() {
-                Some(self.lock)
-            } else {
-                None
-            },
+            state_dir: state.to_owned(),
         })
     }
 }
@@ -530,30 +497,5 @@ mod tests {
         assert!(!confirm_core_upgrade_if_matches(&f.state, &first).unwrap());
         assert!(confirm_core_upgrade_if_matches(&f.state, &second).unwrap());
         assert!(!confirm_pending_core_upgrade(&f.state).unwrap());
-    }
-
-    #[cfg(not(feature = "single-process"))]
-    #[tokio::test]
-    async fn first_install_rollback_ignores_stale_backup_and_rechecks_cached_bytes() {
-        let f = Fixture::new(ComponentKind::Vnt);
-        fs::write(suffixed(&f.target, ".prev"), b"unrelated stale backup").unwrap();
-        let swap = stage_and_swap_sidecar(&f.store, &f.manifest, &f.trusted, &f.target)
-            .await
-            .unwrap();
-        assert!(swap.old_sha256.is_none());
-        fs::remove_file(&f.target).unwrap();
-        swap.rollback().unwrap();
-        assert!(!f.target.exists());
-        drop(swap);
-
-        let artifact = f.store.artifact_path(&f.manifest.sha256).unwrap();
-        fs::write(artifact, vec![b'x'; f.manifest.size as usize]).unwrap();
-        assert!(
-            stage_and_swap_sidecar(&f.store, &f.manifest, &f.trusted, &f.target)
-                .await
-                .is_err()
-        );
-        assert!(!f.target.exists());
-        assert!(!suffixed(&f.target, ".new").exists());
     }
 }

@@ -1,8 +1,7 @@
 //! Update I/O runs independently of the packet actor. In particular, fetching from
 //! an overlay seed needs the actor to keep forwarding both halves of its TCP stream.
 use super::{Command, EngineHandle, EngineOptions};
-#[cfg(not(feature = "single-process"))]
-use crate::config::DriverKind;
+
 use crate::config::{BraidConfig, UpdateConfig};
 use crate::sync::ReleaseOffer;
 use crate::update::{
@@ -11,8 +10,7 @@ use crate::update::{
     SignedReleaseManifest,
 };
 use crate::update_server::{fetch_artifact, UpdateArtifactServer};
-#[cfg(not(feature = "single-process"))]
-use crate::{transport::SidecarSupervisor, update::stage_and_swap_sidecar};
+
 use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use serde::Serialize;
@@ -67,12 +65,6 @@ pub struct ApplyUpdateResult {
     pub hot_reloaded: bool,
     pub restart_triggered: bool,
     pub restart_required: bool,
-}
-
-#[cfg(not(feature = "single-process"))]
-pub(super) struct DriverUpdate {
-    pub supervisor: Option<Arc<SidecarSupervisor>>,
-    pub pin: Option<String>,
 }
 
 pub(super) enum UpdateRequest {
@@ -142,8 +134,7 @@ pub(super) struct UpdateManager {
     bind_override: Option<SocketAddr>,
     has_tun: bool,
     base: Option<PathBuf>,
-    #[cfg(not(feature = "single-process"))]
-    config_path: Option<PathBuf>,
+
     store_dir: PathBuf,
     state_dir: PathBuf,
     binaries: BTreeMap<ComponentKind, PathBuf>,
@@ -176,13 +167,7 @@ impl UpdateManager {
         let state_dir = root.join("state");
         let mut binaries = BTreeMap::new();
         for kind in ComponentKind::installable() {
-            let path = match kind
-                .driver()
-                .and_then(|driver| options.sidecars.get(&driver))
-            {
-                Some(options) => options.binary.clone(),
-                None => component_binary(config, root, kind)?,
-            };
+            let path = component_binary(config, root, kind)?;
             binaries.insert(kind, path);
         }
         let trusted = config.update.trusted_keys()?;
@@ -200,8 +185,7 @@ impl UpdateManager {
             bind_override: options.update_bind_addr,
             has_tun: options.tun_name.is_some(),
             base,
-            #[cfg(not(feature = "single-process"))]
-            config_path: options.config_path.clone(),
+
             state_dir,
             binaries,
             disk: Arc::new(Mutex::new(Inventory {
@@ -421,14 +405,7 @@ impl UpdateManager {
         if self.base.is_none() {
             return Ok(());
         }
-        #[cfg(not(feature = "single-process"))]
-        let versions: BTreeMap<_, _> = self
-            .engine
-            .components()
-            .await?
-            .into_iter()
-            .filter_map(|c| Some((c.driver, c.sidecar?.start?.version)))
-            .collect();
+
         let state = self.state_dir.clone();
         let paths = self.binaries.clone();
         self.installed = self
@@ -441,14 +418,7 @@ impl UpdateManager {
                 };
                 let previous = ledger.components.clone();
                 for (kind, path) in paths {
-                    #[cfg(feature = "single-process")]
-                    let version = None;
-                    #[cfg(not(feature = "single-process"))]
-                    let version = kind
-                        .driver()
-                        .and_then(|d| versions.get(&d))
-                        .map(String::as_str);
-                    ledger.reconcile(kind, &path, version, &disk.releases)?;
+                    ledger.reconcile(kind, &path, None, &disk.releases)?;
                 }
                 if previous != ledger.components || !state.join("components.json").is_file() {
                     ledger.save(&state)?;
@@ -553,7 +523,7 @@ impl UpdateManager {
             })
             .collect();
         UpdatesStatus {
-            embedded: cfg!(feature = "single-process"),
+            embedded: true,
             enabled: self.config.enabled,
             target: current_target().into(),
             serve_port: self
@@ -658,35 +628,9 @@ impl UpdateManager {
         }
 
         let hot_reloaded = if let Some(driver) = component.driver() {
-            #[cfg(feature = "single-process")]
             {
                 let _ = (driver, config_path);
                 bail!("built-in channels update with Braid");
-            }
-            #[cfg(not(feature = "single-process"))]
-            {
-                let path = config_path.or_else(|| self.config_path.clone());
-                let live = self
-                    .engine
-                    .request(|reply| Command::BeginDriverUpdate(driver, reply))
-                    .await??;
-                let result = self
-                    .apply_sidecar(&store, &manifest, &live, driver, path.as_deref())
-                    .await;
-                let pin = if result.is_ok() && live.pin.is_some() {
-                    Some(manifest.sha256.clone())
-                } else {
-                    live.pin.clone()
-                };
-                let unlocked = self
-                    .engine
-                    .request(|reply| Command::EndDriverUpdate(driver, pin, reply))
-                    .await;
-                result?;
-                if !*self.engine.shutdown.borrow() {
-                    unlocked?;
-                }
-                live.supervisor.is_some()
             }
         } else {
             let target = core_exe_override.unwrap_or_else(|| self.binaries[&component].clone());
@@ -731,79 +675,6 @@ impl UpdateManager {
                 Ok(ledger.components.clone())
             })
             .await?;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "single-process"))]
-    async fn apply_sidecar(
-        &mut self,
-        store: &ReleaseStore,
-        manifest: &SignedReleaseManifest,
-        live: &DriverUpdate,
-        driver: DriverKind,
-        path: Option<&Path>,
-    ) -> Result<()> {
-        let old_pin = if let Some(path) = path {
-            BraidConfig::load(path)?
-                .drivers
-                .all_sidecars()
-                .find(|(kind, _)| *kind == driver)
-                .and_then(|(_, opt)| opt.sha256.clone())
-        } else {
-            None
-        };
-        let swap = stage_and_swap_sidecar(
-            store,
-            manifest,
-            &self.trusted,
-            &self.binaries[&manifest.component],
-        )
-        .await?;
-        let mut pin_changed = false;
-        let mut reload_started = false;
-        let ready_timeout = Duration::from_secs(15);
-        let result: Result<()> = async {
-            if let Some(path) = path {
-                pin_changed =
-                    BraidConfig::update_driver_sha256_if_pinned(path, driver, &manifest.sha256)?;
-            }
-            if let Some(supervisor) = &live.supervisor {
-                reload_started = true;
-                let pin = live.pin.as_ref().map(|_| manifest.sha256.clone());
-                supervisor.reload(pin, ready_timeout).await?;
-            }
-            self.record(manifest).await
-        }
-        .await;
-        if let Err(error) = result {
-            swap.rollback()
-                .with_context(|| format!("update failed ({error:#}), binary rollback failed"))?;
-            let pin_restore = if pin_changed {
-                let pin = old_pin
-                    .as_ref()
-                    .or(swap.old_sha256.as_ref())
-                    .context("cannot recover previous pin")?;
-                BraidConfig::update_driver_sha256_if_pinned(
-                    path.expect("changed an existing config"),
-                    driver,
-                    pin,
-                )
-                .map(|_| ())
-            } else {
-                Ok(())
-            };
-            let reload =
-                if let Some(supervisor) = live.supervisor.as_ref().filter(|_| reload_started) {
-                    supervisor
-                        .reload(live.pin.clone(), ready_timeout)
-                        .await
-                        .map(|_| ())
-                } else {
-                    Ok(())
-                };
-            pin_restore.and(reload).with_context(|| format!("binary restored after {error:#}, restoring sidecar configuration or process failed"))?;
-            bail!("sidecar update rolled back: {error:#}");
-        }
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ mod engine;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use braid_proto::{
-    ipc::{IpcDatagram, FLAG_RELAY_PATH, FLAG_TCP_FALLBACK, IPC_TOKEN_LEN},
+    channel::{ChannelPacket, FLAG_RELAY_PATH, FLAG_TCP_FALLBACK},
     rpc::{DriverCapabilities, PeersResult, StartParams, StartResult, StatusResult},
 };
 use engine::Engine;
@@ -28,7 +28,7 @@ enum Request {
 pub struct Bridge {
     start: StartResult,
     requests: mpsc::Sender<Request>,
-    incoming: Mutex<mpsc::Receiver<IpcDatagram>>,
+    incoming: Mutex<mpsc::Receiver<ChannelPacket>>,
     cancel: watch::Sender<bool>,
     finished: watch::Receiver<Option<Result<(), String>>>,
 }
@@ -166,14 +166,13 @@ async fn handle_requests(engine: &Engine, commands: &mut mpsc::Receiver<Request>
     Ok(())
 }
 
-async fn receive(engine: &Engine, packets: mpsc::Sender<IpcDatagram>) -> Result<()> {
+async fn receive(engine: &Engine, packets: mpsc::Sender<ChannelPacket>) -> Result<()> {
     // Always receive a complete UDP datagram, even on Windows where a short
     // buffer can produce WSAEMSGSIZE. Never deliver a truncated Braid frame.
     let mut buf = vec![0; 65536];
     loop {
         let (n, peer_addr, flags) = engine.recv_from(&mut buf).await?;
-        let frame = IpcDatagram {
-            token: [0; IPC_TOKEN_LEN],
+        let frame = ChannelPacket {
             flags,
             peer_addr,
             payload: buf[..n].to_vec(),
@@ -219,7 +218,7 @@ impl Bridge {
     }
 
     /// Cancellation safe. Only the completed recv consumes a queued datagram.
-    pub async fn recv(&self) -> Result<IpcDatagram> {
+    pub async fn recv(&self) -> Result<ChannelPacket> {
         let mut stop = self.cancel.subscribe();
         ensure!(!*stop.borrow(), "native channel stopped");
         tokio::select! {

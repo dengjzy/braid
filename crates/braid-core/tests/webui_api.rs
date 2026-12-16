@@ -254,7 +254,7 @@ async fn overlay_edit_persists_split_dns_and_flags_a_restart() {
 }
 
 #[tokio::test]
-async fn driver_edit_toggles_sidecars_and_persists_their_options() {
+async fn driver_edit_toggles_channels_and_persists_their_options() {
     let panel = start_panel().await;
 
     let response = post(
@@ -857,6 +857,9 @@ async fn mobile_cards_round_trip_and_reject_invalid_writes() {
         );
         assert_eq!(std::fs::read(panel.config_path()).unwrap(), before);
     }
+    assert!(profile::accept(&phone, &ours).is_err());
+    profile::set_relay(&phone, "https://relay.example.org").unwrap();
+    profile::set_relay(panel.config_path(), "https://relay.example.org").unwrap();
     profile::accept(&phone, &ours).unwrap();
     let other = profile::card(&phone).unwrap();
     let r = post(&panel, "/api/card", json!({"card":other})).await;

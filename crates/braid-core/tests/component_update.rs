@@ -4,9 +4,6 @@ use braid_core::update::{
     is_higher_version, parse_semver, ComponentKind, ReleaseSpec, SignedReleaseManifest,
 };
 
-#[cfg(not(feature = "single-process"))]
-#[path = "component_update/sidecar.rs"]
-mod sidecar;
 #[path = "component_update/web_api.rs"]
 mod web_api;
 
@@ -109,11 +106,7 @@ mod mesh {
         let signer = Identity::generate();
         let (a, b) = (Identity::generate(), Identity::generate());
         let script = tmp.path().join("artifact");
-        let (kind, probe) = if cfg!(feature = "single-process") {
-            (ComponentKind::Core, "--version")
-        } else {
-            (ComponentKind::Vnt, "--self-test")
-        };
+        let (kind, probe) = (ComponentKind::Core, "--version");
         let bytes = format!("#!/bin/sh\ntest \"$1\" = {probe}\n").into_bytes();
         fs::write(&script, &bytes).unwrap();
         let store = ReleaseStore::new(dell.join("releases"));
@@ -232,14 +225,7 @@ mod mesh {
         );
         // No scan command on the publisher: the five-second periodic scan must
         // discover this new manifest and announce its ABI to the remote node.
-        let mut future = spec(
-            if cfg!(feature = "single-process") {
-                ComponentKind::Core
-            } else {
-                ComponentKind::Netbird
-            },
-            current_target(),
-        );
+        let mut future = spec(ComponentKind::Core, current_target());
         future.proto_abi += 1;
         fs::write(&script, b"incompatible future release").unwrap();
         let future = store.pack(&signer, &future, &script).unwrap();

@@ -122,10 +122,10 @@ fn independent() {
     }
     let cfg = BraidConfig::load(&p).unwrap();
     assert!(cfg.drivers.direct.enabled);
-    assert_eq!(cfg.drivers.sidecars().count(), 5);
+    assert_eq!(cfg.drivers.enabled_libraries().count(), 5);
     let old = fs::read(&p).unwrap();
     assert!(apply(&p, r#"vnt:{"mock_loopback":true}"#).is_err());
     assert_eq!(old, fs::read(&p).unwrap());
     apply(&p, "vnt:off").unwrap();
-    assert_eq!(BraidConfig::load(&p).unwrap().drivers.sidecars().count(), 4);
+    assert_eq!(BraidConfig::load(&p).unwrap().drivers.enabled_libraries().count(), 4);
 }

@@ -5,20 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# The standalone protocol fixture is only for source-tree testing.
-[[bin]]
-name = "braid-zt"
-path = "src/main.rs"
-required-features = ["sidecar"]
-
-[[test]]
-name = "protocol"
-path = "tests/protocol.rs"
-required-features = ["sidecar"]
-
 [features]
-default = ["sidecar"]
-sidecar = ["dep:async-trait", "dep:clap", "tokio/io-util"]
 native = []
 
 [dependencies]
@@ -33,9 +20,7 @@ salsa20="0.10"
 lz4_flex={version="0.11",default-features=false,features=["safe-decode"]}
 braid-identity = {path="../braid-identity", features=["zerotier"]}
 anyhow = "1"
-async-trait = { version = "0.1", optional = true }
 braid-proto = { path = "../braid-proto" }
-clap = { version = "4.5", optional = true, features = ["derive"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

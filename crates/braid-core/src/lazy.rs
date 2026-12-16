@@ -1,4 +1,4 @@
-//! Sidecar residency and bilateral coordination, independent of process and network I/O.
+//! Channel residency and bilateral coordination, independent of process and network I/O.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -250,7 +250,7 @@ impl LazyController {
         ensure!(self.config.mode != LazyMode::Off, "lazy channels are off");
         ensure!(
             self.enabled.contains(&driver),
-            "{driver} is not an enabled sidecar"
+            "{driver} is not an enabled channel"
         );
         Ok(())
     }
@@ -1165,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn off_keeps_all_enabled_sidecars_resident_and_leaves_direct_out() {
+    fn off_keeps_all_enabled_channels_resident_and_leaves_direct_out() {
         let now = Instant::now();
         let mut policy = LazyController::new(
             config(LazyMode::Off),

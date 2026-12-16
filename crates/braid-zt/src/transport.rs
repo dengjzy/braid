@@ -1,5 +1,5 @@
 use super::*;
-use braid_proto::{ipc::FLAG_RELAY_PATH, rpc::StartParams};
+use braid_proto::{channel::FLAG_RELAY_PATH, rpc::StartParams};
 use std::{collections::VecDeque, io};
 use tokio::{
     sync::{mpsc, Mutex},
@@ -12,10 +12,6 @@ pub struct Engine {
     worker: JoinHandle<Result<()>>,
     tx: mpsc::Sender<Out>,
     rx: Mutex<mpsc::Receiver<In>>,
-}
-pub async fn self_test() -> Result<&'static str> {
-    ensure!(PLANET.len() > 178, "invalid planet");
-    Ok(Engine::DETAIL)
 }
 pub async fn open(params: &StartParams) -> Result<Engine> {
     let raw = params

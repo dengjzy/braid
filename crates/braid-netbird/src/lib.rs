@@ -7,7 +7,7 @@ mod wire;
 use anyhow::{ensure, Context, Result};
 use boringtun::noise::{Tunn, TunnResult};
 use braid_proto::{
-    ipc::FLAG_RELAY_PATH,
+    channel::FLAG_RELAY_PATH,
     rpc::{PathKind, PeerEndpoint, PeersResult, StartParams},
 };
 use futures_util::{SinkExt, StreamExt};

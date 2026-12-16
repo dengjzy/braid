@@ -48,8 +48,6 @@ async fn start(root: &Path, name: &str) -> Result<Engine> {
     let mut params = StartParams {
         node_name: name.into(),
         state_dir: root.join(name).to_string_lossy().into_owned(),
-        core_data_addr: "127.0.0.1:1".parse()?,
-        ipc_token_hex: String::new(),
         listen_port: 7733,
         driver_config: Default::default(),
     };

@@ -3,14 +3,13 @@
 //! only after the previous owner has acknowledged teardown.
 mod io;
 use self::io::{run, Source};
-use super::{process_rss, ComponentStatus, Input};
+use super::{ComponentStatus, Input};
 use crate::config::DriverKind;
 use crate::lazy::DriverLifecycle;
-#[cfg(not(feature = "single-process"))]
-use crate::transport::SidecarSupervisor;
-use crate::transport::{DirectTransport, SidecarOptions, SidecarSnapshot};
+
+use crate::transport::{DirectTransport, ChannelOptions, ChannelSnapshot};
 use anyhow::{ensure, Context, Result};
-#[cfg(feature = "single-process")]
+
 use braid_proto::rpc::StartResult;
 use braid_proto::rpc::{PeerEndpoint, StatusResult};
 use serde::{Deserialize, Serialize};
@@ -80,21 +79,17 @@ impl Counters {
     }
 }
 
-pub(super) struct Datagram {
+pub(crate) struct Datagram {
     pub peer_addr: SocketAddr,
     pub flags: u8,
     pub payload: Vec<u8>,
 }
 
-pub(super) enum Event {
+pub(crate) enum Event {
     Packet(Datagram),
-    #[cfg(feature = "single-process")]
     Ready(StartResult),
     Status(StatusResult),
-    #[cfg(feature = "single-process")]
     StatusUnavailable,
-    #[cfg(not(feature = "single-process"))]
-    Online(bool),
     Peers(Vec<PeerEndpoint>),
 }
 
@@ -124,13 +119,11 @@ struct Instance {
     tx: mpsc::Sender<Datagram>,
     cancel: watch::Sender<bool>,
     task: JoinHandle<Outcome>,
-    #[cfg(not(feature = "single-process"))]
-    supervisor: Option<Arc<SidecarSupervisor>>,
 }
 
 pub(super) struct Channel {
     driver: DriverKind,
-    pub options: Option<SidecarOptions>,
+    pub options: Option<ChannelOptions>,
     direct_addr: Option<SocketAddr>,
     pub desired: bool,
     pub state: DriverLifecycle,
@@ -138,7 +131,7 @@ pub(super) struct Channel {
     pub endpoints: Vec<PeerEndpoint>,
     generation: u64,
     live: Option<Instance>,
-    info: SidecarSnapshot,
+    info: ChannelSnapshot,
     detail: Option<String>,
     stats: Arc<Counters>,
     retry_at: Option<Instant>,
@@ -151,7 +144,7 @@ pub(super) struct Channel {
 impl Channel {
     pub fn new(
         driver: DriverKind,
-        options: Option<SidecarOptions>,
+        options: Option<ChannelOptions>,
         direct_addr: Option<SocketAddr>,
         desired: bool,
     ) -> Self {
@@ -167,7 +160,7 @@ impl Channel {
             endpoints: Vec::new(),
             generation: 0,
             live: None,
-            info: SidecarSnapshot::default(),
+            info: ChannelSnapshot::default(),
             detail: None,
             stats: Arc::default(),
             retry_at: None,
@@ -210,18 +203,7 @@ impl Channel {
                 .is_some_and(|live| !live.task.is_finished())
     }
 
-    #[cfg(not(feature = "single-process"))]
-    pub fn supervisor(&self) -> Option<&Arc<SidecarSupervisor>> {
-        self.live.as_ref()?.supervisor.as_ref()
-    }
-
-    fn snapshot(&self) -> SidecarSnapshot {
-        #[cfg(not(feature = "single-process"))]
-        if let Some(supervisor) = self.supervisor() {
-            let mut info = supervisor.snapshot();
-            info.key_expiry.clone_from(&self.info.key_expiry);
-            return info;
-        }
+    fn snapshot(&self) -> ChannelSnapshot {
         self.info.clone()
     }
 
@@ -243,7 +225,7 @@ impl Channel {
         }
         ComponentStatus {
             driver: self.driver,
-            embedded: cfg!(feature = "single-process"),
+            embedded: true,
             mock_loopback: self.options.as_ref().is_some_and(|options| {
                 options.driver_config.get("mock_loopback") == Some(&serde_json::Value::Bool(true))
             }),
@@ -258,17 +240,11 @@ impl Channel {
                     .map_or(0, |live| QUEUE_CAPACITY - live.tx.capacity()),
             ),
             last_error: sidecar.as_ref().unwrap_or(&self.info).last_error.clone(),
-            binary: self
-                .options
-                .as_ref()
-                .and_then(|options| (!cfg!(feature = "single-process")).then(|| options.binary.clone())),
+            binary: None,
             direct_addr: self
                 .direct_addr
                 .filter(|_| state == DriverLifecycle::Running),
-            rss_bytes: sidecar
-                .as_ref()
-                .and_then(|snapshot| snapshot.pid)
-                .and_then(process_rss),
+            rss_bytes: None,
             sidecar,
             state,
             pinned_by,
@@ -306,10 +282,9 @@ impl Channel {
         } else {
             self.state = DriverLifecycle::Starting;
             let options = self.options.as_ref().expect("configured channel").clone();
-            #[cfg(feature = "single-process")]
+
             let source = Source::Library(options);
-            #[cfg(not(feature = "single-process"))]
-            let source = Source::Legacy(Arc::new(SidecarSupervisor::spawn(options).await?));
+
             source
         };
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
@@ -323,17 +298,12 @@ impl Channel {
         self.live = Some(Instance {
             tx,
             cancel,
-            #[cfg(not(feature = "single-process"))]
-            supervisor: match &source {
-                Source::Legacy(supervisor) => Some(supervisor.clone()),
-                Source::Direct(_) => None,
-            },
+
             task: tokio::spawn(run(source, events, rx, stopped)),
         });
         Ok(())
     }
 
-    #[cfg(feature = "single-process")]
     pub fn ready(&mut self, start: StartResult) {
         self.running_since = Some(Instant::now());
         self.info.last_error = None;
@@ -346,14 +316,13 @@ impl Channel {
         if let Some(start) = &mut self.info.start {
             start.self_underlay_ip = status.self_underlay_ip;
         }
-        #[cfg(feature = "single-process")]
+
         {
             self.info.last_error = None;
             self.detail = (!status.detail.is_empty()).then_some(status.detail);
         }
     }
 
-    #[cfg(feature = "single-process")]
     pub fn status_unavailable(&mut self) {
         self.info.last_error = Some("Channel status unavailable".to_owned());
         self.detail = None;
@@ -413,7 +382,7 @@ impl Channel {
     fn reset(&mut self) {
         self.online = false;
         self.state = DriverLifecycle::Sleeping;
-        self.info = SidecarSnapshot::default();
+        self.info = ChannelSnapshot::default();
         self.backoff = MIN_RETRY;
         self.stopping_since = None;
         self.running_since = None;

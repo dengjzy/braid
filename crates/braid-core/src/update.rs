@@ -3,8 +3,6 @@
 mod install;
 mod store;
 
-#[cfg(not(feature = "single-process"))]
-pub use install::stage_and_swap_sidecar;
 pub use install::{
     check_pending_core_upgrade, check_pending_core_upgrade_for_executable,
     confirm_core_upgrade_if_matches, confirm_pending_core_upgrade, stage_and_swap_core, BinarySwap,
@@ -52,7 +50,7 @@ impl ComponentKind {
     /// The wire format still recognizes every component from older nodes.
     /// Only components with their own executable may be installed locally.
     pub const fn independently_updatable(self) -> bool {
-        !cfg!(feature = "single-process") || matches!(self, Self::Core)
+        matches!(self, Self::Core)
     }
 
     pub fn installable() -> impl Iterator<Item = Self> {

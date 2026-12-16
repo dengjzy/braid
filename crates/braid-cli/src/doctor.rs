@@ -1,10 +1,8 @@
-//! Read-only checks. Never execute a sidecar or print config values, paths or parser errors.
-#[cfg(not(feature = "single-process"))]
-use braid_core::config::SidecarOptions;
+//! Read-only checks. Never print config values, paths or parser errors.
+
 use braid_core::config::{BraidConfig, DriverKind, DriversConfig};
 use braid_core::identity::Identity;
-#[cfg(not(feature = "single-process"))]
-use braid_core::update::{component_binary, ComponentKind, InstalledLedger};
+
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::Path;
@@ -46,7 +44,7 @@ pub fn run(path: &Path, as_json: bool) -> bool {
             json!({
                 "ok": errors == 0,
                 "offline": true,
-                "embedded": cfg!(feature = "single-process"),
+                "embedded": true,
                 "errors": errors,
                 "warnings": warnings,
                 "checks": checks,
@@ -85,7 +83,6 @@ fn inspect(path: &Path, mut add: impl FnMut(&str, Check)) {
     let config = match BraidConfig::from_yaml(&yaml) {
         Ok(config) => config,
         Err(_error) => {
-            #[cfg(feature = "single-process")]
             if let Some(pin) = _error.downcast_ref::<braid_core::config::IncompatiblePin>() {
                 add(&format!("{}.sha256", pin.0), Fail(
                     "A separate executable SHA-256 pin is incompatible with a built-in channel.",
@@ -103,23 +100,26 @@ fn inspect(path: &Path, mut add: impl FnMut(&str, Check)) {
         .expect("canonical configuration file has a parent");
     add("config", Pass("Configuration is valid."));
     add("identity", identity(&config, base));
-    #[cfg(feature = "single-process")]
+
     {
         add(
             "runtime",
             Pass("One Braid process hosts all enabled channels."),
         );
-        if !config.lazy.sidecar_env(DriverKind::Tailscale).is_empty() {
+        if config.lazy.go_mem_diet
+            || config.lazy.go_gc.is_some()
+            || config.lazy.go_mem_limit_mb.is_some()
+        {
             add(
                 "lazy.go_memory",
                 Warn(
-                    "Legacy Go memory settings have no effect on Rust channels.",
-                    "Remove legacy lazy.go_* settings.",
+                    "The lazy.go_* settings have no effect on Rust channels.",
+                    "Remove the unused lazy.go_* fields.",
                 ),
             );
         }
     }
-    if !config.drivers.direct.enabled && config.drivers.sidecars().next().is_none() {
+    if !config.drivers.direct.enabled && config.drivers.enabled_libraries().next().is_none() {
         add(
             "drivers",
             Warn(
@@ -128,12 +128,11 @@ fn inspect(path: &Path, mut add: impl FnMut(&str, Check)) {
             ),
         );
     }
-    for (driver, options) in config.drivers.sidecars() {
-        #[cfg(feature = "single-process")]
+    for (driver, options) in config.drivers.enabled_libraries() {
         {
             let check = if options.binary.is_some() {
                 Warn(
-                    "The channel is built into Braid. Its legacy binary path is ignored.",
+                    "The channel is built into Braid. The binary field is ignored.",
                     "Remove the unused binary field when convenient.",
                 )
             } else {
@@ -141,11 +140,7 @@ fn inspect(path: &Path, mut add: impl FnMut(&str, Check)) {
             };
             add(&format!("{driver}.runtime"), check);
         }
-        #[cfg(not(feature = "single-process"))]
-        add(
-            &format!("{driver}.binary"),
-            binary(&config, base, driver, options),
-        );
+
         let settings = config.drivers.public_options(driver);
         if let Some(check) = live_settings(driver, options.listen_port, &settings) {
             add(&format!("{driver}.settings"), check);
@@ -188,80 +183,9 @@ fn identity(config: &BraidConfig, base: &Path) -> Check {
     Pass("Local identity loaded and distinct from peers.")
 }
 
-
-#[cfg(not(feature = "single-process"))]
-fn binary(
-    config: &BraidConfig,
-    base: &Path,
-    driver: DriverKind,
-    options: &SidecarOptions,
-) -> Check {
-    let kind: ComponentKind = driver
-        .as_str()
-        .parse()
-        .expect("all sidecars are components");
-    let Ok(path) = component_binary(config, base, kind) else {
-        return Fail(
-            "Cannot resolve the sidecar.",
-            "Check the driver's binary setting.",
-        );
-    };
-    let Ok(meta) = fs::metadata(&path) else {
-        return Fail(
-            "Sidecar missing or inaccessible.",
-            "Check binary or install the sidecar in bin/ beside the configuration.",
-        );
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return Fail("Invalid sidecar file.", "Provide a non-empty regular file.");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return Fail(
-                "Sidecar has no execute permissions.",
-                "Check the executable mode of the installed sidecar.",
-            );
-        }
-    }
-    let Some(expected) = &options.sha256 else {
-        return Warn(
-            "Sidecar found without a SHA-256 pin.",
-            "Set sha256 from a trusted release to verify this file.",
-        );
-    };
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Fail(
-            "Invalid SHA-256 pin.",
-            "Set sha256 to 64 hexadecimal characters.",
-        );
-    }
-    // Reuse the release inventory's streaming hash without loading or saving state.
-    let mut inventory = InstalledLedger::default();
-    if inventory.reconcile(kind, &path, None, &[]).is_err() {
-        return Fail(
-            "Cannot hash the sidecar.",
-            "Check read permissions and retry after pending file changes finish.",
-        );
-    }
-    if !inventory
-        .components
-        .get(&kind)
-        .is_some_and(|record| record.sha256.eq_ignore_ascii_case(expected))
-    {
-        return Fail(
-            "Sidecar SHA-256 mismatch.",
-            "Verify the installed binary against the trusted release.",
-        );
-    }
-    Pass("Sidecar found and SHA-256 verified.")
-}
-
 // Mirror the embedded Rust engines' mandatory fields after the core has merged
 // top-level settings into driver_config. Mock sockets bypass these engines.
 fn live_settings(driver: DriverKind, port: u16, options: &Map<String, Value>) -> Option<Check> {
-    #[cfg(feature = "single-process")]
     {
         if options
             .get("mock_loopback")
@@ -298,7 +222,7 @@ fn live_settings(driver: DriverKind, port: u16, options: &Map<String, Value>) ->
             if text("network_name").is_empty()
                 || text("ip").is_empty()
                 || !(listeners.is_some_and(|list| list.iter().all(Value::is_string))
-                    || (cfg!(feature = "single-process") && !options.contains_key("listeners")))
+                    || !options.contains_key("listeners"))
             {
                 return Some(Fail(
                     "Incomplete EasyTier settings.",
@@ -383,7 +307,7 @@ fn credentials(
                 "Choose just one credential source.",
             );
         }
-        // Legacy drivers interpret nested paths verbatim, relative to the service's cwd.
+        // Nested relative paths depend on the service working directory.
         if Path::new(file).is_relative() {
             return Warn(
                 "Relative driver_config key path depends on the service working directory.",
@@ -394,15 +318,12 @@ fn credentials(
             return error;
         }
     } else if configured.is_none() && inline.trim().is_empty() {
-        #[cfg(feature = "single-process")]
         if driver == DriverKind::Tailscale
-            && !fs::metadata(base.join(
-                if cfg!(feature = "tailscale-rs") {
-                    "state/tailscale/tailscale-rs/identity.json"
-                } else {
-                    "state/tailscale/tailscaled.state"
-                },
-            ))
+            && !fs::metadata(base.join(if cfg!(feature = "tailscale-rs") {
+                "state/tailscale/tailscale-rs/identity.json"
+            } else {
+                "state/tailscale/tailscaled.state"
+            }))
             .is_ok_and(|m| m.is_file() && m.len() > 0)
         {
             return Fail("No Tailscale auth key or saved identity.", hint);

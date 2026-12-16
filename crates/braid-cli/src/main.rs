@@ -742,20 +742,10 @@ fn print_status(status: &EngineStatus) {
 }
 
 fn print_components(components: &[ComponentStatus]) {
-    let embedded = components
-        .first()
-        .map_or(cfg!(feature = "single-process"), |c| c.embedded);
-    if embedded {
-        println!(
-            "{:<12} {:<10} {:<7} {:>10} {:>10}  {:<24} Residency",
-            "Channel", "State", "Online", "TX packets", "RX packets", "Local endpoint"
-        );
-    } else {
-        println!(
-            "{:<12} {:<10} {:>7} {:>12}  Residency",
-            "Driver", "State", "PID", "RSS"
-        );
-    }
+    println!(
+        "{:<12} {:<10} {:<7} {:>10} {:>10}  {:<24} Residency",
+        "Channel", "State", "Online", "TX packets", "RX packets", "Local endpoint"
+    );
     for component in components {
         let state = match component.state {
             DriverLifecycle::Disabled => "disabled",
@@ -771,37 +761,26 @@ fn print_components(components: &[ComponentStatus]) {
         };
         let driver = component.driver.as_str();
         let info = component.sidecar.as_ref();
-        if embedded {
-            let addr = component
-                .direct_addr
-                .or_else(|| {
-                    let start = info?.start.as_ref()?;
-                    Some(std::net::SocketAddr::new(
-                        start.self_underlay_ip,
-                        start.listen_port,
-                    ))
-                })
-                .map_or_else(|| "—".into(), |addr| addr.to_string());
-            let online = if component.online { "yes" } else { "no" };
-            let stats = &component.stats;
-            println!(
-                "{driver:<12} {state:<10} {online:<7} {:>10} {:>10}  {addr:<24} {reasons}",
-                stats.tx_packets, stats.rx_packets
-            );
-            if component.mock_loopback {
-                println!("  Loopback mock");
-            } else if let Some(detail) = &component.detail {
-                println!("  {detail}");
-            }
-        } else {
-            let pid = info
-                .and_then(|snapshot| snapshot.pid)
-                .map_or_else(|| "—".into(), |pid| pid.to_string());
-            let rss = component.rss_bytes.map_or_else(
-                || "—".into(),
-                |bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-            );
-            println!("{driver:<12} {state:<10} {pid:>7} {rss:>12}  {reasons}");
+        let addr = component
+            .direct_addr
+            .or_else(|| {
+                let start = info?.start.as_ref()?;
+                Some(std::net::SocketAddr::new(
+                    start.self_underlay_ip,
+                    start.listen_port,
+                ))
+            })
+            .map_or_else(|| "—".into(), |addr| addr.to_string());
+        let online = if component.online { "yes" } else { "no" };
+        let stats = &component.stats;
+        println!(
+            "{driver:<12} {state:<10} {online:<7} {:>10} {:>10}  {addr:<24} {reasons}",
+            stats.tx_packets, stats.rx_packets
+        );
+        if component.mock_loopback {
+            println!("  Loopback mock");
+        } else if let Some(detail) = &component.detail {
+            println!("  {detail}");
         }
         if let Some(error) = component
             .last_error

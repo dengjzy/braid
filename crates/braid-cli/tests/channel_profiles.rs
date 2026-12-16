@@ -1,5 +1,3 @@
-#![cfg(feature = "single-process")]
-
 use braid_core::config::{DriverKind, DriversConfig};
 
 #[test]

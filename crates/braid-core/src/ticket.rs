@@ -123,7 +123,7 @@ pub(crate) fn check_capacity<'a>(
                         .iter()
                         .map(|a| format!("direct/{}", canonical_direct(*a))),
                 );
-            } else if config.drivers.sidecars().any(|(kind, _)| kind == driver) {
+            } else if config.drivers.enabled_libraries().any(|(kind, _)| kind == driver) {
                 paths.extend(addrs.iter().map(|a| format!("{driver}/{a}")));
             }
         }

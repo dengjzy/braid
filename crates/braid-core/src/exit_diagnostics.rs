@@ -110,7 +110,7 @@ fn parse_proxies(text: &str, bound: SocketAddr) -> Option<Value> {
 }
 
 /// One route lookup only. On Linux, cgroup-based marking and policy routing
-/// can cause actual application or sidecar traffic to use a different path.
+/// can cause actual application or channel traffic to use a different path.
 pub(crate) async fn route_matches(tun: &str) -> Option<bool> {
     #[cfg(target_os = "linux")]
     let interface = {

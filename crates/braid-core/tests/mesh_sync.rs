@@ -44,7 +44,7 @@ impl NodeHarness {
         let config = BraidConfig::load(&config_path).unwrap();
         let (device, port) = ChannelPacketDevice::new(config.overlay.mtu, 32);
         let options = EngineOptions {
-            sidecars: BTreeMap::new(),
+            libraries: BTreeMap::new(),
             config_path: Some(config_path.clone()),
             ..EngineOptions::default()
         };

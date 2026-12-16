@@ -240,7 +240,7 @@ impl BraidConfig {
             "routing hysteresis must be between 0 and 1"
         );
         self.lazy.validate()?;
-        #[cfg(feature = "single-process")]
+
         self.drivers.validate_embedded()?;
 
         let mut ips = HashSet::from([self.overlay.ip]);
@@ -501,19 +501,6 @@ impl LazyConfig {
         );
         Ok(())
     }
-
-    pub fn sidecar_env(&self, driver: DriverKind) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        if matches!(driver, DriverKind::Tailscale | DriverKind::Netbird) {
-            if let Some(gc) = self.go_gc.or(self.go_mem_diet.then_some(25)) {
-                env.insert("GOGC".into(), gc.to_string());
-            }
-            if let Some(limit) = self.go_mem_limit_mb.or(self.go_mem_diet.then_some(32)) {
-                env.insert("GOMEMLIMIT".into(), format!("{limit}MiB"));
-            }
-        }
-        env
-    }
 }
 
 mod duration_seconds {
@@ -549,7 +536,7 @@ pub struct DriversConfig {
 
 /// A pin authenticating a separate executable cannot authenticate linked code.
 /// Keep the error typed so offline diagnosis never needs to print untrusted YAML.
-#[cfg(feature = "single-process")]
+
 #[derive(Debug, thiserror::Error)]
 #[error("drivers.{0}.sha256 pins a separate executable. {0} is built into Braid. Verify the whole Braid release and remove this incompatible pin before enabling the channel.")]
 pub struct IncompatiblePin(pub DriverKind);
@@ -560,20 +547,18 @@ fn valid_network_id(id: &str) -> bool {
 
 impl DriversConfig {
     pub fn available(driver: DriverKind) -> bool {
-        !cfg!(feature = "single-process")
-            || match driver {
-                DriverKind::Direct => true,
-                DriverKind::Easytier => cfg!(feature = "easytier"),
-                DriverKind::Vnt => cfg!(feature = "vnt"),
-                DriverKind::Zerotier => cfg!(feature = "zerotier"),
-                DriverKind::Tailscale => cfg!(any(feature = "tailscale", feature = "tailscale-rs")),
-                DriverKind::Netbird => cfg!(feature = "netbird"),
-            }
+        match driver {
+            DriverKind::Direct => true,
+            DriverKind::Easytier => cfg!(feature = "easytier"),
+            DriverKind::Vnt => cfg!(feature = "vnt"),
+            DriverKind::Zerotier => cfg!(feature = "zerotier"),
+            DriverKind::Tailscale => cfg!(any(feature = "tailscale", feature = "tailscale-rs")),
+            DriverKind::Netbird => cfg!(feature = "netbird"),
+        }
     }
 
-    #[cfg(feature = "single-process")]
     pub(crate) fn validate_embedded(&self) -> Result<()> {
-        for (driver, options) in self.sidecars() {
+        for (driver, options) in self.enabled_libraries() {
             ensure!(
                 Self::available(driver),
                 "当前版本未包含 {driver} 通道，请使用完整版或禁用该通道"
@@ -583,15 +568,15 @@ impl DriversConfig {
         Ok(())
     }
 
-    pub fn sidecars(&self) -> impl Iterator<Item = (DriverKind, &SidecarOptions)> {
-        self.sidecar_options()
+    pub fn enabled_libraries(&self) -> impl Iterator<Item = (DriverKind, &ChannelOptions)> {
+        self.library_options()
             .into_iter()
             .filter(|(_, options)| options.enabled)
     }
 
-    /// Every sidecar, enabled or not, so the panel can show a disabled driver too.
-    pub fn all_sidecars(&self) -> impl Iterator<Item = (DriverKind, &SidecarOptions)> {
-        self.sidecar_options().into_iter()
+    /// Every optional channel, enabled or not, so the panel can show a disabled driver too.
+    pub fn all_library_channels(&self) -> impl Iterator<Item = (DriverKind, &ChannelOptions)> {
+        self.library_options().into_iter()
     }
 
     /// The YAML field that records where this driver's credential is stored.
@@ -619,7 +604,7 @@ impl DriversConfig {
     /// Structured, non-secret driver settings, safe to show in the panel.
     pub fn public_options(&self, kind: DriverKind) -> Map<String, Value> {
         let Some((_, options)) = self
-            .sidecar_options()
+            .library_options()
             .into_iter()
             .find(|(driver, _)| *driver == kind)
         else {
@@ -653,7 +638,7 @@ impl DriversConfig {
         json
     }
 
-    fn sidecar_options(&self) -> [(DriverKind, &SidecarOptions); 5] {
+    fn library_options(&self) -> [(DriverKind, &ChannelOptions); 5] {
         [
             (DriverKind::Tailscale, &self.tailscale.process),
             (DriverKind::Netbird, &self.netbird.process),
@@ -690,13 +675,13 @@ pub struct DirectConfig {
     pub stun_servers: Vec<String>,
     pub relay_server: Option<String>,
     pub derp: Option<crate::derp::Route>,
-    pub derp_peers:Vec<crate::derp::Route>,
+    pub derp_peers: Vec<crate::derp::Route>,
     pub enabled: bool,
     pub listen: SocketAddr,
 }
 
 impl DirectConfig {
-    pub fn relays(&self)->impl Iterator<Item=&crate::derp::Route>{
+    pub fn relays(&self) -> impl Iterator<Item = &crate::derp::Route> {
         self.derp.iter().chain(self.derp_peers.iter())
     }
 }
@@ -706,7 +691,8 @@ impl Default for DirectConfig {
             stun: None,
             stun_servers: Vec::new(),
             relay_server: None,
-            derp: None,derp_peers:vec![],
+            derp: None,
+            derp_peers: vec![],
             enabled: true,
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_LISTEN_PORT),
         }
@@ -715,7 +701,7 @@ impl Default for DirectConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-pub struct SidecarOptions {
+pub struct ChannelOptions {
     pub enabled: bool,
     pub binary: Option<PathBuf>,
     pub sha256: Option<String>,
@@ -723,7 +709,7 @@ pub struct SidecarOptions {
     pub driver_config: Map<String, Value>,
 }
 
-impl Default for SidecarOptions {
+impl Default for ChannelOptions {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -739,7 +725,7 @@ impl Default for SidecarOptions {
 #[serde(default)]
 pub struct TailscaleConfig {
     #[serde(flatten)]
-    pub process: SidecarOptions,
+    pub process: ChannelOptions,
     pub auth_key_file: Option<PathBuf>,
 }
 
@@ -747,7 +733,7 @@ pub struct TailscaleConfig {
 #[serde(default)]
 pub struct NetbirdConfig {
     #[serde(flatten)]
-    pub process: SidecarOptions,
+    pub process: ChannelOptions,
     pub setup_key_file: Option<PathBuf>,
 }
 
@@ -755,7 +741,7 @@ pub struct NetbirdConfig {
 #[serde(default)]
 pub struct EasytierConfig {
     #[serde(flatten)]
-    pub process: SidecarOptions,
+    pub process: ChannelOptions,
     pub network_name: Option<String>,
     pub secret_file: Option<PathBuf>,
     pub ip: Option<Ipv4Addr>,
@@ -766,7 +752,7 @@ pub struct EasytierConfig {
 #[serde(default)]
 pub struct VntConfig {
     #[serde(flatten)]
-    pub process: SidecarOptions,
+    pub process: ChannelOptions,
     pub token_file: Option<PathBuf>,
     pub ip: Option<Ipv4Addr>,
 }
@@ -775,7 +761,7 @@ pub struct VntConfig {
 #[serde(default)]
 pub struct ZerotierConfig {
     #[serde(flatten)]
-    pub process: SidecarOptions,
+    pub process: ChannelOptions,
     pub network_id: Option<String>,
 }
 
@@ -922,13 +908,13 @@ mod tests {
         assert!(!cfg.drivers.netbird.process.enabled);
         assert!(cfg.drivers.zerotier.process.enabled);
         let cfg = BraidConfig::from_yaml(&yaml.replace(", enabled: false", "")).unwrap();
-        assert_eq!(cfg.drivers.sidecars().count(), 3);
+        assert_eq!(cfg.drivers.enabled_libraries().count(), 3);
         assert!(BraidConfig::from_yaml(&yaml.replace("8056c2e21c000001", "invalid")).is_err());
         assert_eq!(
             BraidConfig::from_yaml(OVERLAY)
                 .unwrap()
                 .drivers
-                .sidecars()
+                .enabled_libraries()
                 .count(),
             0
         );
@@ -1023,24 +1009,12 @@ mod tests {
     }
 
     #[test]
-    fn only_existing_sidecar_hash_pins_follow_a_release() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("braid.yaml");
-        let old = "1".repeat(64);
-        let new = "2".repeat(64);
-        let original = format!("{OVERLAY}drivers:\n  vnt: {{sha256: '{old}'}}\n");
-        fs::write(&path, &original).unwrap();
-        assert!(
-            !BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Easytier, &new)
-                .unwrap()
-        );
-        assert!(
-            BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Vnt, "../oops").is_err()
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-        assert!(BraidConfig::update_driver_sha256_if_pinned(&path, DriverKind::Vnt, &new).unwrap());
-        let config = BraidConfig::load(&path).unwrap();
-        assert_eq!(config.drivers.vnt.process.sha256, Some(new));
+    fn an_enabled_channel_cannot_pin_a_separate_executable() {
+        let pin = "1".repeat(64);
+        let yaml = format!("{OVERLAY}drivers:\n  vnt: {{enabled: true, sha256: '{pin}'}}\n");
+        assert!(BraidConfig::from_yaml(&yaml)
+            .and_then(|c| c.drivers.validate_embedded())
+            .is_err());
     }
 
     #[test]
@@ -1097,7 +1071,7 @@ mod tests {
             config.routing.prefer["nas"],
             [DriverKind::Direct, DriverKind::Tailscale]
         );
-        let (kind, process) = config.drivers.sidecars().next().unwrap();
+        let (kind, process) = config.drivers.enabled_libraries().next().unwrap();
         assert_eq!(kind, DriverKind::Tailscale);
         assert_eq!(process.listen_port, 9123);
         assert_eq!(
@@ -1184,10 +1158,10 @@ mod tests {
         )
         .unwrap();
 
-        // Disabled sidecars stay visible to the panel but are not started.
+        // Disabled channels stay visible to the panel but are not started.
         let config = BraidConfig::load(&path).unwrap();
-        assert_eq!(config.drivers.all_sidecars().count(), 5);
-        assert_eq!(config.drivers.sidecars().count(), 0);
+        assert_eq!(config.drivers.all_library_channels().count(), 5);
+        assert_eq!(config.drivers.enabled_libraries().count(), 0);
 
         BraidConfig::apply_driver_edit(
             &path,
@@ -1323,7 +1297,6 @@ mod tests {
         assert_eq!(lazy.panic_cooldown, Duration::from_secs(300));
         assert_eq!(lazy.rendezvous_interval, Duration::from_secs(1800));
         assert_eq!(lazy.rendezvous_window, Duration::from_secs(60));
-        assert!(lazy.sidecar_env(DriverKind::Netbird).is_empty());
         assert_eq!(
             lazy,
             BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{}}\n"))
@@ -1391,43 +1364,13 @@ mod tests {
     }
 
     #[test]
-    fn go_diet_is_independent_of_mode_and_applies_only_to_go_drivers() {
-        let config =
-            BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_mem_diet: true}}\n")).unwrap();
-        assert_eq!(config.lazy.mode, LazyMode::Off);
-        for driver in [DriverKind::Tailscale, DriverKind::Netbird] {
-            let env = config.lazy.sidecar_env(driver);
-            assert_eq!(env["GOGC"], "25");
-            assert_eq!(env["GOMEMLIMIT"], "32MiB");
-        }
-        for driver in [
-            DriverKind::Direct,
-            DriverKind::Easytier,
-            DriverKind::Vnt,
-            DriverKind::Zerotier,
-        ] {
-            assert!(config.lazy.sidecar_env(driver).is_empty());
-        }
-
+    fn ignored_memory_settings_preserve_channel_policy() {
         let config = BraidConfig::from_yaml(&format!(
             "{OVERLAY}lazy: {{go_mem_diet: true, go_gc: 37, go_mem_limit_mb: 48}}\n"
         ))
         .unwrap();
-        let env = config.lazy.sidecar_env(DriverKind::Netbird);
-        assert_eq!(env["GOGC"], "37");
-        assert_eq!(env["GOMEMLIMIT"], "48MiB");
-
-        let config = BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_gc: 42}}\n")).unwrap();
-        assert_eq!(
-            config.lazy.sidecar_env(DriverKind::Tailscale),
-            BTreeMap::from([("GOGC".into(), "42".into())])
-        );
-        let config =
-            BraidConfig::from_yaml(&format!("{OVERLAY}lazy: {{go_mem_limit_mb: 48}}\n")).unwrap();
-        assert_eq!(
-            config.lazy.sidecar_env(DriverKind::Tailscale),
-            BTreeMap::from([("GOMEMLIMIT".into(), "48MiB".into())])
-        );
+        assert_eq!(config.lazy.mode, LazyMode::Off);
+        assert_eq!(config.lazy.go_gc, Some(37));
     }
 }
 
@@ -1714,32 +1657,6 @@ impl BraidConfig {
         Ok(config)
     }
 
-    /// Follow a release swap on a driver whose binary was explicitly pinned.
-    pub fn update_driver_sha256_if_pinned(
-        path: &Path,
-        driver: DriverKind,
-        new_sha256: &str,
-    ) -> Result<bool> {
-        ensure!(driver != DriverKind::Direct, "direct has no sidecar binary");
-        ensure!(
-            new_sha256.len() == 64 && new_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "invalid sidecar SHA-256"
-        );
-        let _guard = config_edit_lock();
-        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let mut document: serde_yaml::Value = serde_yaml::from_str(&text)?;
-        let pin = &document["drivers"][driver.as_str()]["sha256"];
-        if pin.is_null() {
-            return Ok(false);
-        }
-        ensure!(pin.is_string(), "invalid sidecar SHA-256 pin");
-        document["drivers"][driver.as_str()]["sha256"] = new_sha256.into();
-        let rendered = serde_yaml::to_string(&document)?;
-        Self::from_yaml(&rendered)?;
-        rewrite(path, &rendered)?;
-        Ok(true)
-    }
-
     pub fn apply_exit_node_edit(path: &Path, edit: &ExitNodeEdit) -> Result<Self, EditError> {
         let _guard = config_edit_lock();
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -2016,8 +1933,11 @@ impl BraidConfig {
             {
                 direct.remove("derp");
             }
-            if let Some(list)=direct.get_mut("derp_peers").and_then(|v|v.as_sequence_mut()){
-                list.retain(|r|r.get("peer").and_then(|v|v.as_str())!=Some(name));
+            if let Some(list) = direct
+                .get_mut("derp_peers")
+                .and_then(|v| v.as_sequence_mut())
+            {
+                list.retain(|r| r.get("peer").and_then(|v| v.as_str()) != Some(name));
             }
         }
         if let Some(prefer) = root

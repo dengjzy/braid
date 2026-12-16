@@ -1,7 +1,7 @@
 use crate::udp4;
 use anyhow::{ensure, Result};
 use braid_proto::{
-    ipc::FLAG_RELAY_PATH,
+    channel::FLAG_RELAY_PATH,
     rpc::{PathKind, PeerEndpoint, PeersResult, StartParams},
 };
 use easytier::{
@@ -231,18 +231,6 @@ async fn start(config: TomlConfigLoader, local: SocketAddrV4) -> Result<Engine> 
         rx,
         local,
     })
-}
-
-#[cfg(feature = "sidecar")]
-pub async fn self_test() -> Result<&'static str> {
-    let config = TomlConfigLoader::default();
-    config.set_ipv4(Some("10.174.0.1/24".parse()?));
-    config.set_listeners(vec![]);
-    config.set_stun_servers(Some(vec![]));
-    config.set_stun_servers_v6(Some(vec![]));
-    let mut socket = start(config, "10.174.0.1:7733".parse()?).await?;
-    socket.shutdown().await?;
-    Ok("EasyTier 2.6.4 no-TUN instance initialized")
 }
 
 impl Engine {

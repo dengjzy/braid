@@ -1,7 +1,7 @@
 use anyhow::Result;
 use braid_native::{open, Bridge};
 use braid_proto::{
-    ipc::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK, IPC_TOKEN_LEN},
+    channel::{FLAG_RELAY_PATH, FLAG_TCP_FALLBACK},
     rpc::StartParams,
 };
 use serde_json::{json, Value};
@@ -15,9 +15,6 @@ fn params(config: Value) -> StartParams {
     StartParams {
         node_name: "local-test".into(),
         state_dir: String::new(),
-        // Deliberately invalid IPC fields. Embedded channels do not use them.
-        core_data_addr: "0.0.0.0:0".parse().unwrap(),
-        ipc_token_hex: String::new(),
         listen_port: 7733,
         driver_config: config.as_object().unwrap().clone(),
     }
@@ -36,7 +33,6 @@ async fn send_and_receive(from: &Bridge, to: &Bridge, payload: &[u8]) -> Result<
     assert_eq!(from.send_to(payload, endpoint(to), 0).await?, payload.len());
     let packet = timeout(LIMIT, to.recv()).await??;
     assert_eq!(packet.peer_addr, endpoint(from));
-    assert_eq!(packet.token, [0; IPC_TOKEN_LEN]);
     assert_eq!(packet.flags, 0);
     assert_eq!(packet.payload, payload);
     Ok(())
@@ -281,7 +277,10 @@ async fn invalid_controller_is_rejected_before_identity_creation() -> Result<()>
             .await
             .err()
             .expect("invalid controller");
-        assert!(err.to_string().contains("invalid ZeroTier configuration"), "unexpected error {err}");
+        assert!(
+            err.to_string().contains("invalid ZeroTier configuration"),
+            "unexpected error {err}"
+        );
         assert!(!state.exists());
     }
     Ok(())

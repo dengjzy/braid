@@ -10,7 +10,7 @@ use braid_core::tun::ChannelPacketDevice;
 use braid_core::update::{current_target, ComponentKind, ReleaseSpec, ReleaseStore};
 use braid_core::webui::WebUi;
 use http::request;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,25 +67,9 @@ async fn live_trust_scan_and_component_policy_over_http() {
     let initial = initial.json();
     assert_eq!(initial["target"], current_target());
     assert_eq!(initial["enabled"], true);
-    let embedded = cfg!(feature = "single-process");
-    assert_eq!(initial["embedded"], embedded);
-    assert_eq!(
-        initial["components"].as_array().unwrap().len(),
-        if embedded { 1 } else { 6 }
-    );
+    assert_eq!(initial["embedded"], true);
+    assert_eq!(initial["components"].as_array().unwrap().len(), 1);
     assert_eq!(initial["components"][0]["component"], "core");
-    let vnt = |value: &Value| {
-        value["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["component"] == "vnt")
-            .unwrap()
-            .clone()
-    };
-    if !embedded {
-        assert!(vnt(&initial)["available"].is_null());
-    }
     let method = request(addr, "GET", "/api/updates/config", None).await;
     assert_eq!(method.status, 405);
     assert_eq!(method.header("allow"), Some("POST"));
@@ -125,11 +109,7 @@ async fn live_trust_scan_and_component_policy_over_http() {
     assert_eq!(set.status, 200, "{}", set.body);
     let set = set.json();
     assert_eq!(set["restart_required"], false);
-    if embedded {
-        assert_eq!(set["updates"]["staged_releases"], json!([]));
-    } else {
-        assert_eq!(vnt(&set["updates"])["available"]["sha256"], release.sha256);
-    }
+    assert_eq!(set["updates"]["staged_releases"], json!([]));
     let cfg = request(addr, "GET", "/api/config", None).await.json();
     assert_eq!(cfg["restart_required"], false);
     assert_eq!(cfg["update"]["serve_port"], 18844);
@@ -139,12 +119,6 @@ async fn live_trust_scan_and_component_policy_over_http() {
     );
     let scan = request(addr, "POST", "/api/updates/scan", None).await;
     assert_eq!(scan.status, 200, "{}", scan.body);
-    if !embedded {
-        assert_eq!(
-            vnt(&scan.json()["updates"])["available"]["local_cached"],
-            true
-        );
-    }
 
     let apply = |sha: &str| json!({"component": "vnt", "sha256": sha});
     let malformed = request(addr, "POST", "/api/updates/apply", Some(&apply("../other"))).await;
@@ -164,32 +138,16 @@ async fn live_trust_scan_and_component_policy_over_http() {
         Some(&apply(&release.sha256)),
     )
     .await;
-    if embedded {
-        // Even a cached artifact with a valid trusted signature cannot be
-        // preflighted or installed separately from the linked executable.
-        assert_eq!(applied.status, 409, "{}", applied.body);
-        assert!(applied.json()["error"]
-            .as_str()
-            .unwrap()
-            .contains("built into Braid"));
-        assert!(!base.join("bin").exists());
-        assert!(!base.join("state/pending_core_upgrade.json").exists());
-        assert_eq!(engine.handle().components().await.unwrap().len(), 1);
-        drop(panel);
-        engine.shutdown().await.unwrap();
-        return;
-    }
-    assert_eq!(applied.status, 200, "{}", applied.body);
-    let applied = applied.json();
-    assert_eq!(applied["ok"], true);
-    assert_eq!(applied["component"], "vnt");
-    assert_eq!(applied["rank"], 14);
-    assert_eq!(applied["semver"], "1.0.2");
-    assert_eq!(applied["restart_triggered"], false);
-    assert_eq!(applied["restart_required"], false);
-    assert_eq!(fs::read(base.join("bin/braid-vnt")).unwrap(), bytes);
-    let updates = request(addr, "GET", "/api/updates", None).await.json();
-    assert_eq!(vnt(&updates)["installed"]["sha256"], release.sha256);
+    // Even a cached artifact with a valid trusted signature cannot be
+    // preflighted or installed separately from the linked executable.
+    assert_eq!(applied.status, 409, "{}", applied.body);
+    assert!(applied.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("built into Braid"));
+    assert!(!base.join("bin").exists());
+    assert!(!base.join("state/pending_core_upgrade.json").exists());
+    assert_eq!(engine.handle().components().await.unwrap().len(), 1);
     let revoked = request(
         addr,
         "POST",
@@ -198,7 +156,13 @@ async fn live_trust_scan_and_component_policy_over_http() {
     )
     .await;
     assert_eq!(revoked.status, 200);
-    assert!(vnt(&revoked.json()["updates"])["available"].is_null());
+    assert_eq!(
+        revoked.json()["updates"]["components"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     drop(panel);
     engine.shutdown().await.unwrap();
 }

@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 messages for the sidecar control socket.
+//! Local management responses and channel state.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
@@ -46,53 +46,6 @@ impl From<&str> for RpcId {
         Self::String(id.to_owned())
     }
 }
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Request {
-    jsonrpc: Version,
-    pub id: RpcId,
-    #[serde(flatten)]
-    pub method: RequestMethod,
-}
-
-impl Request {
-    pub fn new(id: impl Into<RpcId>, method: RequestMethod) -> Self {
-        Self {
-            jsonrpc: Version::V2,
-            id: id.into(),
-            method,
-        }
-    }
-
-    pub fn start(id: impl Into<RpcId>, params: StartParams) -> Self {
-        Self::new(id, RequestMethod::Start(params))
-    }
-
-    pub fn status(id: impl Into<RpcId>) -> Self {
-        Self::new(id, RequestMethod::Status(EmptyParams {}))
-    }
-
-    pub fn peers(id: impl Into<RpcId>) -> Self {
-        Self::new(id, RequestMethod::Peers(EmptyParams {}))
-    }
-
-    pub fn stop(id: impl Into<RpcId>) -> Self {
-        Self::new(id, RequestMethod::Stop(EmptyParams {}))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "method", content = "params", rename_all = "snake_case")]
-pub enum RequestMethod {
-    Start(StartParams),
-    Status(EmptyParams),
-    Peers(EmptyParams),
-    Stop(EmptyParams),
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmptyParams {}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Response<T = Value> {
@@ -143,60 +96,9 @@ pub struct Error {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct Notification {
-    jsonrpc: Version,
-    #[serde(
-        rename = "id",
-        default,
-        skip_serializing,
-        deserialize_with = "reject_notification_id"
-    )]
-    _id: (),
-    #[serde(flatten)]
-    pub method: NotificationMethod,
-}
-
-impl Notification {
-    pub fn event(params: EventNotification) -> Self {
-        Self {
-            jsonrpc: Version::V2,
-            _id: (),
-            method: NotificationMethod::Event(params),
-        }
-    }
-
-    pub fn log(params: LogNotification) -> Self {
-        Self {
-            jsonrpc: Version::V2,
-            _id: (),
-            method: NotificationMethod::Log(params),
-        }
-    }
-}
-
-fn reject_notification_id<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-    Err(serde::de::Error::custom("notifications must omit id"))
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(
-    tag = "method",
-    content = "params",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum NotificationMethod {
-    Event(EventNotification),
-    Log(LogNotification),
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StartParams {
     pub node_name: String,
     pub state_dir: String,
-    pub core_data_addr: SocketAddr,
-    #[serde(with = "ipc_token_hex")]
-    pub ipc_token_hex: String,
     pub listen_port: u16,
     pub driver_config: Map<String, Value>,
 }
@@ -252,35 +154,6 @@ pub enum PathKind {
     Direct,
     Relay,
     Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct StopResult {
-    pub ok: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct EventNotification {
-    pub kind: EventKind,
-    pub message: String,
-    pub peers: Vec<PeerEndpoint>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    Ready,
-    Online,
-    Offline,
-    PeerChanged,
-    PathChanged,
-    Error,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct LogNotification {
-    pub level: String,
-    pub message: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -341,84 +214,17 @@ impl Write for LineBuffer {
     }
 }
 
-mod ipc_token_hex {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(token: &str, serializer: S) -> Result<S::Ok, S::Error> {
-        validate(token).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(token)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<String, D::Error> {
-        let token = String::deserialize(deserializer)?;
-        validate(&token).map_err(serde::de::Error::custom)?;
-        Ok(token)
-    }
-
-    fn validate(token: &str) -> Result<(), &'static str> {
-        if token.len() == 32
-            && token
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            Ok(())
-        } else {
-            Err("ipc_token_hex must be 32 lowercase hexadecimal characters")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn start_request_matches_control_protocol() {
-        let expected = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "start",
-            "params": {
-                "node_name": "laptop",
-                "state_dir": "/var/lib/braid/state/tailscale",
-                "core_data_addr": "127.0.0.1:54321",
-                "ipc_token_hex": "00112233445566778899aabbccddeeff",
-                "listen_port": 7733,
-                "driver_config": { "mock_loopback": true }
-            }
-        });
-        let params = serde_json::from_value(expected["params"].clone()).unwrap();
-        let request = Request::start(1, params);
-        let line = encode_ndjson(&request).unwrap();
-        assert_eq!(decode_ndjson::<Value>(&line).unwrap(), expected);
-        assert_eq!(decode_ndjson::<Request>(&line).unwrap(), request);
-
-        let mut invalid_token = expected;
-        invalid_token["params"]["ipc_token_hex"] = json!("00112233445566778899AABBCCDDEEFF");
-        assert!(serde_json::from_value::<Request>(invalid_token).is_err());
-    }
-
-    #[test]
-    fn parameterless_requests_emit_empty_objects() {
-        for (name, request) in [
-            ("status", Request::status("status-id")),
-            ("peers", Request::peers("status-id")),
-            ("stop", Request::stop("status-id")),
-        ] {
-            assert_eq!(
-                serde_json::to_value(&request).unwrap(),
-                json!({ "jsonrpc": "2.0", "id": "status-id", "method": name, "params": {} })
-            );
-            let line = encode_ndjson(&request).unwrap();
-            assert_eq!(decode_ndjson::<Request>(&line).unwrap(), request);
-        }
-    }
-
-    #[test]
     fn response_carries_either_result_or_error() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct StopResult {
+            ok: bool,
+        }
         let success = Response::success(7, StopResult { ok: true });
         assert_eq!(
             serde_json::to_value(&success).unwrap(),
@@ -455,46 +261,11 @@ mod tests {
     }
 
     #[test]
-    fn requests_and_responses_require_ids() {
-        assert!(serde_json::from_value::<Request>(json!({
-            "jsonrpc": "2.0", "method": "status", "params": {}
-        }))
-        .is_err());
+    fn responses_require_ids() {
         assert!(serde_json::from_value::<Response>(json!({
             "jsonrpc": "2.0", "result": null
         }))
         .is_err());
-    }
-
-    #[test]
-    fn notifications_have_no_id() {
-        let notification = Notification::event(EventNotification {
-            kind: EventKind::PathChanged,
-            message: "using relay".into(),
-            peers: vec![],
-        });
-        let mut value = serde_json::to_value(&notification).unwrap();
-        assert_eq!(
-            value,
-            json!({ "jsonrpc": "2.0", "method": "event", "params": {
-                "kind": "path_changed", "message": "using relay", "peers": []
-            } })
-        );
-        assert_eq!(
-            serde_json::from_value::<Notification>(value.clone()).unwrap(),
-            notification
-        );
-        value["id"] = Value::Null;
-        assert!(serde_json::from_value::<Notification>(value.clone()).is_err());
-        value["id"] = json!(1);
-        assert!(serde_json::from_value::<Notification>(value).is_err());
-
-        let log = Notification::log(LogNotification {
-            level: "info".into(),
-            message: "first line\nsecond line".into(),
-        });
-        let line = encode_ndjson(&log).unwrap();
-        assert_eq!(decode_ndjson::<Notification>(&line).unwrap(), log);
     }
 
     #[test]
@@ -522,8 +293,8 @@ mod tests {
             decode_ndjson::<Value>(b"{}\n{}\n"),
             Err(NdjsonError::MultipleLines)
         ));
-        assert!(decode_ndjson::<Request>(
-            b"{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"status\",\"params\":{}}\n"
+        assert!(decode_ndjson::<Response>(
+            b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}\n"
         )
         .is_err());
     }
