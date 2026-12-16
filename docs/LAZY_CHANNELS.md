@@ -45,3 +45,22 @@ lazy:
 使用同一份完整版、相同的系统隧道、面板和对端列表。对照组只启用 Direct，之后每轮只增加一个通道，重启进程。不可并发运行相同身份的两个实例。分别在第 8、12、16 秒记录状态和内存，另观察稳定运行、唤醒和回落。通过 `braid components --json` 检查实际状态，通过 `braid ping` 和应用访问确认回包。启动失败和成功联网的样本分开记录。
 
 Linux 查看 `/proc/<PID>/smaps_rollup` 中的 Rss、Pss、Pss_File 和 Anonymous。macOS 用 `ps -p <PID> -o rss` 和 `top -l 1 -pid <PID> -stats pid,mem,cmprs`。RSS 包含驻留的代码和文件映射。Anonymous 与 macOS MEM 口径不同，均不能代替 RSS。
+
+## Dell 与 Mac 实测记录
+
+Dell 的同一份 Linux x64 完整版，系统隧道开启，默认常驻策略。每种组合启动独立进程，以下取第 16 秒的单次采样，单位 KiB。对照组与其他行的差值包含运行时、分配器及网络活动，不能直接相加。
+
+| 启用组合 | RSS | Anonymous | 相对 Direct 的 Anonymous 增量 |
+| --- | ---: | ---: | ---: |
+| Direct | 23536 | 3388 | 0 |
+| Direct + VNT | 24528 | 4280 | 892 |
+| Direct + NetBird | 28932 | 4872 | 1484 |
+| Direct + EasyTier | 32988 | 6700 | 3312 |
+| Direct + Tailscale | 35376 | 6764 | 3376 |
+| Direct + ZeroTier（仍在启动） | 26304 | 5584 | 2196 |
+
+VNT 使用临时测试服务。ZeroTier 未完成注册，不能推断其正常联网占用。日常配置启用了除 VNT 之外的五条通道，修改前 Dell 已运行约 8 分钟，Anonymous 为 18312 KiB，RSS 为 51264 KiB。Mac 的 top MEM 约为 20M。
+
+应用上面的配置、复用常驻通道并在休眠后请求分配器释放空闲页。Dell 正常启动 33 秒时 Anonymous 为 6288 KiB，RSS 为 32108 KiB。一次多通道唤醒及 Tailscale 复测后 Anonymous 为 9560 KiB，RSS 为 42332 KiB。Mac 的 top MEM 从 10M 升至 15M，再回落到 11M，休眠后 RSS 为 31792 KiB。两端都没有达到 RSS 低于 10 MiB 的目标。
+
+双向系统 ping、SSH、Direct 与 EasyTier 回包通过。手动唤醒 Tailscale 的两次成功测试分别在约 18 秒和 6 秒观察到首次回包，另一次 8 秒内没有回包。此时综合路径仍可用。测试没有测量全部常驻路径同时中断后的业务恢复时间，也不代表长期运行峰值。
