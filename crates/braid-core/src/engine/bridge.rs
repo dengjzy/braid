@@ -86,48 +86,97 @@ impl EngineActor {
 }
 
 impl EngineActor {
-    pub(super) fn start_derp(&mut self,route:crate::derp::Route)->Result<()>{
-        let link=crate::derp::Link::new(&route,&self.identity)?;
-        let origin=crate::derp::validate_origin(&route.server)?.0.to_string();
-        let addr=SocketAddr::from((Ipv4Addr::from(0x7f010001u32+self.mailboxes.len() as u32),0));
-        ensure!(self.mailboxes.len()<128 && !self.mailboxes.contains_key(&route.peer),"invalid or duplicate relay");
-        ensure!(self.attach_peer_endpoint(&route.peer,DriverKind::Direct,addr,Instant::now()),"missing relay peer");
-        self.router.set_link_path(&route.peer,&Path::new(DriverKind::Direct,addr).id(),true,true,Instant::now());
-        let remote=link.remote.clone();
-        let input=self.input_tx.clone();
-        let pool=self.pools.entry(origin).or_insert_with(|| Pool::open(link,input));
-        pool.members.send_modify(|v|v.push((remote.clone(),addr)));
-        self.mailboxes.insert(route.peer,addr);
-        self.destinations.insert(addr,(pool.tx.clone(),remote));
+    pub(super) fn start_derp(&mut self, route: crate::derp::Route) -> Result<()> {
+        let link = crate::derp::Link::new(&route, &self.identity)?;
+        let origin = crate::derp::validate_origin(&route.server)?.0.to_string();
+        let addr = SocketAddr::from((
+            Ipv4Addr::from(0x7f010001u32 + self.mailboxes.len() as u32),
+            0,
+        ));
+        ensure!(
+            self.mailboxes.len() < 128 && !self.mailboxes.contains_key(&route.peer),
+            "invalid or duplicate relay"
+        );
+        ensure!(
+            self.attach_peer_endpoint(&route.peer, DriverKind::Direct, addr, Instant::now()),
+            "missing relay peer"
+        );
+        self.router.set_link_path(
+            &route.peer,
+            &Path::new(DriverKind::Direct, addr).id(),
+            true,
+            true,
+            Instant::now(),
+        );
+        let remote = link.remote.clone();
+        let input = self.input_tx.clone();
+        let pool = self
+            .pools
+            .entry(origin)
+            .or_insert_with(|| Pool::open(link, input));
+        pool.members.send_modify(|v| v.push((remote.clone(), addr)));
+        self.mailboxes.insert(route.peer, addr);
+        self.destinations.insert(addr, (pool.tx.clone(), remote));
         Ok(())
     }
 }
-type Key=ts_keys::NodePublicKey;
-pub(super) type Destination=(mpsc::Sender<(Key,Vec<u8>)>,Key);
-pub(super) struct Pool{
-    tx:mpsc::Sender<(Key,Vec<u8>)>,
-    members:tokio::sync::watch::Sender<Vec<(Key,SocketAddr)>>,
-    pub(super) refresh:tokio::sync::watch::Sender<()>,
-    task:JoinHandle<()>,
+type Key = ts_keys::NodePublicKey;
+pub(super) type Destination = (mpsc::Sender<(Key, Vec<u8>)>, Key);
+pub(super) struct Pool {
+    tx: mpsc::Sender<(Key, Vec<u8>)>,
+    members: tokio::sync::watch::Sender<Vec<(Key, SocketAddr)>>,
+    pub(super) refresh: tokio::sync::watch::Sender<()>,
+    task: JoinHandle<()>,
 }
-impl Drop for Pool{fn drop(&mut self){self.task.abort()}}
-impl Pool{
-    fn open(link:crate::derp::Link,input:mpsc::Sender<Input>)->Self{
-        let (tx,mut rx)=mpsc::channel(256);
-        let (members,table)=tokio::sync::watch::channel(Vec::new());
-        let (refresh,mut signal)=tokio::sync::watch::channel(());
-        let task=tokio::spawn(async move{
-            loop{
-                tokio::select!{
-                    _=signal.changed()=>{},
-                    result=link.session(&mut rx,&table,&input)=>{
-                        if let Err(error)=result{tracing::warn!(%error,"DERP session ended");}
-                        tokio::select!{_=signal.changed()=>{},_=tokio::time::sleep(Duration::from_secs(3))=>{}}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+impl Pool {
+    fn open(link: crate::derp::Link, input: mpsc::Sender<Input>) -> Self {
+        let (tx, mut rx) = mpsc::channel(256);
+        let (members, table) = tokio::sync::watch::channel(Vec::new());
+        let (refresh, mut signal) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(async move {
+            let dial = || tokio::time::timeout(Duration::from_secs(15), link.connect());
+            let mut ready = None;
+            loop {
+                let client = match ready.take() {
+                    Some(c) => c,
+                    None => match dial().await {
+                        Ok(Ok(c)) => c,
+                        _ => {
+                            tokio::select! {_=signal.changed()=>{},_=tokio::time::sleep(Duration::from_secs(3))=>{}}
+                            continue;
+                        }
+                    },
+                };
+                let session = link.session(client, &mut rx, &table, &input);
+                tokio::pin!(session);
+                loop {
+                    tokio::select! {
+                        result=&mut session=>{
+                            if let Err(error)=result{tracing::warn!(%error,"DERP session ended");}
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            break;
+                        }
+                        _=signal.changed()=>{
+                            // Keep forwarding while the replacement handshake is in flight.
+                            tokio::select!{
+                                _=&mut session=>break,
+                                result=dial()=>if let Ok(Ok(next))=result{ready=Some(next);break}
+                            }
+                        }
                     }
                 }
-                while rx.try_recv().is_ok(){}
             }
         });
-        Self{tx,members,refresh,task}
+        Self {
+            tx,
+            members,
+            refresh,
+            task,
+        }
     }
 }

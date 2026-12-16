@@ -79,21 +79,26 @@ impl Link {
     }
     pub(crate) async fn session(
         &self,
-        out: &mut mpsc::Receiver<(NodePublicKey,Vec<u8>)>,
-        members:&tokio::sync::watch::Receiver<Vec<(NodePublicKey,std::net::SocketAddr)>>,
+        client: DefaultClient,
+        out: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+        members: &tokio::sync::watch::Receiver<Vec<(NodePublicKey, std::net::SocketAddr)>>,
         incoming: &mpsc::Sender<crate::engine::Input>,
     ) -> Result<()> {
         use tokio::time::{timeout, Duration};
-        let client = timeout(Duration::from_secs(15), self.connect()).await??;
+
         tracing::info!("Rust DERP handshake completed");
         let read = async {
             while !incoming.is_closed() {
                 let (from, b) = timeout(Duration::from_secs(90), client.recv_one()).await??;
-                let source=members.borrow().iter().find(|(key,_)|key==&from).map(|(_,addr)|*addr);
-                let Some(source)=source else{continue};
+                let source = members
+                    .borrow()
+                    .iter()
+                    .find(|(key, _)| key == &from)
+                    .map(|(_, addr)| *addr);
+                let Some(source) = source else { continue };
                 if !b.is_empty() && b.len() <= 8192 {
                     incoming
-                        .send(crate::engine::Input::Derp(source,b.as_ref().to_vec()))
+                        .send(crate::engine::Input::Derp(source, b.as_ref().to_vec()))
                         .await
                         .context("engine stopped")?;
                 }
@@ -101,12 +106,8 @@ impl Link {
             Ok::<(), anyhow::Error>(())
         };
         let write = async {
-            while let Some((target,b)) = out.recv().await {
-                timeout(
-                    Duration::from_secs(10),
-                    client.send_one(target, &b),
-                )
-                .await??;
+            while let Some((target, b)) = out.recv().await {
+                timeout(Duration::from_secs(10), client.send_one(target, &b)).await??;
             }
             Ok::<(), anyhow::Error>(())
         };
