@@ -1706,6 +1706,11 @@ impl EngineActor {
                 {
                     self.path_flags(&name, &link, path, flags, now);
                     self.router.mark_established(&name, &link, now);
+                    if self.mailboxes.contains_key(&name) {
+                        if let Some(lan) = self.lan.as_mut() {
+                            lan.refresh();
+                        }
+                    }
                     self.update_proxy_target();
                     self.peer_synced_gen.remove(&name);
                     self.send_control_on(&name, path, &ControlMessage::SyncReq)
