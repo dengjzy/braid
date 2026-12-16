@@ -5,87 +5,251 @@ import android.content.Intent;
 import android.net.*;
 import android.os.ParcelFileDescriptor;
 import java.io.*;
-import java.util.Arrays;
+import java.util.*;
 import java.util.concurrent.*;
 
 public final class Tunnel extends VpnService {
     static volatile String issue;
+    static final long REFRESH_DELAY_MS=650;
+    static final long RETRY_DELAY_MS=2000;
+    final Object state=new Object();
     volatile boolean active;
+    volatile long generation;
     ParcelFileDescriptor vpn;
     Thread input,output;
     ConnectivityManager cm;
-    final ScheduledExecutorService changes=Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService changes;
     ScheduledFuture<?> pending;
-    Network last;
+    Network last,callbackNetwork;
+    String lastKey;
+    boolean refreshIssue;
     final ConnectivityManager.NetworkCallback callback=new ConnectivityManager.NetworkCallback(){
-        public void onAvailable(Network n){scheduleRefresh();}
-        public void onLost(Network n){scheduleRefresh();}
-        public void onCapabilitiesChanged(Network n,NetworkCapabilities caps){scheduleRefresh();}
+        @Override public void onAvailable(Network n){
+            synchronized(state){if(active && usableLocked(n))callbackNetwork=n;}
+            scheduleRefresh();
+        }
+        @Override public void onLosing(Network n,int maxMsToLive){scheduleRefresh();}
+        @Override public void onLost(Network n){
+            synchronized(state){if(n.equals(callbackNetwork))callbackNetwork=null;}
+            scheduleRefresh();
+        }
+        @Override public void onCapabilitiesChanged(Network n,NetworkCapabilities caps){
+            synchronized(state){
+                if(active && usableCaps(caps))callbackNetwork=n;
+                else if(n.equals(callbackNetwork))callbackNetwork=null;
+            }
+            scheduleRefresh();
+        }
+        @Override public void onLinkPropertiesChanged(Network n,LinkProperties lp){scheduleRefresh();}
+        @Override public void onUnavailable(){
+            synchronized(state){callbackNetwork=null;}
+            scheduleRefresh();
+        }
     };
-    synchronized void scheduleRefresh(){
-        if(!active)return;
-        if(pending!=null)pending.cancel(false);
-        pending=changes.schedule(this::refreshRoute,650,TimeUnit.MILLISECONDS);
+    static boolean usableCaps(NetworkCapabilities caps){
+        return caps!=null
+            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
     }
-    synchronized void refreshRoute(){
-        if(!active)return;
+    boolean usableLocked(Network n){
+        if(n==null || cm==null)return false;
+        return usableCaps(cm.getNetworkCapabilities(n));
+    }
+    Network selectNetworkLocked(){
+        if(cm==null)return null;
         Network n=cm.getActiveNetwork();
-        if(n==null || n.equals(last))return;
-        NetworkCapabilities caps=cm.getNetworkCapabilities(n);
-        if(caps==null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))return;
-        last=n;
-        setUnderlyingNetworks(new Network[]{n});
-        String result=Core.call(this,"networkChanged");
-        if(result.startsWith("!"))issue="切换网络失败，请重试";
+        if(usableLocked(n))return n;
+        if(usableLocked(callbackNetwork))return callbackNetwork;
+        return null;
     }
+    static void appendSorted(StringBuilder b,Collection<?> items){
+        b.append('|');
+        if(items==null)return;
+        List<String> values=new ArrayList<>();
+        for(Object item:items)values.add(String.valueOf(item));
+        Collections.sort(values);
+        b.append(values);
+    }
+    String networkKeyLocked(Network n){
+        StringBuilder b=new StringBuilder();
+        b.append(n.toString());
+        NetworkCapabilities caps=cm.getNetworkCapabilities(n);
+        if(caps!=null){
+            int[] types=caps.getTransportTypes();
+            int[] sorted=types==null?new int[0]:types.clone();
+            Arrays.sort(sorted);
+            b.append("|t=").append(Arrays.toString(sorted));
+            b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)?'I':'-');
+            b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)?'V':'-');
+            b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)?'N':'-');
+        }
+        LinkProperties lp=cm.getLinkProperties(n);
+        if(lp!=null){
+            b.append("|i=").append(lp.getInterfaceName());
+            b.append("|m=").append(lp.getMtu());
+            appendSorted(b,lp.getLinkAddresses());
+            appendSorted(b,lp.getRoutes());
+            appendSorted(b,lp.getDnsServers());
+            b.append("|d=").append(lp.getDomains());
+        }
+        return b.toString();
+    }
+    void scheduleRefresh(){scheduleRefresh(REFRESH_DELAY_MS);}
+    void scheduleRefresh(long delayMs){
+        synchronized(state){
+            if(!active || changes==null)return;
+            if(pending!=null && !pending.isDone())return;
+            try{
+                pending=changes.schedule(this::refreshRoute,delayMs,TimeUnit.MILLISECONDS);
+            }catch(RejectedExecutionException ignored){pending=null;}
+        }
+    }
+    void refreshRoute(){
+        synchronized(state){
+            pending=null;
+            if(!active || cm==null)return;
+            Network n=selectNetworkLocked();
+            if(n==null){
+                boolean had=last!=null || lastKey!=null;
+                last=null;lastKey=null;
+                if(had)try{setUnderlyingNetworks(null);}catch(RuntimeException ignored){}
+                return;
+            }
+            String key=networkKeyLocked(n);
+            boolean changed=!n.equals(last) || !key.equals(lastKey);
+            if(!changed && !refreshIssue)return;
+            Network previousLast=last;
+            String previousKey=lastKey;
+            if(changed){
+                last=n;lastKey=key;
+                try{
+                    setUnderlyingNetworks(new Network[]{n});
+                }catch(RuntimeException e){
+                    last=previousLast;lastKey=previousKey;
+                    refreshIssue=true;
+                    issue="切换网络失败，请重试";
+                    scheduleRefresh(RETRY_DELAY_MS);
+                    return;
+                }
+            }
+            String result=Core.call(this,"networkChanged");
+            if(result.startsWith("!")){
+                refreshIssue=true;
+                issue="切换网络失败，请重试";
+                scheduleRefresh(RETRY_DELAY_MS);
+            }else if(refreshIssue){
+                refreshIssue=false;
+                if("切换网络失败，请重试".equals(issue))issue=null;
+            }
+        }
+    }
+    boolean current(long gen){return active && generation==gen;}
+    void seedNetworkLocked(){
+        Network n=selectNetworkLocked();
+        if(n==null)return;
+        last=n;
+        lastKey=networkKeyLocked(n);
+        try{setUnderlyingNetworks(new Network[]{n});}catch(RuntimeException ignored){}
+    }
+    @Override
     public int onStartCommand(Intent intent,int flags,int id){
         if(intent!=null && "disconnect".equals(intent.getAction())){
             shutdown();stopSelf();return START_NOT_STICKY;
         }
-        if(active)return START_NOT_STICKY;
-        getSystemService(NotificationManager.class).createNotificationChannel(
-            new NotificationChannel("vpn","Braid",NotificationManager.IMPORTANCE_LOW));
-        startForeground(7,new Notification.Builder(this,"vpn").setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("Braid").setContentText("虚拟网络运行中").build());
+        synchronized(state){if(active)return START_STICKY;}
+        boolean started=false;
         try{
+            getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("vpn","Braid",NotificationManager.IMPORTANCE_LOW));
+            startForeground(7,new Notification.Builder(this,"vpn").setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentTitle("Braid").setContentText("虚拟网络运行中").build());
             String[] i=Core.call(this,"info").split("[|]");
+            if(i.length<4)throw new IOException("配置无效");
             vpn=new Builder().setSession("Braid").addAddress(i[0],Integer.parseInt(i[2]))
                 .addRoute(i[1],Integer.parseInt(i[2])).setMtu(Integer.parseInt(i[3]))
                 .addDisallowedApplication(getPackageName()).setBlocking(true).establish();
             if(vpn==null)throw new IOException("未获得 VPN 权限");
             String start=Core.call(this,"start");
             if(!start.equals("started"))throw new IOException(start);
-            active=true;
+            ConnectivityManager manager=getSystemService(ConnectivityManager.class);
+            if(manager==null)throw new IOException("网络服务不可用");
+            ScheduledExecutorService executor=Executors.newSingleThreadScheduledExecutor(r->{
+                Thread t=new Thread(r,"braid-network");t.setDaemon(true);return t;
+            });
+            final long gen;
+            synchronized(state){
+                generation++;
+                gen=generation;
+                cm=manager;
+                changes=executor;
+                pending=null;
+                last=null;lastKey=null;callbackNetwork=null;
+                refreshIssue=false;
+                active=true;
+            }
             issue=null;
-            cm=getSystemService(ConnectivityManager.class);
-            last=cm.getActiveNetwork();
-            cm.registerNetworkCallback(new NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),callback);
-            FileInputStream in=new FileInputStream(vpn.getFileDescriptor());
-            FileOutputStream out=new FileOutputStream(vpn.getFileDescriptor());
+            try{
+                manager.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),callback);
+            }catch(RuntimeException e){
+                issue="监听网络变化失败";
+            }
+            synchronized(state){if(current(gen))seedNetworkLocked();}
+            ParcelFileDescriptor fd=vpn;
+            FileInputStream in=new FileInputStream(fd.getFileDescriptor());
+            FileOutputStream out=new FileOutputStream(fd.getFileDescriptor());
             input=new Thread(()->{
                 byte[] buf=new byte[1600];
-                try{while(active){int n=in.read(buf);if(n<0)break;if(n>0)Core.send(Arrays.copyOf(buf,n));}}
-                catch(IOException e){if(active)issue="读取虚拟网卡失败";}
-                if(active)stopSelf();
-            });
+                try{
+                    while(current(gen)){
+                        int n=in.read(buf);
+                        if(n<0)break;
+                        if(n>0 && current(gen))Core.send(Arrays.copyOf(buf,n));
+                    }
+                }catch(IOException e){
+                    if(current(gen))issue="读取虚拟网卡失败";
+                }
+                if(current(gen))stopSelf();
+            },"braid-input");
             output=new Thread(()->{
-                try{while(active){byte[] p=Core.read();if(active && p!=null)out.write(p);}}
-                catch(IOException e){if(active){issue="写入虚拟网卡失败";stopSelf();}}
-            });
+                try{
+                    while(current(gen)){
+                        byte[] p=Core.read();
+                        if(current(gen) && p!=null)out.write(p);
+                    }
+                }catch(IOException e){
+                    if(current(gen)){issue="写入虚拟网卡失败";stopSelf();}
+                }
+            },"braid-output");
             input.start();output.start();
-        }catch(Exception e){issue="连接失败 · "+e.getMessage();stopSelf();}
-        return START_NOT_STICKY;
+            started=true;
+        }catch(Exception e){
+            issue="连接失败 · "+e.getMessage();
+            shutdown();
+            stopSelf();
+        }
+        return started?START_STICKY:START_NOT_STICKY;
     }
-    public void onRevoke(){shutdown();stopSelf();}
-    public void onDestroy(){shutdown();super.onDestroy();}
-    private synchronized void shutdown(){
-        active=false;
-        if(cm!=null){try{cm.unregisterNetworkCallback(callback);}catch(IllegalArgumentException ignored){}cm=null;}
-        changes.shutdownNow();
-        if(vpn!=null)try{vpn.close();}catch(IOException ignored){}
-        vpn=null;
+    @Override public void onRevoke(){shutdown();stopSelf();}
+    @Override public void onDestroy(){shutdown();super.onDestroy();}
+    private void shutdown(){
+        ConnectivityManager manager;
+        ScheduledExecutorService executor;
+        ParcelFileDescriptor descriptor;
+        synchronized(state){
+            active=false;
+            generation++;
+            pending=null;
+            last=null;lastKey=null;callbackNetwork=null;
+            refreshIssue=false;
+            manager=cm;cm=null;
+            executor=changes;changes=null;
+            descriptor=vpn;vpn=null;
+        }
+        if(manager!=null)try{manager.unregisterNetworkCallback(callback);}catch(RuntimeException ignored){}
+        if(executor!=null)executor.shutdownNow();
+        if(descriptor!=null)try{descriptor.close();}catch(IOException ignored){}
         Core.call(this,"stop");
         stopForeground(STOP_FOREGROUND_REMOVE);
     }
