@@ -893,7 +893,22 @@ mod tests {
         let before = std::fs::read(&a).unwrap();
         assert!(profile::accept_remote(&a, &card, &remote).is_err());
         assert_eq!(before, std::fs::read(&a).unwrap());
+        let saved = cfg.drivers.direct.stun_servers;
+        remote.stun = vec!["other.example.org:3478".into()];
         let second = profile::accept_remote(&a, &profile::card(&c).unwrap(), &remote).unwrap();
+        assert_eq!(BraidConfig::load(&a).unwrap().drivers.direct.stun_servers, saved);
+
+        BraidConfig::apply_driver_edit(
+            &b,
+            &crate::config::DriverEdit {
+                stun_enabled: Some(false),
+                ..Default::default()
+            },
+        ).unwrap();
+        profile::accept_remote(&b, &profile::card(&c).unwrap(), &remote).unwrap();
+        let disabled = BraidConfig::load(&b).unwrap().drivers.direct;
+        assert!(!disabled.uses_stun());
+        assert!(disabled.stun_servers.is_empty());
         assert_eq!(
             BraidConfig::load(&a)
                 .unwrap()
