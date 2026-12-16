@@ -53,7 +53,7 @@ public final class Scan extends Activity implements SurfaceHolder.Callback {
                 }catch(ReaderException ignored){}
             });
             camera.startPreview();
-            Toast.makeText(this,"对准电脑上「手机配对」的二维码",Toast.LENGTH_LONG).show();
+            Toast.makeText(this,"对准电脑上「扫码配对」的二维码",Toast.LENGTH_LONG).show();
         }catch(Exception e){fallback();}
     }
     void close(){if(camera!=null){camera.setPreviewCallback(null);camera.release();camera=null;}}

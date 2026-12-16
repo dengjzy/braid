@@ -2,6 +2,7 @@
 
 ## 0.1.0-r27.1 · Development preview
 
+- Align the Android and desktop help text with the unified pairing entry. Final web build and 102 UI tests passed. Repacked both Android ABIs.
 - Add an isolated Android FFI pairing probe for real-device testing without VPN installation or access to the existing application profile.
 - Use the same invite for desktop and mobile. Desktop validates, displays comparison digits and joins without a second ticket. Retain manual ticket import. Offline Dell process pair returned 3/3 probes each direction. 102 web tests passed.
 - Fix braid5 QR rendering found by emulator testing. Added format coverage. Web suite passed (102), Android emulator joined via a saved QR and established both Direct and relay.

@@ -129,7 +129,7 @@ public final class Home extends Activity {
             text(hero,"●  "+(running?"虚拟网络已启动":"本机  ·  "+ip),14,0xffb1e9de,true);
             gap(hero,15);
             text(hero,count>0?"已连接":names.isEmpty()?"连接第一台设备":running?"等待设备上线":"网络已断开",25,white,true);
-            gap(hero,6);text(hero,names.isEmpty()?"打开电脑上的「手机配对」，扫描一次性二维码":count+" / "+names.size()+" 台设备可达",14,0xffdef7f1,false);
+            gap(hero,6);text(hero,names.isEmpty()?"打开电脑上的「扫码配对」，扫描一次性二维码":count+" / "+names.size()+" 台设备可达",14,0xffdef7f1,false);
             gap(hero,21);
             if(names.isEmpty()&&!running)button(hero,"扫码加入",0xff07594e,white,v->startActivityForResult(new Intent(this,Scan.class),42));
             else button(hero,running?"断开连接":"连接网络",0xff07594e,white,v->toggle());
