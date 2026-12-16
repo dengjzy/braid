@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ask glibc and macOS to reclaim idle allocator pages after channel shutdown, outside the routing task.
 - Document a two-device resident-channel profile, its failover tradeoff and memory measurement procedure.
 - Reuse an always-on channel on cold start when no peer preference or measured path takes precedence.
 - Separate device identity checks from provider registration and per-path reachability during upgrades.

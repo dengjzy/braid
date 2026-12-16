@@ -850,6 +850,29 @@ struct EngineActor {
     next_sync_check: Instant,
 }
 
+// Run allocator scans off the routing thread, once per batch of completed stops.
+fn release_idle_pages() {
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    tokio::task::spawn_blocking(|| {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            // SAFETY: glibc accepts zero padding and synchronizes its arenas.
+            unsafe { malloc_trim(0) };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: Darwin defines null as all zones and zero as no byte limit.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+        }
+    });
+}
+
 impl EngineActor {
     fn configure_peers(&mut self) {
         let initial: Vec<(String, PeerConfig)> = self
@@ -1084,8 +1107,10 @@ impl EngineActor {
 
     async fn maintain_channels(&mut self, now: Instant) {
         let mut changed = Vec::new();
+        let mut released = false;
         for (&driver, channel) in &mut self.channels {
             let mut refresh = channel.reap(now).await;
+            released |= refresh && !channel.desired && channel.state == DriverLifecycle::Sleeping;
             if !channel.desired && !channel.sleeping() {
                 channel.stop(now);
                 refresh = true;
@@ -1099,6 +1124,9 @@ impl EngineActor {
             if refresh {
                 changed.push(driver);
             }
+        }
+        if released {
+            release_idle_pages();
         }
         for driver in changed {
             self.mark_channel(driver, now);
