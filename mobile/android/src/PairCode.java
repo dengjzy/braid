@@ -52,7 +52,7 @@ final class PairCode {
             String value = read(host.getContentResolver(),uri);
             host.runOnUiThread(() -> {
                 if (host.isFinishing() || host.isDestroyed()) return;
-                if (value != null && (value.startsWith("braid3:") || value.startsWith("braid4:")) && value.length() < 4096)
+                if (value != null && (value.startsWith("braid3:") || (value.startsWith("braid4:")||value.startsWith("braid5:"))) && value.length() < 4096)
                     onCard.accept(value);
                 else Toast.makeText(host,"未识别到 Braid 设备码，请选择清晰的设备码图片",Toast.LENGTH_LONG).show();
             });

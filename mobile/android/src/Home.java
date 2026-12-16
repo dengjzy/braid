@@ -239,7 +239,7 @@ public final class Home extends Activity {
         });
     }
     void pair(String code){
-        if(code.startsWith("braid4:")){joinOnce(code);return;}
+        if((code.startsWith("braid4:")||code.startsWith("braid5:"))){joinOnce(code);return;}
         LinearLayout panel=box(null,false,20);panel.setBackgroundColor(paper);
         text(panel,"在同一局域网扫码或选择二维码图片。手动交换卡片需先设置中继。",14,muted,false);
         gap(panel,12);button(panel,"查看本机二维码",teal,tint,v->myCard());

@@ -819,8 +819,8 @@ async fn pair(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Va
         }
         let addr=engine.direct_addr.ok_or_else(||ApiError::bad("请先启用 Direct"))?;
         let session=match cmd.remote{
-            Some(remote)=>crate::pairing::Session::online(panel.config_path.clone(),remote),
-            None=>crate::pairing::Session::new(panel.config_path.clone(),addr),
+            Some(remote)=>crate::pairing::Session::new(panel.config_path.clone(),addr,Some(remote)),
+            None=>crate::pairing::Session::new(panel.config_path.clone(),addr,None),
         }
             .map_err(|e| ApiError::bad(e.to_string()))?;
         let result = json!({"code":session.code,"control":session.control,"until":session.until});

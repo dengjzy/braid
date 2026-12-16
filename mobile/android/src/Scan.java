@@ -45,7 +45,7 @@ public final class Scan extends Activity implements SurfaceHolder.Callback {
                 try{
                     LuminanceSource src=new PlanarYUVLuminanceSource(bytes,size.width,size.height,0,0,size.width,size.height,false);
                     String code=new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(src))).getText();
-                    if(code.length()<4096 && (code.startsWith("braid4:")||code.startsWith("braid3:"))){
+                    if(code.length()<4096 && ((code.startsWith("braid4:")||code.startsWith("braid5:"))||code.startsWith("braid3:"))){
                         c.setPreviewCallback(null);
                         setResult(RESULT_OK,new Intent().putExtra("card",code));
                         finish();

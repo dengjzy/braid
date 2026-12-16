@@ -52,7 +52,11 @@ impl Invite {
     fn parse(code: &str) -> Result<Self> {
         ensure!(code.len() < 1800, "无效配对码");
         let v: Self = serde_json::from_slice(
-            &B64.decode(code.strip_prefix("braid4:").context("需要一次性配对码")?)?,
+            &B64.decode(
+                code.strip_prefix("braid4:")
+                    .or_else(|| code.strip_prefix("braid5:"))
+                    .context("需要一次性配对码")?,
+            )?,
         )?;
         ensure!(
             v.until > now() && v.until <= now() + TTL + 60,
@@ -68,9 +72,12 @@ impl Invite {
         if let Some(remote) = &v.remote {
             remote.check()?;
             ensure!(
-                v.hosts.is_empty() && v.port == 0 && v.data == 0,
+                code.starts_with("braid5:") || v.hosts.is_empty(),
                 "混合邀请无效"
             );
+        }
+        if v.hosts.is_empty() {
+            ensure!(v.remote.is_some() && v.port == 0 && v.data == 0, "缺少地址");
         } else {
             ensure!(
                 !v.hosts.is_empty()
@@ -191,7 +198,7 @@ pub async fn join(
     let msg = Message::signed("request", code, &request, profile::card(path)?, &id);
     let wait = Duration::from_secs(inv.until.saturating_sub(now()).min(TTL));
     timeout(wait, async {
-        if let Some(remote) = &inv.remote {
+        if let Some(remote) = inv.remote.as_ref().filter(|_| inv.hosts.is_empty()) {
             return remote_join(path, code, &inv, remote, &id, msg, engine).await;
         }
         let mut attempts = tokio::task::JoinSet::new();
@@ -199,18 +206,27 @@ pub async fn join(
             let addr = SocketAddr::from((ip, inv.port));
             attempts.spawn(async move { TcpStream::connect(addr).await });
         }
-        let mut stream = timeout(Duration::from_secs(6), async {
-            while let Some(result) = attempts.join_next().await {
-                if let Ok(Ok(s)) = result {
-                    return Some(s);
+        let stream = timeout(
+            Duration::from_secs(if inv.remote.is_some() { 2 } else { 6 }),
+            async {
+                while let Some(result) = attempts.join_next().await {
+                    if let Ok(Ok(s)) = result {
+                        return Some(s);
+                    }
                 }
-            }
-            None
-        })
+                None
+            },
+        )
         .await
         .ok()
-        .flatten()
-        .context("无法连接电脑，请检查是否在同一局域网、二维码是否有效及防火墙设置")?;
+        .flatten();
+        if stream.is_none() {
+            if let Some(remote) = &inv.remote {
+                return remote_join(path, code, &inv, remote, &id, msg, engine).await;
+            }
+        }
+        let mut stream =
+            stream.context("无法连接电脑，请检查是否在同一局域网、二维码是否有效及防火墙设置")?;
         attempts.abort_all();
         send_frame(&mut stream, &inv, &msg).await?;
         let reply = read_frame(&mut stream, &inv)
@@ -227,6 +243,15 @@ pub async fn join(
             "电脑身份不匹配"
         );
         peer.direct = vec![SocketAddr::new(stream.peer_addr()?.ip(), inv.data)];
+        if let Some(remote) = &inv.remote {
+            if let Some(handle) = &engine {
+                handle
+                    .accept_mobile(path.into(), reply.card.clone(), Some(remote.clone()))
+                    .await?;
+            } else {
+                profile::accept_remote(path, &reply.card, remote)?;
+            }
+        }
         ticket::merge_peer(path, &peer)?;
         if let Some(handle) = engine {
             let cfg = BraidConfig::load(path)?;
@@ -277,7 +302,12 @@ impl Session {
     pub fn expired(&self) -> bool {
         self.until <= now() || self.task.is_finished()
     }
-    pub fn new(path: PathBuf, listen: SocketAddr) -> Result<Self> {
+    pub fn new(path: PathBuf, listen: SocketAddr, mut remote: Option<Remote>) -> Result<Self> {
+        let key = Identity::generate();
+        if let Some(r) = &mut remote {
+            r.check()?;
+            r.mailbox = derp::public(&key);
+        }
         let (host, id) = local(&path)?;
         let cfg = BraidConfig::load(&path)?;
         let mut hosts = Vec::new();
@@ -290,7 +320,10 @@ impl Session {
             }
         }
         hosts.truncate(16);
-        ensure!(!hosts.is_empty() && listen.port() != 0, "请先连接局域网");
+        ensure!(
+            remote.is_some() || !hosts.is_empty() && listen.port() != 0,
+            "请先连接局域网"
+        );
         let socket = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.set_nonblocking(true)?;
         let listener = TcpListener::from_std(socket)?;
@@ -298,24 +331,37 @@ impl Session {
         let inv = Invite {
             host,
             key: id.public_key_string(),
-            remote: None,
+            remote: remote.clone(),
+            port: if hosts.is_empty() {
+                0
+            } else {
+                listener.local_addr()?.port()
+            },
+            data: if hosts.is_empty() { 0 } else { listen.port() },
             hosts,
-            port: listener.local_addr()?.port(),
-            data: listen.port(),
             secret: B64.encode(rand::random::<[u8; 32]>()),
             until,
         };
-        let code = format!("braid4:{}", B64.encode(serde_json::to_vec(&inv)?));
+        let code = format!(
+            "{}:{}",
+            if remote.is_some() { "braid5" } else { "braid4" },
+            B64.encode(serde_json::to_vec(&inv)?)
+        );
+        Invite::parse(&code)?;
 
-        let (decision, answer) = oneshot::channel();
+        let (decision, answer) = oneshot::channel::<bool>();
         let (tx, progress) = watch::channel(Progress {
             state: "connecting",
             pending: None,
         });
         let worker_code = code.clone();
         let task = tokio::spawn(async move {
-            let run = async {
-                let code = worker_code;
+            let code = worker_code;
+            let answer = std::sync::Mutex::new(Some(answer));
+            let lan = async {
+                if inv.hosts.is_empty() {
+                    return std::future::pending().await;
+                }
                 tx.send_replace(Progress {
                     state: "waiting",
                     pending: None,
@@ -345,9 +391,12 @@ impl Session {
                         check: compare(&code, &msg.card),
                         id: msg.request.clone(),
                         card: msg.card,
-                        remote: None,
+                        remote: inv.remote.clone(),
                     };
                     break (pending.id.clone(), pending, stream, peer.public_key);
+                };
+                let Some(answer) = answer.lock().unwrap().take() else {
+                    return std::future::pending().await;
                 };
                 tx.send_replace(Progress {
                     state: "pending",
@@ -385,6 +434,96 @@ impl Session {
                     pending: Some(pending),
                 });
                 Ok::<(), anyhow::Error>(())
+            };
+            let relay = async {
+                let Some(remote) = remote else {
+                    return std::future::pending().await;
+                };
+                if inv.hosts.is_empty() {
+                    tx.send_replace(Progress {
+                        state: "waiting",
+                        pending: None,
+                    });
+                }
+                let link = remote.link(&key, derp::public(&inv.mobile()))?;
+                let client = timeout(Duration::from_secs(15), link.connect()).await??;
+                let (pending, pk) = loop {
+                    let (from, b) = client.recv_one().await?;
+                    if from != link.remote {
+                        continue;
+                    }
+                    let Ok(msg) = inv.open(b.as_ref()) else {
+                        continue;
+                    };
+                    if msg.kind != "request" || msg.request.len() != 43 {
+                        continue;
+                    }
+                    let Ok((peer, _)) = profile::verify_card(&path, &msg.card) else {
+                        continue;
+                    };
+                    if msg.verify(&code, &peer.public_key).is_err() {
+                        continue;
+                    }
+                    break (
+                        Pending {
+                            name: peer.node,
+                            ip: peer.overlay_ip.to_string(),
+                            check: compare(&code, &msg.card),
+                            id: msg.request,
+                            card: msg.card,
+                            remote: Some(remote),
+                        },
+                        peer.public_key,
+                    );
+                };
+                let Some(answer) = answer.lock().unwrap().take() else {
+                    return std::future::pending().await;
+                };
+                tx.send_replace(Progress {
+                    state: "pending",
+                    pending: Some(pending.clone()),
+                });
+                let approved = answer.await?;
+                let kind = if approved { "approved" } else { "denied" };
+                let card = if approved {
+                    profile::card(&path)?
+                } else {
+                    String::new()
+                };
+                let frame = inv.seal(&Message::signed(kind, &code, &pending.id, card, &id))?;
+                let mut retry = tokio::time::interval(Duration::from_millis(700));
+                timeout(Duration::from_secs(13),async{
+                    loop{
+                        tokio::select!{
+                            _=retry.tick()=>{
+                                client.send_one(link.remote.clone(),&frame).await?;
+                                if !approved{break}
+                            }
+                            item=client.recv_one()=>{
+                                let(from,b)=item?;
+                                if from!=link.remote{continue}
+                                let Ok(ack)=inv.open(b.as_ref()) else{continue};
+                                if ack.kind=="saved" && ack.request==pending.id && ack.verify(&code,&pk).is_ok(){break}
+                            }
+                        }
+                    }
+                    Ok::<(),anyhow::Error>(())
+                }).await??;
+                tx.send_replace(Progress {
+                    state: kind,
+                    pending: Some(pending),
+                });
+                Ok::<(), anyhow::Error>(())
+            };
+
+            let run = async {
+                tokio::pin!(lan, relay);
+                tokio::select! {
+                    result=&mut lan=>result,
+                    result=&mut relay=>{
+                        if result.is_err() && answer.lock().unwrap().is_some() && !inv.hosts.is_empty(){lan.await}else{result}
+                    }
+                }
             };
             let state = match timeout(Duration::from_secs(TTL), run).await {
                 Ok(Ok(())) => return,
@@ -504,125 +643,6 @@ async fn remote_join(
     }
     Ok(())
 }
-impl Session {
-    pub fn online(path: PathBuf, mut remote: Remote) -> Result<Self> {
-        remote.check()?;
-        let (host, id) = local(&path)?;
-        let key = Identity::generate();
-        remote.mailbox = derp::public(&key);
-        let until = now() + TTL;
-        let inv = Invite {
-            host,
-            key: id.public_key_string(),
-            remote: Some(remote.clone()),
-            hosts: vec![],
-            data: 0,
-            port: 0,
-            secret: B64.encode(rand::random::<[u8; 32]>()),
-            until,
-        };
-        let code = format!("braid4:{}", B64.encode(serde_json::to_vec(&inv)?));
-        Invite::parse(&code)?;
-        let link = remote.link(&key, derp::public(&inv.mobile()))?;
-        let (decision, answer) = oneshot::channel::<bool>();
-        let (tx, progress) = watch::channel(Progress {
-            state: "connecting",
-            pending: None,
-        });
-        let worker = code.clone();
-        let task = tokio::spawn(async move {
-            let run = async {
-                let code = worker;
-                let client = timeout(Duration::from_secs(15), link.connect()).await??;
-                tx.send_replace(Progress {
-                    state: "waiting",
-                    pending: None,
-                });
-                let (pending, pk) = loop {
-                    let (from, b) = client.recv_one().await?;
-                    if from != link.remote {
-                        continue;
-                    }
-                    let Ok(msg) = inv.open(b.as_ref()) else {
-                        continue;
-                    };
-                    if msg.kind != "request" || msg.request.len() != 43 {
-                        continue;
-                    }
-                    let Ok((peer, _)) = profile::verify_card(&path, &msg.card) else {
-                        continue;
-                    };
-                    if msg.verify(&code, &peer.public_key).is_err() {
-                        continue;
-                    }
-                    break (
-                        Pending {
-                            name: peer.node,
-                            ip: peer.overlay_ip.to_string(),
-                            check: compare(&code, &msg.card),
-                            id: msg.request,
-                            card: msg.card,
-                            remote: Some(remote),
-                        },
-                        peer.public_key,
-                    );
-                };
-                tx.send_replace(Progress {
-                    state: "pending",
-                    pending: Some(pending.clone()),
-                });
-                let approved = answer.await?;
-                let kind = if approved { "approved" } else { "denied" };
-                let card = if approved {
-                    profile::card(&path)?
-                } else {
-                    String::new()
-                };
-                let frame = inv.seal(&Message::signed(kind, &code, &pending.id, card, &id))?;
-                let mut retry = tokio::time::interval(Duration::from_millis(700));
-                timeout(Duration::from_secs(13),async{
-                    loop{
-                        tokio::select!{
-                            _=retry.tick()=>{
-                                client.send_one(link.remote.clone(),&frame).await?;
-                                if !approved{break}
-                            }
-                            item=client.recv_one()=>{
-                                let(from,b)=item?;
-                                if from!=link.remote{continue}
-                                let Ok(ack)=inv.open(b.as_ref()) else{continue};
-                                if ack.kind=="saved" && ack.request==pending.id && ack.verify(&code,&pk).is_ok(){break}
-                            }
-                        }
-                    }
-                    Ok::<(),anyhow::Error>(())
-                }).await??;
-                tx.send_replace(Progress {
-                    state: kind,
-                    pending: Some(pending),
-                });
-                Ok::<(), anyhow::Error>(())
-            };
-            let state = match timeout(Duration::from_secs(TTL), run).await {
-                Ok(Ok(())) => return,
-                Ok(Err(_)) => "failed",
-                Err(_) => "expired",
-            };
-            tx.send_replace(Progress {
-                state,
-                pending: None,
-            });
-        });
-        Ok(Self {
-            code,
-            control: B64.encode(rand::random::<[u8; 24]>()),
-            until,
-            progress,
-            decision: Some(decision),
-            task,
-        })
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,13 +741,21 @@ mod tests {
         let cfg = BraidConfig::load(&a).unwrap();
         assert_eq!(cfg.drivers.direct.stun_servers, remote.stun);
         let before = std::fs::read(&a).unwrap();
-        assert!(profile::accept_remote(&a,&card,&remote).is_err());
+        assert!(profile::accept_remote(&a, &card, &remote).is_err());
         assert_eq!(before, std::fs::read(&a).unwrap());
-        let second=profile::accept_remote(&a,&profile::card(&c).unwrap(),&remote).unwrap();
-        assert_eq!(BraidConfig::load(&a).unwrap().drivers.direct.relays().count(),2);
-        assert!(BraidConfig::remove_peer(&a,&route.peer).unwrap());
-        let direct=BraidConfig::load(&a).unwrap().drivers.direct;
-        assert_eq!(direct.relays().next().unwrap().peer,second.peer);
-        assert_eq!(direct.relays().count(),1);
+        let second = profile::accept_remote(&a, &profile::card(&c).unwrap(), &remote).unwrap();
+        assert_eq!(
+            BraidConfig::load(&a)
+                .unwrap()
+                .drivers
+                .direct
+                .relays()
+                .count(),
+            2
+        );
+        assert!(BraidConfig::remove_peer(&a, &route.peer).unwrap());
+        let direct = BraidConfig::load(&a).unwrap().drivers.direct;
+        assert_eq!(direct.relays().next().unwrap().peer, second.peer);
+        assert_eq!(direct.relays().count(), 1);
     }
 }
