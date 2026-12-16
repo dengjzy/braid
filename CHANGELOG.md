@@ -8,3 +8,7 @@
 ## 0.1.0-r26.0 · Baseline
 
 - Tagged the original R26 main commit without changing the published tree. Includes single-process desktop channels, Android LAN and relay invitations, and handover support.
+
+### R28 pressure baseline
+- Run `cargo test --locked -p braid-core --lib r28_baseline -- --ignored --nocapture`. For 1,200-byte frames, 100 Mbps at a 200 ms one-way difference and 500 Mbps at 40 ms each advance 2,083 sequence positions. The 2,048-slot window rejected 100/100 delayed frames in both cases.
+- In ten simulated seconds, 1,000 small interactive packets yielded 1,000 / 11 / 1 redundant copies with 0 / 1,200 / 12,000 bulk bytes per millisecond. These are planner and replay simulations, not physical throughput or WAN loss measurements.

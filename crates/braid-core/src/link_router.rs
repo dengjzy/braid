@@ -1545,3 +1545,65 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod r28_baseline {
+    use super::*;
+    use braid_proto::replay::{ReplayWindow, WINDOW_BITS};
+
+    #[test]
+    #[ignore = "run explicitly for deterministic R28 pressure baselines"]
+    fn pressure() {
+        for mbps in [10_u64, 50, 100, 500, 1000] {
+            for gap_ms in [10, 40, 100, 200] {
+                let ahead = mbps * 1000 * gap_ms / (1200 * 8);
+                let mut replay = ReplayWindow::new();
+                let mut rejected = 0;
+                for round in 0..100 {
+                    let delayed = round * (ahead + 1);
+                    for seq in delayed + 1..=delayed + ahead {
+                        assert!(replay.check_and_accept(seq));
+                    }
+                    rejected += usize::from(!replay.check_and_accept(delayed));
+                    assert!(!replay.check_and_accept(delayed));
+                }
+                println!("Mbps={mbps} gap_ms={gap_ms} ahead={ahead} late_rejected={rejected}/100");
+                assert_eq!(rejected, if ahead >= WINDOW_BITS as u64 { 100 } else { 0 });
+            }
+        }
+        for bulk in [0, 1200, 12_000] {
+            let start = Instant::now();
+            let mut router = LinkRouter::new(0.15, 128 * 1024, Duration::from_millis(150));
+            for (id, ms) in [("a", 10.), ("b", 20.)] {
+                router.add_link("p", id, false, false, start);
+                router.mark_established("p", id, start);
+                router
+                    .peers
+                    .get_mut("p")
+                    .unwrap()
+                    .links
+                    .get_mut(id)
+                    .unwrap()
+                    .metrics
+                    .record(Some(ms));
+            }
+            let mut dup = 0;
+            for i in 0..10_000 {
+                let now = start + Duration::from_millis(i);
+                for _ in 0..bulk / 1200 {
+                    router.plan("p", PacketClass::Bulk, 1200, now);
+                }
+                if i % 10 == 0 {
+                    dup += usize::from(
+                        router
+                            .plan("p", PacketClass::SmallInteractive, 96, now)
+                            .len()
+                            == 2,
+                    );
+                }
+            }
+            println!("bulk_bytes_per_ms={bulk} duplicated={dup}/1000");
+            assert!(if bulk == 0 { dup == 1000 } else { dup < 20 });
+        }
+    }
+}
