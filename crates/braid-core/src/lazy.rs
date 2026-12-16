@@ -991,7 +991,7 @@ impl PeerState {
             .copied()
             .filter(|driver| available.contains(driver) && peer.up(*driver))
             .filter_map(|driver| {
-                let cost = peer.cost(driver).filter(|cost| cost.is_finite())?;
+                let cost = crate::scoring::usable_score(peer.cost(driver))?;
                 self.scores.insert(driver, cost);
                 let discount = if round.incumbents.contains(&driver) {
                     bonus

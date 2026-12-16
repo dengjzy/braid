@@ -22,3 +22,4 @@ pub mod relay;
 pub mod derp;
 pub mod profile;
 pub mod pairing;
+pub mod scoring;

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Use one shared quality score and path classification for all six channels, including Direct path types, with deterministic cross-channel tests.
 - Show Direct path types and per-relay metrics in the desktop panel. Allow custom backups or automatic relay selection in new invitations.
 - Track LAN, public UDP and each DERP origin independently in Direct. Support up to two backup origins per paired peer and reuse connections to the same origin.
 - Verify remote pairing respects local STUN choices. On a shared public IPv4, both desktop probes obtained mappings but no public Direct path replied in three UDP trials or the paired Braid test.

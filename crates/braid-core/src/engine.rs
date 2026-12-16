@@ -949,6 +949,8 @@ impl EngineActor {
         }
         let path = Path::new(driver, addr);
         let link = self.path_id(&path);
+        let class =
+            crate::scoring::classify_path(driver, PathKind::Unknown, 0, self.direct_kind(path));
         let Some(remote) = self.peers.get_mut(name) else {
             return false;
         };
@@ -958,7 +960,8 @@ impl EngineActor {
             return false;
         }
         remote.paths.insert(link.clone(), path);
-        self.router.add_link(name, &link, false, false, now);
+        self.router
+            .add_link(name, &link, class.relay, class.tcp, now);
         self.update_channel_link(name, &link, driver, true, now);
         if self.probe_active.contains(&driver) {
             self.router.set_probe_active(name, &link, true, now);
@@ -1619,12 +1622,19 @@ impl EngineActor {
         if remote.paths.len() >= MAX_PATHS_PER_PEER {
             return false;
         }
+        let class = crate::scoring::classify_path(
+            path.driver,
+            PathKind::Unknown,
+            0,
+            self.direct_kind(*path),
+        );
         let path = *path;
         if let Some(remote) = self.peers.get_mut(name) {
             remote.paths.insert(link.clone(), path);
         }
         self.remember_endpoint(path);
-        self.router.add_link(name, &link, false, false, now);
+        self.router
+            .add_link(name, &link, class.relay, class.tcp, now);
         self.update_channel_link(name, &link, path.driver, true, now);
         if self.probe_active.contains(&path.driver) {
             self.router.set_probe_active(name, &link, true, now);
@@ -1873,13 +1883,9 @@ impl EngineActor {
         if path.driver != DriverKind::Direct {
             // Relay flags are positive hints. A missing flag leaves the control
             // plane's path classification in place.
-            self.router.set_link_hints(
-                peer,
-                link,
-                flags & FLAG_RELAY_PATH != 0,
-                flags & FLAG_TCP_FALLBACK != 0,
-                now,
-            );
+            let class = crate::scoring::classify_path(path.driver, PathKind::Unknown, flags, None);
+            self.router
+                .set_link_hints(peer, link, class.relay, class.tcp, now);
         }
     }
 
@@ -1935,19 +1941,21 @@ impl EngineActor {
             {
                 continue;
             }
-            let relay = endpoint.path == PathKind::Relay;
+            let class = crate::scoring::classify_path(driver, endpoint.path, 0, None);
             peer.lazy_endpoints.remove(&link);
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 peer.paths.entry(link.clone())
             {
-                self.router.add_link(name, &link, relay, false, now);
+                self.router
+                    .add_link(name, &link, class.relay, class.tcp, now);
                 if self.probe_active.contains(&driver) {
                     self.router.set_probe_active(name, &link, true, now);
                 }
                 entry.insert(path);
             }
             if endpoint.path != PathKind::Unknown {
-                self.router.set_link_path(name, &link, relay, false, now);
+                self.router
+                    .set_link_path(name, &link, class.relay, class.tcp, now);
             }
             self.update_channel_link(name, &link, driver, endpoint.online, now);
             self.remember_endpoint(path);

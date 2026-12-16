@@ -5,7 +5,7 @@
 | Source | Responsibility |
 | --- | --- |
 | `crates/braid-cli` | Desktop lifecycle, commands, installation and diagnostics |
-| `crates/braid-core` | Sessions, routing, device pairing, direct discovery, exit policy and local HTTP panel |
+| `crates/braid-core` | Sessions, routing, shared channel scoring, device pairing, direct discovery, exit policy and local HTTP panel |
 | `crates/braid-proto` | Wire format, replay protection and traffic classification |
 | `crates/braid-direct`, `braid-udp4`, `braid-identity` | UDP transports and device identity |
 | `crates/braid-native`, `braid-ts`, `braid-netbird`, `braid-et`, `braid-vnt`, `braid-zt`, `braid-zt-wire` | Embedded channel implementations and adapters |
