@@ -9,7 +9,7 @@ import './pairing-code.css';
 export function PairingCode({ value }: { value: string }) {
   const svg = useRef<SVGSVGElement>(null);
   const [failed, setFailed] = useState(false);
-  if (value.length > 2300 || !/^braid[134]:[\w.-]+$/.test(value)) return <p className="muted">请直接复制下方的文本。</p>;
+  if (value.length > 2300 || !/^braid[1345]:[\w.-]+$/.test(value)) return <p className="muted">请直接复制下方的文本。</p>;
   async function download() {
     const code = svg.current;
     if (!code) return;

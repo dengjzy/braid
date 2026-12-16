@@ -2,6 +2,7 @@
 
 ## 0.1.0-r27.1 · Development preview
 
+- Fix braid5 QR rendering found by emulator testing. Added format coverage. Web suite passed (102), Android emulator joined via a saved QR and established both Direct and relay.
 - Add an English and Chinese Pages site with simulated route changes, a Linux walkthrough, AI setup prompt and FAQ. Chromium checked both languages at 320, 390, 900 and 1440 px.
 - Stage an unused address for first-time mobile joins on potential collision. Only commit after authenticated approval and reject concurrent edits. Added a staging regression test.
 - Discover IPv6 ULA and global addresses for dual-stack listeners. New mobile profiles use dual-stack UDP. IPv4-only configurations stay unchanged. 91 core tests passed before the mobile default change.

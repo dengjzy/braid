@@ -6,6 +6,8 @@ import { MobileCards, PairingCode } from '../PairingCode';
 it('renders invitation text locally and falls back when too large', () => {
   const { rerender } = render(<PairingCode value="braid1:abc" />);
   expect(screen.getByRole('img', { name:'本机配对二维码' }).tagName).toBe('svg');
+  rerender(<PairingCode value="braid5:hybrid" />);
+  expect(screen.getByRole("img")).toBeVisible();
   rerender(<PairingCode value={'braid1:' + 'X'.repeat(3000)} />);
   expect(screen.queryByRole('img')).toBeNull();
 });
