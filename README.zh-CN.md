@@ -1,6 +1,6 @@
 ![Braid — One IP. Many paths.](docs/assets/braid.svg)
 
-[English](README.md) · **简体中文** · [两台设备快速上手](docs/START.md) · [架构设计](docs/SINGLE_PROCESS.md) · [源码导览](docs/COMPONENTS.md)
+[官网](https://dengjzy.github.io/braid/) · [English](README.md) · **简体中文** · [两台设备快速上手](docs/START.md) · [架构设计](docs/SINGLE_PROCESS.md) · [源码导览](docs/COMPONENTS.md)
 
 # Braid
 
@@ -25,7 +25,7 @@
 
 ## 当前版本
 
-完整版桌面端在一个进程内运行六个通道。仓库包含 Rust 核心、命令行工具、网页面板、Android 预览版和 iOS 源码。Android 可用一次性二维码加入电脑所在的网络。局域网配对可以离线完成，异地配对需要双方可达的 DERP 中继，目前每个节点支持一个中继对端。
+完整版桌面端在一个进程内运行六个通道。仓库包含 Rust 核心、命令行工具、网页面板、Android 预览版和 iOS 源码。Android 可用一次性二维码加入电脑所在的网络。局域网配对可以离线完成，异地配对需要双方可达的 DERP 中继，同一中继可连接多台设备。
 
 [桌面端构建](docs/BUILD.md) · [手机配对](docs/MOBILE_RELEASES.md) · [通道支持范围](docs/CLOUD.md)
 
@@ -33,7 +33,7 @@
 
 ## 局域网配对 · 开发预览
 
-下图来自同一台 Dell 上的两个桌面测试实例和一个 Android 模拟器。测试进程禁止访问公网，三个节点均通过 Direct 连通另外两个节点。手机使用相册识别二维码。此结果仅反映本地组网，尚未验证蜂窝网络和实体相机。
+下图来自同一台 Dell 上的两个桌面测试实例和一个 Android 模拟器。测试进程禁止访问公网，三个节点均通过 Direct 连通另外两个节点。手机使用相册识别二维码。此结果仅反映本地组网，蜂窝测试见官网，实体相机尚未验收。
 
 <p align="center">
   <img src="docs/assets/desktop.png" width="70%" alt="Braid desktop · 2/2 online">

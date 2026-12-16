@@ -26,7 +26,15 @@
 <div><b data-zh="03　验证连通性">03　Verify the path</b><p data-zh="运行三次探测，检查实际回包和延迟。初次测试无需修改系统路由。">Run three probes. Check replies and latency without changing system routes.</p></div></div>
 <a class="cta" href="https://github.com/dengjzy/braid/blob/main/docs/START.md" data-zh="打开双机操作指南 ↗">Open the walkthrough ↗</a>
 <button id="prompt" data-zh="复制 AI 安装提示词">Copy AI setup prompt</button><output id="result" aria-live="polite"></output></section>
-<section id="faq"><small>02 / FAQ</small><h2 data-zh="连接前，先弄清这几件事">Before you connect</h2>
+<!--results-->
+<section id="results"><small>02 / R27 FIELD NOTES</small><h2 data-zh="切换网络时，实际收到了多少回包？">What got through?</h2>
+<p data-zh="一次开发预览版测试。每秒发起一轮探测，统计一秒内收到的综合路径回包。每条线路还单独探测，结果分开计算。">One preview run. We started one round per second and counted replies on the selected path within one second. Per-link probes are separate.</p>
+<div class="steps">
+<div><strong>43 / 44</strong><b data-zh="Android 模拟器">Android emulator</b><p data-zh="开启系统 VPN，关闭再打开 Wi-Fi。中间使用模拟器虚拟网络，切换时有一次超时。">System VPN active. Wi-Fi off and back on, with a virtual network in between. One timeout.</p></div>
+<div><strong>37 / 45</strong><b data-zh="Android 真机 · 蜂窝网络">Android phone · cellular</b><p data-zh="V2220A 通过中继连接 Dell。独立中继探测收到 44/45 次回包。测试使用移动核心，未启用真机系统 VPN。">V2220A to Dell via relay. The separate relay probe returned 44/45 replies. Mobile core only, without the phone’s system VPN.</p></div>
+<div><strong>726 ms</strong><b data-zh="蜂窝网络回包中位数">Cellular median RTT</b><p data-zh="仅统计真机收到的 37 次综合回包。这个样本仍有较高延迟，不能代表其他网络的体验。">Median of the 37 successful selected-path probes. Latency was high on this connection. Other networks will differ.</p></div>
+</div></section>
+<section id="faq"><small>03 / FAQ</small><h2 data-zh="连接前，先弄清这几件事">Before you connect</h2>
 <details open><summary data-zh="六个通道都要配置吗？">Do I need all six channels?</summary><p data-zh="同一局域网先用 Direct 即可。其他五个通道按需启用，各自可能需要账号、密钥或服务端。只有可达的备用路径才能接管流量。">Start with Direct. Other channels may need their own accounts, credentials or servers. Failover requires a reachable alternative.</p></details>
 <details><summary data-zh="切换路径会叠加带宽吗？">Does failover combine bandwidth?</summary><p data-zh="演示展示的是选路。线路切换时可能短暂中断，多条线路的带宽不能直接相加。">The demo illustrates path selection. A switch may briefly interrupt traffic. It does not promise combined throughput.</p></details>
 <details><summary data-zh="能用来远程桌面吗？">Can I use remote desktop?</summary><p data-zh="可以。在系统隧道可用且防火墙放行后，把 Braid 地址填到已有的远程桌面客户端。画面和输入由远程桌面软件处理。">Once the system tunnel and firewall allow it, enter the Braid IP in your remote desktop client. Your client handles display and input.</p></details>

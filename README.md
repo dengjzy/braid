@@ -25,7 +25,7 @@ Extra channels need their respective engines and network settings. Redundancy de
 
 ## What’s in this repository?
 
-The embedded build runs all six channels in a single desktop process. This tree includes the Rust core, CLI, web panel, Android preview and iOS source. Android can join a desktop using a one-time QR code. Local pairing works offline. Remote pairing requires a reachable DERP relay and currently supports one relay peer per node.
+The embedded build runs all six channels in a single desktop process. This tree includes the Rust core, CLI, web panel, Android preview and iOS source. Android can join a desktop using a one-time QR code. Local pairing works offline. Remote pairing requires a reachable DERP relay and supports multiple peers sharing that relay.
 
 [Build the desktop app](docs/BUILD.md) · [Pair a phone](docs/MOBILE_RELEASES.md) · [Channel support and limits](docs/CLOUD.md)
 
