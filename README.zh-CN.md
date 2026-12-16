@@ -1,0 +1,45 @@
+![Braid — One IP. Many paths.](docs/assets/braid.svg)
+
+[English](README.md) · **简体中文** · [两台设备快速上手](docs/START.md) · [架构设计](docs/DESIGN.md) · [源码导览](docs/COMPONENTS.md)
+
+# Braid
+
+给每台设备一个固定的内网地址。Braid 持续测量可用线路，一条线路失效时可以换用另一条。访问家里的 NAS、SSH 登录电脑或使用远程桌面，都可以继续使用同一个地址。
+
+**开发预览版** · 从源码构建 · [MIT 许可](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+
+## 先连接同一个局域网里的两台电脑
+
+首次试用只需 Direct，无需注册第三方账号或准备公网服务器。两台电脑各交换一次邀请码，再用内置探测查看链路和延迟。
+
+[跟着示例完成第一次连接 →](docs/START.md)
+
+| 想做什么 | 从这里开始 |
+| --- | --- |
+| 两台设备本来就能互访 | 用 Direct 通过局域网或可达的 IPv6 地址直连 |
+| 使用现有组网服务 | 按需配置 Tailscale、NetBird、EasyTier、VNT 或 ZeroTier |
+| 查明连接慢在哪里 | 用 `braid status` 查看路径，`braid ping <设备名>` 测量延迟 |
+| 一条线路中断后继续通信 | 先配置两条独立可用的路径，再测试故障切换 |
+
+额外通道需要对应的引擎和网络配置。只有一条可用路径时，无法提供线路冗余。分配到内网地址也不代表已经连通。
+
+## 当前版本
+
+公开仓库包含 Rust 网络核心、命令行工具、本地状态面板及 Rust / Go 通道进程。Android 客户端和局域网扫码加入正在独立测试，当前公开源码尚未包含这两项功能。
+
+[技术设计](docs/DESIGN.md) · [通道协议](docs/SIDECAR_PROTOCOL.md) · [升级说明](docs/UPGRADING.md)
+
+## 局域网配对 · 开发预览
+
+下图来自同一台 Dell 上的两个桌面测试实例和一个 Android 模拟器。测试进程禁止访问公网，三个节点均通过 Direct 连通另外两个节点。手机使用相册识别二维码。此结果仅反映本地组网，尚未验证蜂窝网络和实体相机。
+
+<p align="center">
+  <img src="docs/assets/desktop.png" width="70%" alt="Braid desktop · 2/2 online">
+  <img src="docs/assets/mobile.png" width="28%" alt="Braid Android · 2/2 online">
+</p>
+
+## 参与项目
+
+[报告问题](https://github.com/dengjzy/braid/issues/new)时请附上操作系统、提交版本、使用的通道和最短复现步骤。请隐去邀请码、网络地址和设备标识，切勿上传私钥或服务凭据。
+
+分发二进制文件前请阅读[第三方许可说明](THIRD_PARTY_NOTICES.md)，尤其是 EasyTier 的 LGPL 义务。

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 290" width="1120" height="290" role="img" aria-labelledby="title">
+<title id="title">Braid — One IP. Many paths.</title>
+<defs>
+ <linearGradient id="bg"><stop stop-color="#082a31"/><stop offset="1" stop-color="#0b4544"/></linearGradient>
+ <clipPath id="cross"><rect x="670" y="78" width="164" height="139"/></clipPath>
+ <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="1" fill="#90efd7" opacity=".15"/></pattern>
+</defs>
+<rect width="1120" height="290" rx="24" fill="url(#bg)"/>
+<path fill="url(#grid)" d="M456 12h648v264H456z"/>
+<g font-family="system-ui, sans-serif" fill="#f2fffa">
+<text x="65" y="138" font-size="89" font-weight="730" letter-spacing="-4">Braid</text>
+<text x="70" y="201" font-size="34" fill="#adf7e0">One IP. Many paths.</text>
+</g>
+<g stroke-linecap="round" stroke-width="13" fill="none">
+<path d="M516 145C648 -136 858 426 1024 145" stroke="#56e3c0"/>
+<path d="M516 145C648 426 858 -136 1024 145" stroke="#7ac4ff"/>
+<path d="M516 145H1024" stroke="#0b4040" stroke-width="28"/>
+<path d="M516 145H1024" stroke="#f4ffce"/>
+<g clip-path="url(#cross)"><path d="M516 145C648 -136 858 426 1024 145" stroke="#0b4040" stroke-width="27"/>
+<path d="M516 145C648 -136 858 426 1024 145" stroke="#56e3c0"/>
+</g><g stroke="#edfff9" fill="#094b48" stroke-width="7"><circle cx="516" cy="145" r="17"/><circle cx="1024" cy="145" r="17"/></g></g></svg>
