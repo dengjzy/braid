@@ -166,11 +166,6 @@ pub fn preview(path: &Path, code: &str) -> Result<String> {
     let (_, id) = local(path)?;
     ensure!(inv.key != id.public_key_string(), "不能添加自己");
     if let Some(remote) = &inv.remote {
-        let cfg = BraidConfig::load(path)?;
-        ensure!(
-            cfg.drivers.direct.derp.is_none(),
-            "已配置中继设备，请先移除原配对"
-        );
         return Ok(format!(
             "{} · {}\n中继 {}\nSTUN {}",
             inv.host,
@@ -513,10 +508,6 @@ impl Session {
     pub fn online(path: PathBuf, mut remote: Remote) -> Result<Self> {
         remote.check()?;
         let (host, id) = local(&path)?;
-        ensure!(
-            BraidConfig::load(&path)?.drivers.direct.derp.is_none(),
-            "该设备已有中继配对，可继续使用局域网扫码"
-        );
         let key = Identity::generate();
         remote.mailbox = derp::public(&key);
         let until = now() + TTL;
@@ -730,7 +721,13 @@ mod tests {
         let cfg = BraidConfig::load(&a).unwrap();
         assert_eq!(cfg.drivers.direct.stun_servers, remote.stun);
         let before = std::fs::read(&a).unwrap();
-        assert!(profile::accept_remote(&a, &profile::card(&c).unwrap(), &remote).is_err());
+        assert!(profile::accept_remote(&a,&card,&remote).is_err());
         assert_eq!(before, std::fs::read(&a).unwrap());
+        let second=profile::accept_remote(&a,&profile::card(&c).unwrap(),&remote).unwrap();
+        assert_eq!(BraidConfig::load(&a).unwrap().drivers.direct.relays().count(),2);
+        assert!(BraidConfig::remove_peer(&a,&route.peer).unwrap());
+        let direct=BraidConfig::load(&a).unwrap().drivers.direct;
+        assert_eq!(direct.relays().next().unwrap().peer,second.peer);
+        assert_eq!(direct.relays().count(),1);
     }
 }

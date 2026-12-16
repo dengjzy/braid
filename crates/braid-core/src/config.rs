@@ -690,17 +690,23 @@ pub struct DirectConfig {
     pub stun_servers: Vec<String>,
     pub relay_server: Option<String>,
     pub derp: Option<crate::derp::Route>,
+    pub derp_peers:Vec<crate::derp::Route>,
     pub enabled: bool,
     pub listen: SocketAddr,
 }
 
+impl DirectConfig {
+    pub fn relays(&self)->impl Iterator<Item=&crate::derp::Route>{
+        self.derp.iter().chain(self.derp_peers.iter())
+    }
+}
 impl Default for DirectConfig {
     fn default() -> Self {
         Self {
             stun: None,
             stun_servers: Vec::new(),
             relay_server: None,
-            derp: None,
+            derp: None,derp_peers:vec![],
             enabled: true,
             listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_LISTEN_PORT),
         }
@@ -2009,6 +2015,9 @@ impl BraidConfig {
                 == Some(name)
             {
                 direct.remove("derp");
+            }
+            if let Some(list)=direct.get_mut("derp_peers").and_then(|v|v.as_sequence_mut()){
+                list.retain(|r|r.get("peer").and_then(|v|v.as_str())!=Some(name));
             }
         }
         if let Some(prefer) = root

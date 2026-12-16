@@ -493,7 +493,7 @@ impl BraidEngine {
             );
         }
         let mut actor = EngineActor {
-            bridge: None,
+            bridge:None,pools:HashMap::new(),mailboxes:HashMap::new(),destinations:HashMap::new(),
             nat: direct_addr.and_then(|_|nat::Nat::configured(&config.drivers.direct)),
             lan:direct_addr.and_then(|a|lan::Discovery::open(a).ok()),
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
@@ -547,8 +547,9 @@ impl BraidEngine {
         }
         drop(direct);
         actor.configure_peers();
-        if let Some(route) = actor.config.drivers.direct.derp.clone() {
-            actor.start_derp(route)?;
+        let routes=actor.config.drivers.direct.relays().cloned().collect::<Vec<_>>();
+        if !routes.is_empty(){
+            for route in routes {actor.start_derp(route)?;}
         } else if let Some(file) = std::env::var_os("BRAID_RELAY_FILE") {
             actor.start_bridge(serde_json::from_slice(&std::fs::read(file)?)?)?;
         }
@@ -654,6 +655,7 @@ enum Command {
 
 pub(crate) enum Input {
     Relay(Vec<u8>),
+    Derp(SocketAddr,Vec<u8>),
     Packet(Vec<u8>),
     Channel(DriverKind, u64, ChannelEvent),
     DeviceError(std::io::Error),
@@ -687,7 +689,7 @@ impl Path {
     }
 
     fn id(self) -> String {
-        if self.driver == DriverKind::Direct && self.addr == bridge::ADDR {
+        if self.driver == DriverKind::Direct && self.addr.port()==0 && self.addr.ip().is_loopback() {
             return "direct/tcp-relay".into();
         }
         format!("{}/{}", self.driver, self.addr)
@@ -795,6 +797,9 @@ struct PendingWakeAck {
 
 struct EngineActor {
     bridge: Option<bridge::Bridge>,
+    pools:HashMap<String,bridge::Pool>,
+    mailboxes:HashMap<String,SocketAddr>,
+    destinations:HashMap<SocketAddr,bridge::Destination>,
     nat: Option<nat::Nat>,
     lan:Option<lan::Discovery>,
     release_discovery: Arc<std::sync::Mutex<ReleaseDiscovery>>,
@@ -1010,7 +1015,7 @@ impl EngineActor {
         if let Some(runtime) = self.peers.get(name) {
             for path in runtime.paths.values() {
                 if path.driver == DriverKind::Direct {
-                    if path.addr != bridge::ADDR && !static_direct.contains(&path.addr) {
+                    if path.addr.port()!=0 && !static_direct.contains(&path.addr) {
                         static_direct.push(path.addr);
                     }
                 } else {
@@ -1164,6 +1169,7 @@ impl EngineActor {
                 _ = timer.tick() => self.tick(Instant::now()).await,
                 Some(command) = commands.recv() => self.command(command).await,
                 Some(message) = input.recv() => match message {
+                    Input::Derp(addr,b)=>self.inbound(Path::new(DriverKind::Direct,addr),FLAG_TCP_FALLBACK|FLAG_RELAY_PATH,&b,Instant::now()).await,
                     Input::Relay(b)=>self.inbound(Path::new(DriverKind::Direct,bridge::ADDR),FLAG_TCP_FALLBACK|FLAG_RELAY_PATH,&b,Instant::now()).await,
                     Input::Packet(packet) => self.outbound(packet, Instant::now()).await,
                     Input::Channel(driver, generation, event) => {
@@ -1620,6 +1626,7 @@ impl EngineActor {
                 else {
                     return;
                 };
+                if self.destinations.contains_key(&path.addr) && self.mailboxes.get(&name) != Some(&path.addr) { return; }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if let Some(response) =
                     remote
@@ -1644,6 +1651,7 @@ impl EngineActor {
                 else {
                     return;
                 };
+                if self.destinations.contains_key(&path.addr) && self.mailboxes.get(&name) != Some(&path.addr) { return; }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if remote.crypto.receive_response(frame, now) && self.adopt_path(&name, &path, now)
                 {
@@ -1675,6 +1683,7 @@ impl EngineActor {
                     None
                 };
                 let frame = self.peers.iter_mut().find_map(|(name, remote)| {
+                    if self.destinations.contains_key(&path.addr) && self.mailboxes.get(name) != Some(&path.addr) { return None; }
                     if !remote.paths.contains_key(&link)
                         && !discovery_session
                             .is_some_and(|id| remote.crypto.accepts_session(id, now))
@@ -1773,7 +1782,11 @@ impl EngineActor {
 
     /// Admission only. The transport counts completed writes independently.
     fn send(&self, path: Path, bytes: &[u8]) -> bool {
-        if path.driver == DriverKind::Direct && path.addr == bridge::ADDR {
+        if path.driver==DriverKind::Direct && path.addr.port()==0 {
+            if let Some((tx,key))=self.destinations.get(&path.addr){
+                return tx.try_send((key.clone(),bytes.to_vec())).is_ok()
+            }
+            if path.addr!=bridge::ADDR{return false}
             return self
                 .bridge
                 .as_ref()
@@ -2013,17 +2026,8 @@ impl EngineActor {
 
     // Only the paired mailbox contact receives these addresses. No provider credentials.
     async fn share_channel_addresses(&mut self) {
-        let Some(route) = &self.config.drivers.direct.derp else {
-            return;
-        };
-        let peer = route.peer.clone();
-        if !self
-            .peers
-            .get(&peer)
-            .is_some_and(|p| p.crypto.has_session())
-        {
-            return;
-        }
+        for peer in self.mailboxes.keys().cloned().collect::<Vec<_>>(){
+            if !self.peers.get(&peer).is_some_and(|p|p.crypto.has_session()){continue}
         let paths = self
             .channels
             .iter()
@@ -2036,6 +2040,7 @@ impl EngineActor {
         }
     }
 
+    }
     async fn handle_control(&mut self, sender: &str, path: Path, payload: &[u8], now: Instant) {
         let Ok(msg) = ControlMessage::decode(payload) else {
             tracing::debug!(peer = sender, "ignored malformed control frame");
@@ -2043,13 +2048,7 @@ impl EngineActor {
         };
         match msg {
             ControlMessage::ChannelAddresses { paths } => {
-                if self
-                    .config
-                    .drivers
-                    .direct
-                    .derp
-                    .as_ref()
-                    .is_none_or(|r| r.peer != sender)
+                if !self.mailboxes.contains_key(sender)
                 {
                     return;
                 }
@@ -2512,6 +2511,7 @@ impl EngineActor {
                 self.nat=nat::Nat::configured(&self.config.drivers.direct);
                 if let Some(lan)=self.lan.as_mut(){lan.refresh();}
                 if let Some(bridge)=self.bridge.as_ref(){bridge.refresh();}
+                for pool in self.pools.values(){pool.refresh.send_replace(());}
                 let _=self.lazy.trigger_probe_all();
                 let _=reply.send(Ok(()));
             }

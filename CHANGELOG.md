@@ -2,6 +2,7 @@
 
 ## 0.1.0-r27.1 · Development preview
 
+- Share relay connections by origin and bind incoming traffic to individual peers. Existing single-route profiles remain readable. Core and mobile library tests passed (90 + 1).
 - Branch `codex/r27-unified` starts from `e9f0794`. Cargo workspace and Android use the same preview version. Android version code is 27. Wire versions and the iOS build number are independent.
 - Record each feature, its compatibility impact and its verification with the corresponding commit. Run `git log --oneline v0.1.0-r26.0..HEAD` for the exact sequence.
 

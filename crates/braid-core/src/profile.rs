@@ -94,7 +94,7 @@ pub(crate) fn accept_remote(
     let _guard = crate::config::config_edit_lock();
     let (peer, key) = verify_card(path, card)?;
     let cfg = BraidConfig::load(path)?;
-    ensure!(cfg.drivers.direct.derp.is_none(), "已有中继配对");
+    ensure!(cfg.drivers.direct.relays().count()<128 && !cfg.drivers.direct.relays().any(|r|r.peer==peer.node || r.key==key),"中继设备已存在或已满");
     let id = Identity::load(cfg.private_key_path(path.parent().context("missing base")?))?;
     ensure!(peer.public_key != id.public_key_string(), "不能添加自己");
     let route = derp::Route {
@@ -109,7 +109,13 @@ pub(crate) fn accept_remote(
             serde_json::json!({"ip":peer.overlay_ip,"pubkey":peer.public_key}),
         )?;
     }
-    doc["drivers"]["direct"]["derp"] = serde_yaml::to_value(&route)?;
+    if cfg.drivers.direct.derp.is_none(){
+        doc["drivers"]["direct"]["derp"] = serde_yaml::to_value(&route)?;
+    }else{
+        let mut extra=cfg.drivers.direct.derp_peers;
+        extra.push(route.clone());
+        doc["drivers"]["direct"]["derp_peers"]=serde_yaml::to_value(extra)?;
+    }
     doc["drivers"]["direct"]["stun_servers"] = serde_yaml::to_value(&remote.stun)?;
     let yaml = serde_yaml::to_string(&doc)?;
     BraidConfig::from_yaml(&yaml)?.validate()?;

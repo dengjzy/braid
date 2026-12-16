@@ -112,13 +112,13 @@ impl EngineActor {
                 break;
             }
         }
-        if let Some(r) = &self.config.drivers.direct.derp {
-            let name = r.peer.clone();
+        if candidates.is_empty(){return}
+        for (name,mailbox) in self.mailboxes.clone() {
             if self.control_path_for(&name).is_some() {
-                for addr in candidates.into_iter().take(4) {
+                for addr in candidates.iter().copied().take(4) {
                     self.send_control_on(
                         &name,
-                        Path::new(DriverKind::Direct, bridge::ADDR),
+                        Path::new(DriverKind::Direct, mailbox),
                         &ControlMessage::Candidate { addr, reply: false },
                     )
                     .await;
