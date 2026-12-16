@@ -179,6 +179,10 @@ impl LazyController {
         now: Instant,
     ) -> Self {
         enabled.remove(&DriverKind::Direct);
+        // Reuse always-on libraries before opening another fallback on cold start.
+        // Per-peer preferences and measured costs still take precedence.
+        let mut fallback = config.always_on.clone();
+        fallback.extend(preference);
         let pinned = config
             .always_on
             .iter()
@@ -189,7 +193,7 @@ impl LazyController {
             config,
             enabled,
             pinned,
-            preference,
+            preference: fallback,
             peers: BTreeMap::new(),
             unreferenced: BTreeMap::new(),
             manual: Drivers::new(),
@@ -1162,6 +1166,23 @@ mod tests {
         now: Instant,
     ) -> LazyPlan {
         policy.tick(std::slice::from_ref(peer), running, now, 101)
+    }
+
+    #[test]
+    fn cold_start_reuses_resident_library_without_overriding_peer_choice() {
+        let now = Instant::now();
+        let mut cfg = config(LazyMode::Symmetric);
+        cfg.always_on = vec![Easytier];
+        cfg.top_k = 1;
+        let mut policy = controller(cfg.clone(), now);
+        let mut remote = peer("remote", true, true, &[]);
+        let plan = tick(&mut policy, &remote, &Drivers::new(), now);
+        assert_eq!(desired(&plan), [Easytier].into());
+
+        remote.preference = vec![Netbird];
+        let mut policy = controller(cfg, now);
+        let plan = tick(&mut policy, &remote, &Drivers::new(), now);
+        assert_eq!(desired(&plan), [Easytier, Netbird].into());
     }
 
     #[test]

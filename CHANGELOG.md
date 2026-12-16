@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reuse an always-on channel on cold start when no peer preference or measured path takes precedence.
 - Separate device identity checks from provider registration and per-path reachability during upgrades.
 - Define the desktop update trust model, recovery transaction and rolling upgrade acceptance tests.
 - Publish Android ARM64 for phones. Keep x86_64 emulator builds for internal testing.
