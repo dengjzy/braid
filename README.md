@@ -1,6 +1,6 @@
 ![Braid — One IP. Many paths.](docs/assets/braid.svg)
 
-**English** · [简体中文](README.zh-CN.md) · [Quick start](docs/START.md) · [How it works](docs/SINGLE_PROCESS.md) · [Components](docs/COMPONENTS.md)
+[Website](https://dengjzy.github.io/braid/) · **English** · [简体中文](README.zh-CN.md) · [Quick start](docs/START.md) · [How it works](docs/SINGLE_PROCESS.md) · [Components](docs/COMPONENTS.md)
 
 # Braid
 
