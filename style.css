@@ -44,3 +44,5 @@ footer b{margin-right:auto}
 output{display:block;margin-top:12px}
 @media(max-width:850px){.hero,.steps{grid-template-columns:1fr;gap:0}article{margin-top:42px}.channels{display:grid;grid-template-columns:repeat(3,1fr);text-align:center;gap:12px;font-size:16px}i{display:none}.hero{max-width:560px;margin:auto}#start,#faq{padding:50px 0}}
 @media(max-width:580px){nav a:nth-child(-n+2){display:none}nav,footer{gap:16px}.cta,.text,#prompt{font-size:14px}.cta{padding:12px}.text{margin-left:12px}#prompt{display:block;margin:18px 0}article small{font-size:10px}code,.live,.tabs button{font-size:12px}p{font-size:16px}.brand{font-size:22px}h1{font-size:14vw}}
+#results{padding:55px 0 30px;border-bottom:1px solid var(--line)}
+#results strong{display:block;font-size:36px;letter-spacing:-.05em;color:var(--accent)}
