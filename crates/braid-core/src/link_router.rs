@@ -1406,6 +1406,33 @@ mod tests {
     }
 
     #[test]
+    fn active_direct_loss_promotes_a_responding_relay_within_one_second() {
+        let mut r = router(4096).fast_direct(true);
+        let t = Instant::now();
+        let lan = "direct/192.168.2.1:7733";
+        let relay = "direct/derp@relay.example.org";
+        for id in [lan, relay] {
+            r.add_link(PEER, id, id == relay, id == relay, t);
+            r.mark_established(PEER, id, t);
+        }
+        r.note_traffic(PEER, t);
+        for step in 0..=8 {
+            let now = t + Duration::from_millis(step * 100);
+            for action in r.tick(now) {
+                if let LinkAction::Probe { ref link, .. } = action {
+                    if step == 0 || link == relay {
+                        accept_probe(&mut r, action, now, 5);
+                    }
+                }
+            }
+            if step == 0 {
+                assert_eq!(r.primary(PEER), Some(lan));
+            }
+        }
+        assert_eq!(r.primary(PEER), Some(relay));
+    }
+
+    #[test]
     fn direct_idle_watchdog_respects_power_saving() {
         for (fast, seconds) in [(true, 3), (false, 20)] {
             let start = Instant::now();
