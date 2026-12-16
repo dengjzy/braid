@@ -3,16 +3,16 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Interfaces {
-    pub socket: Option<Arc<DirectTransport>>,
+    pub socket: std::sync::Weak<DirectTransport>,
     pub links: Vec<(u32, Ipv4Addr, Ipv4Addr)>,
     pending: HashMap<u64, (SocketAddr, u32, Instant)>,
     winners: HashMap<SocketAddr, (u32, Instant, Duration)>,
 }
 
 impl Interfaces {
-    pub fn new(socket: Option<Arc<DirectTransport>>) -> Self {
+    pub fn new(socket: Option<&Arc<DirectTransport>>) -> Self {
         Self {
-            socket,
+            socket: socket.map(Arc::downgrade).unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -25,7 +25,7 @@ impl Interfaces {
             {
                 return true;
             }
-            if let Some(socket) = &self.socket {
+            if let Some(socket) = self.socket.upgrade() {
                 socket.prefer(*addr, None);
             }
             false
@@ -47,7 +47,7 @@ impl Interfaces {
         if !self.links.iter().any(|l| l.0 == index) {
             return;
         }
-        if let Some(socket) = &self.socket {
+        if let Some(socket) = self.socket.upgrade() {
             socket.prefer(addr, Some(index));
             self.winners.insert(addr, (index, sent, elapsed));
             tracing::debug!(index, ?elapsed, "authenticated interface selected");
@@ -70,7 +70,7 @@ impl EngineActor {
             if self
                 .interfaces
                 .socket
-                .as_ref()
+                .upgrade()
                 .is_some_and(|s| s.try_via(&frame, addr, index).is_ok())
             {
                 self.interfaces.pending.insert(seq, (addr, index, now));
@@ -90,7 +90,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let mut routes = Interfaces::new(Some(socket));
+        let mut routes = Interfaces::new(Some(&socket));
         let addr = "192.168.1.8:7733".parse().unwrap();
         let t = Instant::now();
         for i in 1..=4 {

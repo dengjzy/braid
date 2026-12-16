@@ -7,7 +7,7 @@ use super::{ComponentStatus, Input};
 use crate::config::DriverKind;
 use crate::lazy::DriverLifecycle;
 
-use crate::transport::{DirectTransport, ChannelOptions, ChannelSnapshot};
+use crate::transport::{ChannelOptions, ChannelSnapshot, DirectTransport};
 use anyhow::{ensure, Context, Result};
 
 use braid_proto::rpc::StartResult;
@@ -122,6 +122,8 @@ struct Instance {
 }
 
 pub(super) struct Channel {
+    #[cfg(target_os = "linux")]
+    pub direct_socket: std::sync::Weak<DirectTransport>,
     driver: DriverKind,
     pub options: Option<ChannelOptions>,
     direct_addr: Option<SocketAddr>,
@@ -154,6 +156,8 @@ impl Channel {
             driver,
             options,
             direct_addr,
+            #[cfg(target_os = "linux")]
+            direct_socket: Default::default(),
             desired,
             state: DriverLifecycle::Sleeping,
             online: false,
@@ -278,6 +282,10 @@ impl Channel {
             self.online = true;
             self.info.last_error = None;
             self.running_since = Some(Instant::now());
+            #[cfg(target_os = "linux")]
+            {
+                self.direct_socket = Arc::downgrade(&transport);
+            }
             Source::Direct(transport)
         } else {
             self.state = DriverLifecycle::Starting;

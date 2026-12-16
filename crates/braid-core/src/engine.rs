@@ -500,7 +500,7 @@ impl BraidEngine {
             destinations: HashMap::new(),
             nat: direct_addr.and_then(|_| nat::Nat::configured(&config.drivers.direct)),
             #[cfg(target_os="linux")]
-            interfaces: interfaces::Interfaces::new(direct.clone()),
+            interfaces: interfaces::Interfaces::new(direct.as_ref()),
             lan: direct_addr.and_then(|a| lan::Discovery::open(a).ok()),
             exit_routes: ExitRouteManager::new(options.tun_name, direct.clone()),
             _device: device.clone(),
@@ -1126,6 +1126,10 @@ impl EngineActor {
             if channel.needs_start(now) {
                 if let Err(error) = channel.start(&self.input_tx, None).await {
                     channel.retry(error, now);
+                }
+                #[cfg(target_os="linux")]
+                if driver == DriverKind::Direct {
+                    self.interfaces.socket = channel.direct_socket.clone();
                 }
                 refresh = true;
             }
