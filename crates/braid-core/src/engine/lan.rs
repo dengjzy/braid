@@ -11,7 +11,9 @@ pub(super) struct Discovery {
     seen: HashMap<String, u64>,
 }
 impl Discovery {
-    pub(super) fn refresh(&mut self){self.next=Instant::now();}
+    pub(super) fn refresh(&mut self) {
+        self.next = Instant::now();
+    }
     pub(super) fn open(listen: SocketAddr) -> std::io::Result<Self> {
         let s = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         s.set_reuse_address(true)?;
@@ -38,10 +40,12 @@ impl Discovery {
 }
 impl EngineActor {
     pub(super) fn lan_candidate(&mut self, name: &str, addr: SocketAddr, now: Instant) -> bool {
-        let IpAddr::V4(ip) = addr.ip() else {
-            return false;
-        };
-        if addr.port() == 0 || !self.lan.as_ref().is_some_and(|l| l.on_link(ip)) {
+        if addr.port() == 0
+            || !self.lan.as_ref().is_some_and(|l| match addr.ip() {
+                IpAddr::V4(ip) => l.on_link(ip),
+                IpAddr::V6(ip) => l.listen.is_ipv6() && crate::ticket::usable_v6(ip),
+            })
+        {
             return false;
         }
         if let Some((_, frame)) = self.admin_probe(name, now) {
@@ -59,6 +63,14 @@ impl EngineActor {
             lan.next = now + Duration::from_secs(8);
             lan.nets.clear();
             for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+                if let if_addrs::IfAddr::V6(ref v) = interface.addr {
+                    if lan.listen.is_ipv6()
+                        && crate::ticket::usable_v6(v.ip)
+                        && (lan.listen.ip().is_unspecified() || lan.listen.ip() == IpAddr::V6(v.ip))
+                    {
+                        candidates.push(SocketAddr::from((v.ip, lan.listen.port())));
+                    }
+                }
                 let if_addrs::IfAddr::V4(v) = interface.addr else {
                     continue;
                 };
@@ -112,8 +124,10 @@ impl EngineActor {
                 break;
             }
         }
-        if candidates.is_empty(){return}
-        for (name,mailbox) in self.mailboxes.clone() {
+        if candidates.is_empty() {
+            return;
+        }
+        for (name, mailbox) in self.mailboxes.clone() {
             if self.control_path_for(&name).is_some() {
                 for addr in candidates.iter().copied().take(4) {
                     self.send_control_on(

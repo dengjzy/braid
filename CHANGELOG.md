@@ -2,6 +2,7 @@
 
 ## 0.1.0-r27.1 · Development preview
 
+- Discover IPv6 ULA and global addresses for dual-stack listeners. New mobile profiles use dual-stack UDP. IPv4-only configurations stay unchanged. 91 core tests passed before the mobile default change.
 - On route refresh, keep the current DERP session pumping while dialing its replacement. Core suite passed.
 - Desktop discovers a relay when generating an invitation. A remembered offline option skips directory and STUN. Typecheck, production build and 102 UI tests passed.
 - One signed braid5 invitation now accepts local TCP and DERP with one approval. Android accepts both braid4 and braid5. Core library suite passed.

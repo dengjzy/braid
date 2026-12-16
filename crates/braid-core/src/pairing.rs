@@ -42,7 +42,7 @@ struct Invite {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<Remote>,
-    hosts: Vec<Ipv4Addr>,
+    hosts: Vec<std::net::IpAddr>,
     port: u16,
     data: u16,
     secret: String,
@@ -82,7 +82,11 @@ impl Invite {
             ensure!(
                 !v.hosts.is_empty()
                     && v.hosts.len() <= 16
-                    && v.hosts.iter().all(Ipv4Addr::is_private)
+                    && v.hosts.iter().all(|ip| match ip {
+                        std::net::IpAddr::V4(v) => v.is_private(),
+                        std::net::IpAddr::V6(v) =>
+                            code.starts_with("braid5:") && ticket::usable_v6(*v),
+                    })
                     && v.port != 0
                     && v.data != 0,
                 "请使用局域网配对码"
@@ -315,8 +319,10 @@ impl Session {
             if let std::net::IpAddr::V4(ip) = address.ip() {
                 if ip.is_private() && (listen.ip().is_unspecified() || listen.ip() == address.ip())
                 {
-                    hosts.push(ip);
+                    hosts.push(ip.into());
                 }
+            } else {
+                hosts.push(address.ip());
             }
         }
         hosts.truncate(16);
@@ -324,7 +330,16 @@ impl Session {
             remote.is_some() || !hosts.is_empty() && listen.port() != 0,
             "请先连接局域网"
         );
-        let socket = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let has6 = hosts.iter().any(std::net::IpAddr::is_ipv6);
+        let socket = if has6 {
+            let sock = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+            sock.set_only_v6(false)?;
+            sock.bind(&SocketAddr::from(([0u16; 8], 0)).into())?;
+            sock.listen(16)?;
+            std::net::TcpListener::from(sock)
+        } else {
+            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?
+        };
         socket.set_nonblocking(true)?;
         let listener = TcpListener::from_std(socket)?;
         let until = now() + TTL;
@@ -344,7 +359,11 @@ impl Session {
         };
         let code = format!(
             "{}:{}",
-            if remote.is_some() { "braid5" } else { "braid4" },
+            if remote.is_some() || has6 {
+                "braid5"
+            } else {
+                "braid4"
+            },
             B64.encode(serde_json::to_vec(&inv)?)
         );
         Invite::parse(&code)?;
@@ -368,7 +387,10 @@ impl Session {
                 });
                 let (request, pending, mut stream, phone_key) = loop {
                     let (mut stream, addr) = listener.accept().await?;
-                    if !matches!(addr.ip(),std::net::IpAddr::V4(ip) if ip.is_private()) {
+                    if !match addr.ip().to_canonical() {
+                        std::net::IpAddr::V4(ip) => ip.is_private(),
+                        std::net::IpAddr::V6(ip) => ticket::usable_v6(ip),
+                    } {
                         continue;
                     }
                     let Ok(Ok(msg)) =
@@ -654,7 +676,7 @@ mod tests {
             host: "desktop".into(),
             key: id.public_key_string(),
             remote: None,
-            hosts: vec![Ipv4Addr::new(192, 168, 1, 1)],
+            hosts: vec![Ipv4Addr::new(192, 168, 1, 1).into()],
             port: 10001,
             data: 10002,
             secret: B64.encode([1u8; 32]),
@@ -674,12 +696,21 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_candidates_exclude_scoped_and_mapped_addresses() {
+        for addr in ["::", "::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1"] {
+            assert!(!ticket::usable_v6(addr.parse().unwrap()));
+        }
+        for addr in ["fd01::1", "2001:db8::1"] {
+            assert!(ticket::usable_v6(addr.parse().unwrap()));
+        }
+    }
+    #[test]
     fn lan_invites_require_private_hosts_and_both_ports() {
         let mut inv = Invite {
             host: "desk".into(),
             key: Identity::generate().public_key_string(),
             remote: None,
-            hosts: vec![Ipv4Addr::new(192, 168, 1, 2)],
+            hosts: vec![Ipv4Addr::new(192, 168, 1, 2).into()],
             port: 10444,
             data: 7733,
             secret: B64.encode([7u8; 32]),
@@ -693,13 +724,13 @@ mod tests {
             .is_ok()
         };
         assert!(valid(&inv));
-        inv.hosts.push(Ipv4Addr::new(203, 0, 113, 1));
+        inv.hosts.push(Ipv4Addr::new(203, 0, 113, 1).into());
         assert!(!valid(&inv));
         inv.hosts.clear();
         assert!(!valid(&inv));
-        inv.hosts.push(Ipv4Addr::LOCALHOST);
+        inv.hosts.push(Ipv4Addr::LOCALHOST.into());
         assert!(!valid(&inv));
-        inv.hosts[0] = Ipv4Addr::new(10, 0, 0, 1);
+        inv.hosts[0] = Ipv4Addr::new(10, 0, 0, 1).into();
         inv.port = 0;
         assert!(!valid(&inv));
         inv.port = 10001;

@@ -148,7 +148,7 @@ pub fn init(dir: &Path) -> Result<std::path::PathBuf> {
     if !path.exists() {
         let a = rand::random::<u8>();
         let b = rand::random::<u8>().clamp(1, 254);
-        let yaml=format!("node: mobile-{a:02x}{b:02x}\noverlay:\n  cidr: 10.173.0.0/16\n  ip: 10.173.{a}.{b}\n  mtu: 1200\n  hosts_sync: false\ndrivers:\n  direct:\n    listen: '0.0.0.0:0'\n");
+        let yaml=format!("node: mobile-{a:02x}{b:02x}\noverlay:\n  cidr: 10.173.0.0/16\n  ip: 10.173.{a}.{b}\n  mtu: 1200\n  hosts_sync: false\ndrivers:\n  direct:\n    listen: '[::]:0'\n");
         let cfg = BraidConfig::from_yaml(&yaml)?;
         let key = cfg.private_key_path(dir);
         if !key.exists() {

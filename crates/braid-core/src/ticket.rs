@@ -257,6 +257,11 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 
 /// Addresses a peer can dial directly: the configured port on every usable local IPv4,
 /// excluding the overlay itself, which a peer cannot reach before the tunnel exists.
+pub(crate) fn usable_v6(ip: std::net::Ipv6Addr) -> bool {
+    let bits = ip.segments()[0];
+    bits & 0xe000 == 0x2000 || bits & 0xfe00 == 0xfc00
+}
+
 pub fn local_direct_endpoints(listen: SocketAddr, overlay: Ipv4Net) -> Vec<SocketAddr> {
     let port = listen.port();
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
@@ -269,6 +274,14 @@ pub fn local_direct_endpoints(listen: SocketAddr, overlay: Ipv4Net) -> Vec<Socke
                 if !addr.ip.is_loopback()
                     && !addr.ip.is_link_local()
                     && !overlay.contains(&addr.ip) =>
+            {
+                Some(SocketAddr::from((addr.ip, port)))
+            }
+            if_addrs::IfAddr::V6(addr)
+                if listen.is_ipv6()
+                    && usable_v6(addr.ip)
+                    && (listen.ip().is_unspecified()
+                        || listen.ip() == std::net::IpAddr::V6(addr.ip)) =>
             {
                 Some(SocketAddr::from((addr.ip, port)))
             }
