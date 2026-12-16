@@ -241,9 +241,9 @@ public final class Home extends Activity {
     void pair(String code){
         if((code.startsWith("braid4:")||code.startsWith("braid5:"))){joinOnce(code);return;}
         LinearLayout panel=box(null,false,20);panel.setBackgroundColor(paper);
-        text(panel,"在同一局域网扫码或选择二维码图片。手动交换卡片需先设置中继。",14,muted,false);
+        text(panel,"扫码、选择图片或粘贴一次性邀请码。手动交换卡片需先设置中继。",14,muted,false);
         gap(panel,12);button(panel,"查看本机二维码",teal,tint,v->myCard());
-        gap(panel,16);EditText input=field(panel,"粘贴对方的设备卡片",false);
+        gap(panel,16);EditText input=field(panel,"粘贴邀请码或设备卡片",false);
         input.setText(code);gap(panel,12);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("添加设备").setView(panel).setNegativeButton("取消",null).setPositiveButton("核对设备",null).create();
         button(panel,"扫码加入",teal,tint,v->{dialog.dismiss();startActivityForResult(new Intent(this,Scan.class),42);});
@@ -251,8 +251,9 @@ public final class Home extends Activity {
         dialog.show();
         dialog.getButton(-1).setOnClickListener(v->{
             String s=input.getText().toString().trim();
+            if(s.length()<4096 && (s.startsWith("braid4:")||s.startsWith("braid5:"))){dialog.dismiss();joinOnce(s);return;}
             if(running){notice("请先断开网络再添加设备");return;}
-            if(!s.startsWith("braid3:")||s.length()>=4096){input.setError("需要手机配对卡片（braid3）");return;}
+            if(!s.startsWith("braid3:")||s.length()>=4096){input.setError("需要一次性邀请码或设备卡片");return;}
             String info=Core.command(getFilesDir().getAbsolutePath(),"preview",s);
             if(info.startsWith("!")){input.setError(info.substring(1));return;}
             new AlertDialog.Builder(this).setTitle("信任这台设备？").setMessage(info+"\n\n请通过可信渠道核对公钥。")

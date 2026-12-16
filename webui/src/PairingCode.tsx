@@ -197,9 +197,9 @@ export function MobileCards(props: Parameters<typeof ManualCards>[0]) {
   if(device)return <div>
     <p>{device.name} · {device.ip} 请求加入</p>
     <h2>{device.check}</h2>
-    <p>请核对手机上的六位数字。数字不一致或不认识这台设备，请拒绝。</p>
+    <p>请核对另一台设备上的六位数字。数字不一致或不认识这台设备，请拒绝。</p>
     <Button disabled={busy} onClick={()=>void submit('deny')}>拒绝</Button>
     <Button disabled={busy} data-agent-confirm="true" onClick={()=>void submit('approve')}>允许加入</Button>
   </div>;
-  return <>{remote && invite.code.startsWith("braid4:") && <p>中继目录不可用，本次请在同一网络扫码。</p>}<PairingCode value={invite.code}/><p>仅限一台手机 · {remaining} 秒后失效，请勿转发</p></>;
+  return <>{remote && invite.code.startsWith("braid4:") && <p>中继目录不可用，本次请在同一网络扫码。</p>}<PairingCode value={invite.code}/><Button onClick={()=>void copySetting(invite.code,'一次性邀请码',props.toaster)}>复制一次性邀请码</Button><p>仅限一台设备 · {remaining} 秒后失效，请勿转发</p></>;
 }

@@ -6,7 +6,7 @@ import { FormError } from './settings-form';
 export function readBraidCode(image: ImageData) {
   const text = jsQR(image.data, image.width, image.height, { inversionAttempts: 'dontInvert' })?.data.trim();
   if (!text) return null;
-  if (text.length > 4096 || !/^braid[13]:[\w.-]+$/.test(text)) throw Error('请扫描 Braid 生成的邀请码或设备卡片。');
+  if (text.length > 4096 || !/^braid[1345]:[\w.-]+$/.test(text)) throw Error('请扫描 Braid 生成的邀请码或设备卡片。');
   return text;
 }
 

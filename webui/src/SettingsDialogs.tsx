@@ -85,13 +85,14 @@ export function SettingsDialogs({ dialog, config, ...services }: DialogServices 
 }
 
 function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & { initial?: 'join' }) {
-  const [tab, setTab] = useState<'join'|'invite'|'mobile'>(initial ?? 'invite');
+  const [tab, setTab] = useState<'join'|'invite'|'mobile'>(initial ?? 'mobile');
   const [savedName, setSavedName] = useState('');
   const [scannedCard, setScannedCard] = useState('');
   const [copied, setCopied] = useState(false);
   const [invite, setInvite] = useState<Invite | null>(null);
   const [inviteError, setInviteError] = useState('');
   const [inviteAttempt, retryInvite] = useState(0);
+  const [once,setOnce]=useState('');
   const [ticket, setTicket] = useState('');
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -113,6 +114,7 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
   function changeTicket(next: string) {
     previewRequest.current?.abort();
     previewRequest.current = null;
+    setOnce('');
     setTicket(next);
     setPreview(null);
     setPreviewError('');
@@ -142,6 +144,11 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
     setPreviewing(true);
     setPreviewError('');
     try {
+      if(/^braid[45]:/.test(text)){
+        const data=await post<{preview:string}>('/api/pair',{action:'previewJoin',code:text},{signal:request.signal});
+        if(!request.signal.aborted)setOnce(data.preview);
+        return;
+      }
       const response = await post<Preview>('/api/ticket/preview', { ticket: text }, { signal: request.signal });
       if (!request.signal.aborted) setPreview(response);
     } catch (cause) {
@@ -155,6 +162,15 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
   }
 
   async function joinPeer() {
+    if(once && !previewing){
+      await join.run(async()=>{
+        const {peer}=await post<{peer:string}>('/api/pair',{action:'join',code:ticket.trim()});
+        await refresh();
+        toaster.success('已添加 '+peer);
+        onClose();
+      },ticket.trim());
+      return;
+    }
     if (!preview || preview.conflict || previewing) return;
     await join.run(async () => {
       const { synced } = await post<{ synced: boolean }>('/api/join', { ticket: ticket.trim() });
@@ -178,12 +194,13 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
       <DialogBackdrop />
       <DialogContent className="settings-dialog ticket-dialog">
         <DialogTitle>添加设备</DialogTitle>
-        <DialogDescription>{{invite:'电脑之间先发送本机邀请码，再把对方的邀请码带回这里导入。连接手机请选择「手机配对」。',join:'扫描对方二维码，或粘贴邀请码。核对设备后再添加。',mobile:'默认使用局域网。手机点「扫码加入」，核对数字后在电脑上允许加入。'}[tab]}</DialogDescription>
-        <Tabs value={tab} onValueChange={value => { setScannedCard(''); setTab(value === 'mobile' ? value : value === 'join' ? 'join' : 'invite'); }} aria-label="邀请码步骤">
+        <DialogDescription>{{invite:'电脑之间先发送本机邀请码，再把对方的邀请码带回这里导入。推荐使用「扫码配对」。',join:'扫描对方二维码，或粘贴邀请码。核对设备后再添加。',mobile:'手机或电脑均可加入。请只邀请你信任的设备。'}[tab]}</DialogDescription>
+        <Tabs value={tab} onValueChange={value => { if(join.pending)return; setScannedCard(''); setTab(value === 'mobile' ? value : value === 'join' ? 'join' : 'invite'); }} aria-label="邀请码步骤">
           <TabsList aria-label="邀请码步骤" className="settings-tabs">
-            <TabsTab value="invite">本机邀请码</TabsTab>
+            <TabsTab value="mobile">扫码配对</TabsTab>
             <TabsTab value="join">导入节点邀请码</TabsTab>
-            <TabsTab value="mobile">手机配对</TabsTab>
+            <TabsTab value="invite">本机邀请码</TabsTab>
+
           </TabsList>
           <TabsPanel value="mobile">{tab === 'mobile' && <MobileCards toaster={toaster} onClose={onClose} initialCard={scannedCard} refresh={refresh}/>}</TabsPanel>
           <TabsPanel value="invite" keepMounted>
@@ -232,12 +249,13 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
                   aria-label="节点邀请码"
                   value={ticket}
                   onValueChange={changeTicket}
-                  placeholder="braid1:…"
+                  placeholder="粘贴一次性邀请码或 braid1 邀请码"
                   disabled={join.pending}
                 />
               </Field>
 
               <FormError>{previewError || join.error}</FormError>
+              {once && <div role="status"><p>{once}</p>{join.pending?'等待对方允许加入…':'核对设备和中继服务后再确认添加。'}</div>}
               {preview && (
                 <div className="ticket-preview">
                   <TicketDetails node={preview.ticket} />
@@ -251,7 +269,7 @@ function TicketDialog({ onClose, refresh, toaster, initial }: DialogServices & {
                   className="primary"
                   aria-label="确认添加节点"
                   data-agent-confirm={`导入已校验节点${preview ? ` ${preview.ticket.node}` : ''}并写入 braid.yaml，开启节点同步时会向其他在线节点发送节点信息`}
-                  disabled={!preview || Boolean(preview.conflict) || previewing || join.pending}
+                  disabled={(!once && (!preview || Boolean(preview.conflict))) || previewing || join.pending}
                   onClick={joinPeer}
                 >{join.pending ? '正在添加…' : '确认添加'}</Button>
               </div>

@@ -179,7 +179,7 @@ export function Home({ config,status,stale,onPeer,onCopy,onOverview,onMeta,onInv
           <div className="start-options">
             <div>
               <strong>这是第一台设备</strong>
-              <p>邀请另一台电脑，或选择「手机配对」。</p>
+              <p>生成一次性二维码，邀请手机或电脑加入。</p>
               <button type="button" className="desk-cta hp-primary" onClick={onInvite}><Icon name="plus"/>创建网络</button>
             </div>
             {onImport && <div>

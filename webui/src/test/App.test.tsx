@@ -716,6 +716,8 @@ it('previews a remote ticket and requires approval before an Agent joins it', as
   selectTab('节点管理');
   fireEvent.click(screen.getByRole('button', { name: /添加节点 \/ 邀请码/ }));
   const dialog = await screen.findByRole('dialog', { name: /^添加设备$/ });
+  expect(within(dialog).getByRole("tab",{name:"扫码配对"})).toHaveAttribute("aria-selected","true");
+  fireEvent.click(within(dialog).getByRole("tab",{name:"本机邀请码"}));
   await waitFor(() => expect(within(dialog).getByDisplayValue(localTicket)).toBeInTheDocument());
   expect(dialog).toHaveTextContent('再把对方的邀请码带回这里导入');
   fireEvent.click(within(dialog).getByRole('tab', { name: /导入节点邀请码/ }));

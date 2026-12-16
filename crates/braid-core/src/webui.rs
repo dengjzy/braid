@@ -798,6 +798,7 @@ async fn config_view(panel: &Panel, engine: &EngineHandle) -> ApiResult<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PairAction {
+    code: Option<String>,
     action: String,
     control: Option<String>,
     request: Option<String>,
@@ -811,6 +812,13 @@ async fn pair(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Va
         let url=url::Url::parse(&catalog).map_err(|_|ApiError::bad("无效中继目录"))?;
         if url.scheme()!="https" || !url.username().is_empty() || url.password().is_some(){return Err(ApiError::bad("请使用 HTTPS 中继目录"));}
         return Ok(json!({"url":catalog}));
+    }
+    if matches!(cmd.action.as_str(),"previewJoin"|"join") {
+        let code=cmd.code.as_deref().ok_or_else(||ApiError::bad("缺少邀请码"))?;
+        let preview=crate::pairing::preview(&panel.config_path,code).map_err(|e|ApiError::bad(e.to_string()))?;
+        if cmd.action=="previewJoin"{return Ok(json!({"preview":preview}));}
+        let peer=crate::pairing::join(&panel.config_path,code,Some(engine.clone())).await.map_err(|e|ApiError::bad(e.to_string()))?;
+        return Ok(json!({"peer":peer}));
     }
     let mut slot = panel.pairing.lock().await;
     if cmd.action == "start" {
