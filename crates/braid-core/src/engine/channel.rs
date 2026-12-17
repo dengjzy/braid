@@ -315,6 +315,7 @@ impl Channel {
             stats: self.stats.clone(),
         };
         let task_cancel = cancel.clone();
+        tracing::info!(driver = %self.driver, "channel starting");
         self.live = Some(Instance {
             tx,
             cancel,
@@ -327,6 +328,12 @@ impl Channel {
     pub fn ready(&mut self, start: StartResult) {
         self.running_since = Some(Instant::now());
         self.info.last_error = None;
+        tracing::info!(
+            driver = %self.driver,
+            underlay = %start.self_underlay_ip,
+            port = start.listen_port,
+            "channel ready"
+        );
         self.info.start = Some(start);
         self.state = DriverLifecycle::Running;
     }
@@ -391,6 +398,9 @@ impl Channel {
         self.detail = None;
         self.info.key_expiry = None;
         if let Some(live) = &self.live {
+            if self.state != DriverLifecycle::Stopping {
+                tracing::info!(driver = %self.driver, "channel stopping");
+            }
             self.state = DriverLifecycle::Stopping;
             self.stopping_since.get_or_insert(now);
             live.cancel.send_replace(true);
@@ -445,7 +455,10 @@ impl Channel {
             return true;
         }
         match result {
-            Ok(Outcome::Stopped) => self.reset(),
+            Ok(Outcome::Stopped) => {
+                tracing::info!(driver = %self.driver, "channel sleeping");
+                self.reset();
+            }
             Ok(Outcome::Retry(error) | Outcome::Failed(error))
                 if self.desired && !self.sleeping() =>
             {

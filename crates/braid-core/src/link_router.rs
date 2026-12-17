@@ -619,6 +619,14 @@ impl LinkRouter {
 
     fn record(&mut self, event: Option<RouterEvent>) {
         if let Some(event) = event {
+            tracing::info!(
+                peer = %event.peer,
+                old = ?event.old_link,
+                new = ?event.new_link,
+                reason = ?event.reason,
+                detection_ms = event.detection_ms,
+                "route switched"
+            );
             if self.events.len() == EVENT_CAPACITY {
                 self.events.pop_front();
             }

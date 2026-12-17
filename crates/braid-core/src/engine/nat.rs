@@ -155,13 +155,13 @@ impl Nat {
         }
         fresh
     }
-    fn remember(&mut self, addr: SocketAddr, now: Instant) {
+    fn remember(&mut self, addr: SocketAddr, now: Instant) -> bool {
         const MAX_MAPPINGS: usize = 8;
         self.mapped
             .retain(|(_, t)| now.duration_since(*t) < Duration::from_secs(40));
         if let Some((_, t)) = self.mapped.iter_mut().find(|(a, _)| *a == addr) {
             *t = now;
-            return;
+            return false;
         }
         if self.mapped.len() >= MAX_MAPPINGS {
             // Preserve the primary (first) mapping so current() stays stable.
@@ -174,6 +174,7 @@ impl Nat {
             }
         }
         self.mapped.push((addr, now));
+        true
     }
 }
 pub(super) fn suitable(a: SocketAddr) -> bool {
@@ -267,13 +268,17 @@ impl EngineActor {
         };
         if suitable(mapped) {
             let addr = mapped;
-            s.remember(addr, now);
+            let newly_discovered = s.remember(addr, now);
             if s.advertised.contains(&addr) {
                 return true;
             }
             s.advertised.push(addr);
             s.sent = None;
-            tracing::debug!("STUN mapping verified");
+            if newly_discovered {
+                tracing::info!(%addr, "STUN mapping discovered");
+            } else {
+                tracing::debug!(%addr, "STUN mapping verified");
+            }
             for peer in self.peers.keys().cloned().collect::<Vec<_>>() {
                 if let Some(p) = self.control_path_for(&peer) {
                     self.send_control_on(&peer, p, &ControlMessage::Candidate { addr, reply: true })

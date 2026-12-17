@@ -30,6 +30,26 @@ use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
 
 // Rust ignores SIGPIPE, so a CLI piped into `head` panics on the first short write.
+const DEFAULT_LOG_FILTER: &str = "braid_core=info,braid_direct=info,braid_cli=info,warn";
+
+fn build_log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| {
+            tracing_subscriber::EnvFilter::try_new(DEFAULT_LOG_FILTER)
+                .expect("static default log filter is valid")
+        })
+}
+
+fn init_logging() {
+    let filter = build_log_filter(std::env::var("RUST_LOG").ok().as_deref());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 #[cfg(unix)]
 fn restore_sigpipe() {
     // SAFETY: restoring the default disposition has no preconditions.
@@ -243,6 +263,7 @@ async fn main() -> Result<()> {
             mode,
             no_open,
         } => {
+            init_logging();
             desktop::run(profile, mode, no_open).await?;
         }
         Command::Release(command) => command.run()?,
@@ -283,10 +304,7 @@ async fn main() -> Result<()> {
             no_ui,
             no_open,
         } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                .with_writer(std::io::stderr)
-                .init();
+            init_logging();
             run_node(
                 &config,
                 no_tun,
@@ -893,5 +911,23 @@ fn print_ping(peer: &str, rounds: &[PingRound]) {
             result.push_str(&format!("  skipped {count} ({reason})"));
         }
         println!("{peer}  {link}  {result}");
+    }
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+
+    #[test]
+    fn default_log_filter_enables_info_and_respects_rust_log() {
+        let default = build_log_filter(None).to_string();
+        assert!(default.contains("braid_core=info"), "got {default}");
+        assert!(default.contains("braid_direct=info"), "got {default}");
+        assert!(default.contains("braid_cli=info"), "got {default}");
+        assert_eq!(build_log_filter(Some("   ")).to_string(), default);
+        assert_eq!(
+            build_log_filter(Some("braid_core=debug,warn")).to_string(),
+            "braid_core=debug,warn"
+        );
     }
 }

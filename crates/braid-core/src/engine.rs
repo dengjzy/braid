@@ -578,6 +578,18 @@ impl BraidEngine {
         }
         actor.init_sync_records();
         actor.reconcile_exit_node().await;
+        let exit_status = actor.exit_status();
+        tracing::info!(
+            node = %actor.config.node,
+            overlay_ip = %actor.config.overlay.ip,
+            peers = actor.peers.len(),
+            lazy = ?actor.config.lazy.mode,
+            exit_advertise = actor.config.exit_node.advertise,
+            exit_use = ?actor.config.exit_node.use_node,
+            exit_os_route_active = exit_status.os_route_active,
+            exit_proxy_active = exit_status.proxy_active,
+            "braid engine started"
+        );
 
         let tasks = vec![
             tokio::spawn(read_device(device.clone(), input_tx.clone(), stop.clone())),
@@ -1908,6 +1920,7 @@ impl EngineActor {
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if remote.crypto.receive_response(frame, now) && self.adopt_path(&name, &path, now)
                 {
+                    tracing::info!(peer = %name, link = %link, "session established");
                     self.path_flags(&name, &link, path, flags, now);
                     self.router.mark_established(&name, &link, now);
                     if self.mailboxes.contains_key(&name) {
@@ -2966,6 +2979,7 @@ impl EngineActor {
                 let _ = reply.send(result);
             }
             Command::NetworkChanged(reply) => {
+                tracing::info!("network changed; refreshing discovery and relays");
                 self.nat = nat::Nat::configured(&self.config.drivers.direct);
                 if let Some(lan) = self.lan.as_mut() {
                     lan.refresh();
@@ -3103,7 +3117,18 @@ impl EngineActor {
             self.broadcast_control(None, &ControlMessage::ExitCap(self.local_exit_cap.clone()))
                 .await;
         }
-        Ok(self.exit_status())
+        let status = self.exit_status();
+        tracing::info!(
+            advertise = status.config.advertise,
+            use_node = ?status.config.use_node,
+            mode = ?status.config.mode,
+            os_route_active = status.os_route_active,
+            os_route_error = ?status.os_route_error,
+            proxy_active = status.proxy_active,
+            proxy_error = ?status.proxy_error,
+            "exit node updated"
+        );
+        Ok(status)
     }
 
     async fn handle_local_meta_update(
