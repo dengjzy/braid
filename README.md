@@ -19,6 +19,16 @@ Give each device one private IP. Braid measures the paths between devices and ca
 
 Choose 1 for a system tunnel with network privileges, or 2 for pairing and management only. Keep the terminal open.
 
+## Install with an AI agent
+
+Paste this into Claude Code, Codex, OpenCode, Cursor, or another coding assistant with terminal access:
+
+```text
+Read https://dengjzy.github.io/braid/SKILL.md and install, configure, and verify Braid on this machine. Ask me before privilege elevation or approving pairing codes.
+```
+
+You can also point the agent directly at [SKILL.md](SKILL.md) (includes SHA-256 verification, service setup, pairing, and `journalctl` / panel log diagnostics).
+
 ## Try two computers on a LAN
 
 Start with Direct. No provider account or relay is needed for this test. Generate a one-time invitation and scan it on the second computer, then run three probes and compare the per-link and combined results.

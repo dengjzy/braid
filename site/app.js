@@ -18,10 +18,10 @@ buttons.forEach((button, i) => button.onclick = () => {
   select('#route').textContent = ['Direct · 4 ms','Tailscale · 38 ms','NetBird · 55 ms'][i];
 });
 select('#prompt').onclick = async () => {
-  const url = 'https://github.com/dengjzy/braid/blob/v0.1.0/docs/START.md';
-  const prompt = zh ? '请参考 '+url+'，用已有的 Braid 程序引导我配对两台设备并验证连通性。由我核对数字和批准加入。' : 'Use '+url+' to guide me through pairing and verifying two devices with my existing Braid build. Leave verification and approval to me.';
+  const url = 'https://dengjzy.github.io/braid/SKILL.md';
+  const prompt = zh ? '阅读 '+url+'，在本机安装、配置并验证 Braid（提权和核对 6 位配对码前请先向我确认）。' : 'Read '+url+' and install, configure, and verify Braid on this machine. Ask me before privilege elevation or approving pairing codes.';
   try {
     await navigator.clipboard.writeText(prompt);
-    select('#result').textContent = zh ? '已复制，粘贴到你的编程助手中。' : 'Copied. Paste into your coding assistant.';
+    select('#result').textContent = zh ? '已复制，粘贴到你的 AI 编程助手中。' : 'Copied. Paste into your AI coding assistant.';
   } catch { select('#result').textContent = prompt; }
 };
