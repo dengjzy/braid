@@ -165,16 +165,60 @@ pub(super) fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn o_nofollow() -> std::os::raw::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o400000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+/// Open a path without following a symlink in the final component on Unix.
+pub(super) fn open_no_follow(path: &Path, options: &mut fs::OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(o_nofollow());
+    }
+    options.open(path)
+}
+
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     const MAX_METADATA_BYTES: u64 = 32 * 1024;
-    let meta = fs::symlink_metadata(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    let file = open_no_follow(path, &mut options)?;
+    let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_METADATA_BYTES,
         "invalid update metadata file"
     );
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_METADATA_BYTES + 1)
+    file.take(MAX_METADATA_BYTES + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= MAX_METADATA_BYTES,

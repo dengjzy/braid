@@ -27,6 +27,7 @@ pub fn apply(path: &Path, text: &str) -> Result<String> {
         _ => anyhow::bail!("未知通道"),
     };
     ensure!(!body.is_empty(), "请输入配置，或输入 off 停用");
+    let _guard = braid_core::update_server::config_edit_lock();
     let mut doc: Value = serde_yaml::from_str(&fs::read_to_string(path)?)?;
     if body == "off" {
         doc["drivers"][&name] = json!({"enabled":false});
@@ -61,7 +62,7 @@ pub fn apply(path: &Path, text: &str) -> Result<String> {
         if fields.contains(&"ip") {
             settings["ip"]
                 .as_str()
-                .unwrap()
+                .context("请输入虚拟 IPv4 地址")?
                 .parse::<Ipv4Addr>()
                 .context("请输入虚拟 IPv4 地址")?;
         }
@@ -76,7 +77,7 @@ pub fn apply(path: &Path, text: &str) -> Result<String> {
             }
             settings["server"]
                 .as_str()
-                .unwrap()
+                .context("服务器格式为 IP:端口")?
                 .parse::<SocketAddr>()
                 .context("服务器格式为 IP:端口")?;
             if let Some(v) = settings.get("password") {

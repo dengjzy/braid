@@ -5,6 +5,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use ipnet::Ipv4Net;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,9 +20,15 @@ use tokio::time::{sleep, timeout};
 
 const MAX_HTTP_HEAD: usize = 8192;
 const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS_PER_PEER: usize = 4;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Serialize read/modify/write edits to `braid.yaml` made from other crates.
+pub fn config_edit_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::config::config_edit_lock()
+}
 
 pub struct UpdateArtifactServer {
     addr: SocketAddr,
@@ -45,17 +52,27 @@ impl UpdateArtifactServer {
         let (manifests, catalog) = watch::channel(Arc::new(Vec::new()));
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
+            let mut per_peer: HashMap<IpAddr, usize> = HashMap::new();
             let store_dir = Arc::new(store_dir);
             loop {
                 tokio::select! {
                     result = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                         match result {
                             Ok((client, peer)) if allowed(peer.ip(), overlay, allow_loopback_peers) => {
-                                let catalog = catalog.clone();
-                                let dir = store_dir.clone();
-                                connections.spawn(async move {
-                                    let _ = timeout(TRANSFER_TIMEOUT, serve(client, &dir, catalog)).await;
-                                });
+                                let ip = peer.ip().to_canonical();
+                                let active = per_peer.get(&ip).copied().unwrap_or(0);
+                                if active >= MAX_CONNECTIONS_PER_PEER {
+                                    drop(client);
+                                    tracing::warn!(%ip, "artifact peer connection limit reached");
+                                } else {
+                                    *per_peer.entry(ip).or_default() += 1;
+                                    let catalog = catalog.clone();
+                                    let dir = store_dir.clone();
+                                    connections.spawn(async move {
+                                        let _ = timeout(TRANSFER_TIMEOUT, serve(client, &dir, catalog)).await;
+                                        ip
+                                    });
+                                }
                             }
                             Ok(_) => {}
                             Err(error) => {
@@ -64,7 +81,16 @@ impl UpdateArtifactServer {
                             }
                         }
                     }
-                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        if let Ok(ip) = joined {
+                            if let Some(count) = per_peer.get_mut(&ip) {
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    per_peer.remove(&ip);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -120,17 +146,43 @@ async fn read_head(reader: &mut BufReader<TcpStream>) -> Result<String> {
     .context("HTTP header timed out")?
 }
 
-async fn send_head(stream: &mut TcpStream, status: &str, mime: &str, len: u64) -> Result<()> {
-    stream.write_all(format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
-    ).as_bytes()).await?;
+async fn write_all_idle(stream: &mut TcpStream, mut data: &[u8], idle: Duration) -> Result<()> {
+    while !data.is_empty() {
+        let written = timeout(idle, stream.write(data))
+            .await
+            .with_context(|| format!("artifact peer write timed out after {idle:?}"))??;
+        ensure!(written > 0, "artifact peer closed the connection");
+        data = &data[written..];
+    }
     Ok(())
+}
+
+async fn send_head(
+    stream: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    len: u64,
+    idle: Duration,
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    );
+    write_all_idle(stream, head.as_bytes(), idle).await
 }
 
 async fn serve(
     stream: TcpStream,
     dir: &Path,
     catalog: watch::Receiver<Arc<Vec<SignedReleaseManifest>>>,
+) -> Result<()> {
+    serve_with_idle(stream, dir, catalog, IDLE_TIMEOUT).await
+}
+
+async fn serve_with_idle(
+    stream: TcpStream,
+    dir: &Path,
+    catalog: watch::Receiver<Arc<Vec<SignedReleaseManifest>>>,
+    idle: Duration,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader).await?;
@@ -139,13 +191,20 @@ async fn serve(
     let (Some("GET"), Some(path), Some("HTTP/1.1"), None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
-        return send_head(&mut stream, "400 Bad Request", "text/plain", 0).await;
+        return send_head(&mut stream, "400 Bad Request", "text/plain", 0, idle).await;
     };
     let manifests = catalog.borrow().clone();
     if path == "/v1/manifests" {
         let json = serde_json::to_vec(manifests.as_ref())?;
-        send_head(&mut stream, "200 OK", "application/json", json.len() as u64).await?;
-        stream.write_all(&json).await?;
+        send_head(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            json.len() as u64,
+            idle,
+        )
+        .await?;
+        write_all_idle(&mut stream, &json, idle).await?;
         return Ok(());
     }
     let Some(manifest) = path
@@ -153,20 +212,29 @@ async fn serve(
         .filter(|digest| valid_sha256(digest))
         .and_then(|digest| manifests.iter().find(|m| m.sha256 == digest))
     else {
-        return send_head(&mut stream, "404 Not Found", "text/plain", 0).await;
+        return send_head(&mut stream, "404 Not Found", "text/plain", 0, idle).await;
     };
     let path = dir.join(format!("{}.bin", manifest.sha256));
     let Ok(file) = open_artifact(&path, manifest.size).await else {
-        return send_head(&mut stream, "404 Not Found", "text/plain", 0).await;
+        return send_head(&mut stream, "404 Not Found", "text/plain", 0, idle).await;
     };
     send_head(
         &mut stream,
         "200 OK",
         "application/octet-stream",
         manifest.size,
+        idle,
     )
     .await?;
-    tokio::io::copy(&mut file.take(manifest.size), &mut stream).await?;
+    let mut file = file.take(manifest.size);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut sent = 0u64;
+    while sent < manifest.size {
+        let read = file.read(&mut buf).await?;
+        ensure!(read > 0, "artifact ended before its declared size");
+        write_all_idle(&mut stream, &buf[..read], idle).await?;
+        sent += read as u64;
+    }
     Ok(())
 }
 
@@ -491,5 +559,103 @@ mod tests {
             b"braid"
         );
         assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn artifact_server_caps_connections_per_peer() {
+        let overlay = "10.173.0.0/16".parse().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let server = UpdateArtifactServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            overlay,
+            true,
+            temp.path().into(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_PEER {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(b"G").await.unwrap();
+            held.push(client);
+        }
+        sleep(Duration::from_millis(100)).await;
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let _ = extra
+            .write_all(b"GET /v1/manifests HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let dropped = timeout(Duration::from_secs(2), extra.read(&mut buf))
+            .await
+            .expect("extra connection should be rejected promptly");
+        assert!(
+            matches!(dropped, Ok(0) | Err(_)),
+            "extra peer should be dropped, got {dropped:?}"
+        );
+
+        held.pop();
+        let mut recovered = false;
+        for _ in 0..100 {
+            sleep(Duration::from_millis(20)).await;
+            let mut client = match TcpStream::connect(addr).await {
+                Ok(client) => client,
+                Err(_) => continue,
+            };
+            if client
+                .write_all(b"GET /v1/manifests HTTP/1.1\r\nHost: test\r\n\r\n")
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let mut response = String::new();
+            if let Ok(Ok(_)) =
+                timeout(Duration::from_secs(1), client.read_to_string(&mut response)).await
+            {
+                if response.starts_with("HTTP/1.1 200") {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        assert!(recovered, "slot should be reusable after a peer disconnects");
+        drop(held);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn artifact_writes_time_out_when_peer_stops_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = vec![0u8; 16 * 1024 * 1024];
+        let (_, manifest) = fixture(&data);
+        std::fs::write(
+            temp.path().join(format!("{}.bin", manifest.sha256)),
+            &data,
+        )
+        .unwrap();
+        let (_catalog_tx, catalog) = watch::channel(Arc::new(vec![manifest.clone()]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /v1/artifacts/{} HTTP/1.1\r\nHost: test\r\n\r\n",
+                    manifest.sha256
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            serve_with_idle(server_stream, temp.path(), catalog, Duration::from_millis(50)),
+        )
+        .await
+        .expect("stalled write should hit the idle timeout");
+        assert!(result.is_err());
+        drop(client);
     }
 }

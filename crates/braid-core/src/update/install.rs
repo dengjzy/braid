@@ -1,5 +1,5 @@
 use super::{
-    store::{file_sha256, hash_and_copy, read_json, write_json},
+    store::{hash_and_copy, open_no_follow, read_json, write_json},
     valid_sha256, ComponentKind, ReleaseStore, SignedReleaseManifest,
 };
 use crate::crypto::unix_time_ms;
@@ -109,7 +109,7 @@ async fn stage(
         lock.try_lock()
             .context("another update is working on this binary")?;
         check_regular_if_present(&source)?;
-        let source = File::open(source)?;
+        let source = open_regular_nofollow(&source)?;
         ensure!(
             source.metadata()?.len() == manifest.size,
             "cached artifact has incorrect size"
@@ -155,7 +155,7 @@ impl Staged {
         // Reopen the exact preflighted image. Reject a probe that modified/replaced it.
         check_regular_if_present(&self.staged)?;
         ensure!(
-            file_sha256(&self.staged)? == self.manifest.sha256,
+            hash_regular_nofollow(&self.staged)? == self.manifest.sha256,
             "staged binary changed during preflight"
         );
         let _state_lock = state_lock(state)?;
@@ -249,12 +249,36 @@ fn check_regular_if_present(path: &Path) -> Result<bool> {
 
 fn open_lock(path: &Path) -> Result<File> {
     check_regular_if_present(path)?;
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    let file = open_no_follow(path, &mut options)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected regular file at {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<File> {
+    ensure!(
+        check_regular_if_present(path)?,
+        "missing binary {}",
+        path.display()
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let file = open_no_follow(path, &mut options)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected regular file at {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn hash_regular_nofollow(path: &Path) -> Result<String> {
+    Ok(hash_and_copy(open_regular_nofollow(path)?, io::sink())?.0)
 }
 
 fn state_lock(state_dir: &Path) -> Result<File> {
@@ -266,14 +290,10 @@ fn state_lock(state_dir: &Path) -> Result<File> {
 }
 
 fn copy_executable(source: &Path, dest: &Path, expected: Option<&str>) -> Result<String> {
-    ensure!(
-        check_regular_if_present(source)?,
-        "missing binary {}",
-        source.display()
-    );
+    let source = open_regular_nofollow(source)?;
     let parent = dest.parent().context("missing binary parent")?;
     let mut temp = NamedTempFile::new_in(parent)?;
-    let (hash, _) = hash_and_copy(File::open(source)?, &mut temp)?;
+    let (hash, _) = hash_and_copy(source, &mut temp)?;
     if let Some(expected) = expected {
         ensure!(expected == hash, "backup SHA-256 mismatch");
     }
@@ -289,7 +309,7 @@ fn restore_backup(target: &Path, prior: &str) -> Result<()> {
 }
 
 impl PendingCoreUpgrade {
-    fn check_paths(&self) -> Result<()> {
+    fn check_path_shape(&self) -> Result<()> {
         ensure_no_traversal(&self.target_path)?;
         ensure!(
             self.target_path.is_absolute()
@@ -300,6 +320,11 @@ impl PendingCoreUpgrade {
             valid_sha256(&self.from_sha256) && valid_sha256(&self.to_sha256),
             "invalid pending core digests"
         );
+        Ok(())
+    }
+
+    fn check_paths(&self) -> Result<()> {
+        self.check_path_shape()?;
         ensure!(
             check_regular_if_present(&self.target_path)?,
             "core target is missing"
@@ -310,7 +335,7 @@ impl PendingCoreUpgrade {
 
 fn restore_core(state_dir: &Path, pending: &PendingCoreUpgrade) -> Result<()> {
     pending.check_paths()?;
-    let current = file_sha256(&pending.target_path)?;
+    let current = hash_regular_nofollow(&pending.target_path)?;
     if current == pending.to_sha256 {
         restore_backup(&pending.target_path, &pending.from_sha256)?;
     } else if current != pending.from_sha256 {
@@ -332,6 +357,14 @@ pub fn check_pending_core_upgrade_for_executable(
     check_pending(state_dir, Some(executable))
 }
 
+/// Validate an interrupted core upgrade journal.
+///
+/// A pending journal is only meaningful while the binary at `target_path` is
+/// either the staged release (`to_sha256`) or the backup it replaced
+/// (`from_sha256`). If the operator manually moved or replaced the binary with
+/// another build, the stale journal is discarded and startup continues instead
+/// of failing every boot forever. Malformed journals and journals targeting a
+/// different running executable still return an error.
 fn check_pending(state_dir: &Path, executable: Option<&Path>) -> Result<RollbackOutcome> {
     let path = state_dir.join(PENDING);
     if !path.try_exists()? {
@@ -342,6 +375,15 @@ fn check_pending(state_dir: &Path, executable: Option<&Path>) -> Result<Rollback
         return Ok(RollbackOutcome::None);
     }
     let mut pending: PendingCoreUpgrade = read_json(&path)?;
+    pending.check_path_shape()?;
+    if !pending.target_path.try_exists()? {
+        tracing::warn!(
+            target = %pending.target_path.display(),
+            "discarding stale pending core upgrade for missing binary"
+        );
+        fs::remove_file(path)?;
+        return Ok(RollbackOutcome::None);
+    }
     pending.check_paths()?;
     if let Some(executable) = executable {
         ensure!(
@@ -349,11 +391,18 @@ fn check_pending(state_dir: &Path, executable: Option<&Path>) -> Result<Rollback
             "pending upgrade target differs from the running executable"
         );
     }
-    let current = file_sha256(&pending.target_path)?;
+    let current = hash_regular_nofollow(&pending.target_path)?;
     if current != pending.to_sha256 {
-        ensure!(
-            current == pending.from_sha256,
-            "live binary does not match pending core upgrade"
+        if current == pending.from_sha256 {
+            fs::remove_file(path)?;
+            return Ok(RollbackOutcome::None);
+        }
+        // The operator replaced the binary outside our transaction. The journal
+        // no longer describes the live executable, so clear it rather than
+        // bricking every subsequent launch.
+        tracing::warn!(
+            target = %pending.target_path.display(),
+            "discarding stale pending core upgrade after manual binary replacement"
         );
         fs::remove_file(path)?;
         return Ok(RollbackOutcome::None);
@@ -497,5 +546,28 @@ mod tests {
         assert!(!confirm_core_upgrade_if_matches(&f.state, &first).unwrap());
         assert!(confirm_core_upgrade_if_matches(&f.state, &second).unwrap());
         assert!(!confirm_pending_core_upgrade(&f.state).unwrap());
+    }
+
+    #[tokio::test]
+    async fn manual_binary_replacement_discards_stale_pending_upgrade() {
+        let f = Fixture::new(ComponentKind::Core);
+        fs::write(&f.target, b"previous").unwrap();
+        f.apply_core().await.unwrap();
+        fs::write(&f.target, b"manually replaced binary").unwrap();
+        assert_eq!(
+            check_pending_core_upgrade(&f.state).unwrap(),
+            RollbackOutcome::None
+        );
+        assert!(!f.state.join(PENDING).exists());
+        assert_eq!(fs::read(&f.target).unwrap(), b"manually replaced binary");
+
+        fs::write(&f.target, b"previous").unwrap();
+        f.apply_core().await.unwrap();
+        fs::remove_file(&f.target).unwrap();
+        assert_eq!(
+            check_pending_core_upgrade(&f.state).unwrap(),
+            RollbackOutcome::None
+        );
+        assert!(!f.state.join(PENDING).exists());
     }
 }

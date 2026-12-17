@@ -10,6 +10,7 @@ use braid_core::{
 };
 use std::{
     ffi::{c_char, CStr, CString},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -18,11 +19,16 @@ use tokio::{runtime::Runtime, sync::mpsc};
 
 struct Session {
     engine: BraidEngine,
-    tx: mpsc::Sender<Vec<u8>>,
-    rx: Arc<Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
+#[derive(Clone)]
+struct DataPlane {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: Arc<Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
+}
 static LIVE: Mutex<Option<Session>> = Mutex::new(None);
+// Packet forwarding never waits on the control-plane lifecycle lock.
+static DATA: Mutex<Option<DataPlane>> = Mutex::new(None);
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -38,19 +44,20 @@ static JOIN: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
 
 fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
     if cmd == "pairCancel" {
-        if let Some(tx) = JOIN.lock().unwrap().take() { let _ = tx.send(()); }
+        if let Some(tx) = JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
         return Ok("cancelled".into());
     }
-    let mut guard = LIVE
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session poisoned"))?;
-    if cmd=="networkChanged" {
-        if let Some(session)=guard.as_ref(){
+    let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if cmd == "networkChanged" {
+        if let Some(session) = guard.as_ref() {
             runtime().block_on(session.engine.handle().network_changed())?;
         }
         return Ok("refreshed".into());
     }
     if cmd == "stop" {
+        *DATA.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(s) = guard.take() {
             s.task.abort();
             runtime().block_on(s.engine.shutdown())?;
@@ -114,7 +121,7 @@ fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
         let engine=guard.as_ref().map(|s|s.engine.handle());
         let (tx,rx)=tokio::sync::oneshot::channel();
         {
-            let mut slot=JOIN.lock().unwrap();
+            let mut slot=JOIN.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(slot.is_none(),"已有配对请求");
             *slot=Some(tx);
         }
@@ -126,7 +133,7 @@ fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
                 result=braid_core::pairing::join(&path,arg,engine)=>result
             }
         });
-        JOIN.lock().unwrap().take();
+        JOIN.lock().unwrap_or_else(|e| e.into_inner()).take();
         return result;
     }
     if cmd == "remove" {
@@ -217,11 +224,10 @@ fn command(dir: &Path, cmd: &str, arg: &str) -> Result<String> {
             }
         }
     });
-    *guard = Some(Session {
-        engine,
+    *guard = Some(Session { engine, task });
+    *DATA.lock().unwrap_or_else(|e| e.into_inner()) = Some(DataPlane {
         tx,
         rx: Arc::new(Mutex::new(rx)),
-        task,
     });
     Ok("started".into())
 }
@@ -229,17 +235,23 @@ fn submit(data: &[u8]) -> bool {
     if data.len() < 20 || data.len() > 1500 || data[0] >> 4 != 4 {
         return false;
     }
-    LIVE.lock().ok().is_some_and(|guard| {
-        guard
-            .as_ref()
-            .is_some_and(|s| s.tx.try_send(data.to_vec()).is_ok())
-    })
+    let tx = DATA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|plane| plane.tx.clone());
+    tx.is_some_and(|tx| tx.try_send(data.to_vec()).is_ok())
 }
 fn receive() -> Option<Vec<u8>> {
-    let rx = LIVE.lock().ok()?.as_ref()?.rx.clone();
+    let rx = DATA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .rx
+        .clone();
     let result = rx
         .lock()
-        .ok()?
+        .unwrap_or_else(|e| e.into_inner())
         .recv_timeout(Duration::from_millis(200))
         .ok();
     result
@@ -247,45 +259,72 @@ fn receive() -> Option<Vec<u8>> {
 fn call(dir: &str, op: &str, arg: &str) -> String {
     command(Path::new(dir), op, arg).unwrap_or_else(|e| format!("!{e}"))
 }
+fn cstring_or_null(value: String) -> *mut c_char {
+    match CString::new(value.replace('\0', "")) {
+        Ok(value) => value.into_raw(),
+        Err(_) => CString::new("!internal error")
+            .map_or(std::ptr::null_mut(), CString::into_raw),
+    }
+}
 /// # Safety
-/// Pass three non-null NUL-terminated UTF-8 strings. Release the result once with braid_free.
+/// Pass NUL-terminated UTF-8 strings, or null pointers. A null `arg` is treated as ""
+/// and null `dir`/`op` return an error. Release the result once with braid_free.
 #[no_mangle]
 pub unsafe extern "C" fn braid_command(
     dir: *const c_char,
     op: *const c_char,
     arg: *const c_char,
 ) -> *mut c_char {
-    let s = |p| CStr::from_ptr(p).to_string_lossy();
-    CString::new(call(&s(dir), &s(op), &s(arg)).replace('\0', ""))
-        .unwrap()
-        .into_raw()
+    let text = catch_unwind(AssertUnwindSafe(|| {
+        if dir.is_null() || op.is_null() {
+            return "!invalid input".to_owned();
+        }
+        let read = |p: *const c_char| -> String {
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        call(&read(dir), &read(op), &read(arg))
+    }))
+    .unwrap_or_else(|_| "!internal error".to_owned());
+    cstring_or_null(text)
 }
 /// # Safety
 /// Pointer must come from braid_command and must not have been freed.
 #[no_mangle]
 pub unsafe extern "C" fn braid_free(p: *mut c_char) {
-    if !p.is_null() {
-        drop(CString::from_raw(p))
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !p.is_null() {
+            drop(CString::from_raw(p))
+        }
+    }));
 }
 /// # Safety
 /// The buffer must contain n readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn braid_send(p: *const u8, n: usize) -> bool {
-    !p.is_null() && n <= 1500 && submit(std::slice::from_raw_parts(p, n))
+    catch_unwind(AssertUnwindSafe(|| {
+        !p.is_null() && n <= 1500 && submit(std::slice::from_raw_parts(p, n))
+    }))
+    .unwrap_or(false)
 }
 /// # Safety
 /// The buffer must contain cap writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn braid_receive(p: *mut u8, cap: usize) -> usize {
-    if p.is_null() {
-        return 0;
-    }
-    let Some(b) = receive().filter(|b| b.len() <= cap) else {
-        return 0;
-    };
-    std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-    b.len()
+    catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() {
+            return 0;
+        }
+        let Some(b) = receive().filter(|b| b.len() <= cap) else {
+            return 0;
+        };
+        std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+        b.len()
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(target_os = "android")]
@@ -304,24 +343,105 @@ mod android {
         c: JString,
         a: JString,
     ) -> jstring {
-        let mut get = |s: &JString| env.get_string(s).map(String::from);
-        let r = match (get(&d), get(&c), get(&a)) {
-            (Ok(d), Ok(c), Ok(a)) => call(&d, &c, &a),
-            _ => "!invalid input".into(),
-        };
-        env.new_string(r).map(|s| s.into_raw()).unwrap_or_default()
-    }
-    #[no_mangle]
-    pub extern "system" fn Java_org_braidmesh_app_Core_send(env: JNIEnv, _: JClass, b: JByteArray) {
-        if let Ok(data) = env.convert_byte_array(b) {
-            submit(&data);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut get = |s: &JString| env.get_string(s).map(String::from);
+            let r = match (get(&d), get(&c), get(&a)) {
+                (Ok(d), Ok(c), Ok(a)) => call(&d, &c, &a),
+                _ => "!invalid input".into(),
+            };
+            env.new_string(r).map(|s| s.into_raw()).unwrap_or_default()
+        }));
+        match result {
+            Ok(ptr) => ptr,
+            Err(_) => catch_unwind(AssertUnwindSafe(|| {
+                env.new_string("!internal error")
+                    .map(|s| s.into_raw())
+                    .unwrap_or_default()
+            }))
+            .unwrap_or(std::ptr::null_mut()),
         }
     }
     #[no_mangle]
+    pub extern "system" fn Java_org_braidmesh_app_Core_send(env: JNIEnv, _: JClass, b: JByteArray) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(data) = env.convert_byte_array(b) {
+                submit(&data);
+            }
+        }));
+    }
+    #[no_mangle]
     pub extern "system" fn Java_org_braidmesh_app_Core_read(env: JNIEnv, _: JClass) -> jbyteArray {
-        receive()
-            .and_then(|b| env.byte_array_from_slice(&b).ok())
-            .map(|a| a.into_raw())
-            .unwrap_or_default()
+        catch_unwind(AssertUnwindSafe(|| {
+            receive()
+                .and_then(|b| env.byte_array_from_slice(&b).ok())
+                .map(|a| a.into_raw())
+                .unwrap_or_default()
+        }))
+        .unwrap_or(std::ptr::null_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take_c_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { braid_free(ptr) };
+        text
+    }
+
+    #[test]
+    fn command_rejects_null_pointers_and_treats_null_arg_as_empty() {
+        let op_status = CString::new("status").unwrap();
+        let op_cancel = CString::new("pairCancel").unwrap();
+        let dir = CString::new("/tmp").unwrap();
+        assert!(take_c_string(unsafe {
+            braid_command(
+                std::ptr::null(),
+                op_status.as_ptr(),
+                std::ptr::null(),
+            )
+        })
+        .starts_with('!'));
+        assert!(take_c_string(unsafe {
+            braid_command(dir.as_ptr(), std::ptr::null(), std::ptr::null())
+        })
+        .starts_with('!'));
+        assert_eq!(
+            take_c_string(unsafe {
+                braid_command(dir.as_ptr(), op_cancel.as_ptr(), std::ptr::null())
+            }),
+            "cancelled"
+        );
+        assert!(!unsafe { braid_send(std::ptr::null(), 20) });
+        let out = [0u8; 32];
+        assert_eq!(unsafe { braid_receive(std::ptr::null_mut(), out.len()) }, 0);
+        unsafe { braid_free(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn data_plane_packets_flow_while_control_lock_is_held() {
+        let (tx, mut input) = mpsc::channel(4);
+        let (output, rx) = std::sync::mpsc::sync_channel(4);
+        *DATA.lock().unwrap_or_else(|e| e.into_inner()) = Some(DataPlane {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+        });
+        let control = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut packet = [0u8; 20];
+        packet[0] = 0x45;
+        assert!(unsafe { braid_send(packet.as_ptr(), packet.len()) });
+        assert_eq!(input.try_recv().unwrap(), packet.to_vec());
+        assert!(output.try_send(vec![0x45; 20]).is_ok());
+        let mut received = [0u8; 20];
+        let n = unsafe { braid_receive(received.as_mut_ptr(), received.len()) };
+        assert_eq!(n, 20);
+        assert_eq!(received, [0x45; 20]);
+        drop(control);
+        *DATA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
