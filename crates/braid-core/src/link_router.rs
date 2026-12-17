@@ -400,6 +400,91 @@ impl LinkRouter {
         }
     }
 
+    /// Plan a frame when experimental multipath is enabled. Independent bulk
+    /// flows are assigned deterministically to either the healthy primary or
+    /// the healthy backup, always producing exactly one link for bulk packets.
+    /// Other classes retain their existing reliability policy, restricted to
+    /// healthy eligible links.
+    pub fn plan_multipath(
+        &mut self,
+        peer: &str,
+        class: PacketClass,
+        bytes: usize,
+        flow: u64,
+        now: Instant,
+    ) -> Vec<String> {
+        if bytes != 0 {
+            self.note_traffic(peer, now);
+        }
+        let Some(routes) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        let Some(primary) = routes.primary.clone() else {
+            return Vec::new();
+        };
+        routes.egress.record(bytes, now);
+        let backup = routes
+            .best_up(Some(&primary))
+            .filter(|(_, link)| link.multipath_healthy())
+            .map(|(id, _)| id.to_owned());
+        let primary_healthy = routes
+            .links
+            .get(&primary)
+            .is_some_and(Link::multipath_healthy);
+        let (primary, backup) = if primary_healthy {
+            (primary, backup)
+        } else if let Some(backup) = backup {
+            (backup, None)
+        } else {
+            return Vec::new();
+        };
+
+        match class {
+            PacketClass::Bulk | PacketClass::Other => {
+                let Some(backup) = backup else {
+                    return vec![primary];
+                };
+                // Mix the flow key so sequential or low-entropy IPv4 tuples
+                // still spread across both healthy links deterministically.
+                if splitmix64(flow) & 1 == 0 {
+                    vec![primary]
+                } else {
+                    vec![backup]
+                }
+            }
+            PacketClass::Icmp => {
+                let mut plan = vec![primary];
+                if let Some(backup) = backup {
+                    plan.push(backup);
+                }
+                plan
+            }
+            PacketClass::TcpControl => {
+                if let Some(backup) = backup.as_ref() {
+                    if routes.control_bucket.take(bytes, now) {
+                        return vec![primary, backup.clone()];
+                    }
+                }
+                vec![primary]
+            }
+            PacketClass::SmallInteractive => {
+                let route = routes.interactive_route();
+                let mut plan = vec![primary];
+                let reason = route.reason(
+                    routes.egress.total,
+                    self.dup_rate_limit,
+                    self.dup_max_rtt_diff_ms,
+                );
+                if let (RouteReason::Duplicate, Some((id, _))) = (reason, route.backup) {
+                    if backup.as_deref() == Some(id) {
+                        plan.push(id.to_owned());
+                    }
+                }
+                plan
+            }
+        }
+    }
+
     /// Simulate the next 96-byte interactive packet without recording traffic or waking links.
     pub fn explain(&self, peer: &str, now: Instant) -> RouteExplanation {
         let routes = self.peers.get(peer);
@@ -871,6 +956,13 @@ impl Link {
         )
     }
 
+    fn multipath_healthy(&self) -> bool {
+        self.state.is_up()
+            && !self.offline
+            && self.failures == 0
+            && self.metrics.loss() < MAX_BACKUP_LOSS_RATE
+    }
+
     fn miss(&mut self, sent: Instant, now: Instant) {
         if self.state == LinkState::Handshaking {
             return;
@@ -1136,6 +1228,13 @@ fn milliseconds(duration: Duration) -> f64 {
 
 fn integer_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 #[cfg(test)]
@@ -1683,6 +1782,83 @@ mod tests {
             router.plan(PEER, PacketClass::TcpControl, 60, later).len(),
             2
         );
+    }
+
+    #[test]
+    fn multipath_stress_distribution_ordering_and_failover() {
+        let start = Instant::now();
+        let mut router = measured_router(128 * 1024, start, 10.0, 25.0);
+        let flow_count = 257_u64;
+        let rounds = 48_u64;
+        let mut assignment = BTreeMap::new();
+        let mut expected_sequence = BTreeMap::new();
+
+        for round in 0..rounds {
+            let now = start + Duration::from_millis(round + 1);
+            for flow in 0..flow_count {
+                let plan = router.plan_multipath(
+                    PEER,
+                    PacketClass::Bulk,
+                    1200,
+                    flow.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    now,
+                );
+                assert_eq!(plan.len(), 1, "bulk packets must never be duplicated");
+                let link = plan.into_iter().next().unwrap();
+                let next = expected_sequence.entry(flow).or_insert(0);
+                assert_eq!(*next, round, "per-flow ordering changed");
+                *next += 1;
+                match assignment.get(&flow) {
+                    Some(previous) => assert_eq!(previous, &link, "flow affinity changed"),
+                    None => {
+                        assignment.insert(flow, link);
+                    }
+                }
+            }
+            // The legacy planner stays unchanged with multipath opt-in off.
+            assert_eq!(
+                router.plan(PEER, PacketClass::Bulk, 1200, now),
+                ["primary"]
+            );
+        }
+
+        let primary_flows = assignment
+            .values()
+            .filter(|link| link.as_str() == "primary")
+            .count();
+        let backup_flows = assignment.len() - primary_flows;
+        assert!(primary_flows > 0 && backup_flows > 0);
+        assert!(primary_flows >= assignment.len() / 4);
+        assert!(backup_flows >= assignment.len() / 4);
+
+        let backup_down = start + Duration::from_millis(100);
+        router.mark_offline(PEER, "backup", backup_down);
+        for (flow, _) in &assignment {
+            let plan = router.plan_multipath(
+                PEER,
+                PacketClass::Bulk,
+                1200,
+                flow.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                backup_down,
+            );
+            assert_eq!(plan, ["primary"]);
+        }
+
+        let backup_up = backup_down + Duration::from_millis(10);
+        router.mark_online(PEER, "backup", backup_up);
+        router.mark_established(PEER, "backup", backup_up);
+        let primary_down = backup_up + Duration::from_millis(10);
+        router.mark_offline(PEER, "primary", primary_down);
+        for (flow, _) in &assignment {
+            let plan = router.plan_multipath(
+                PEER,
+                PacketClass::Bulk,
+                1200,
+                flow.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                primary_down,
+            );
+            assert_eq!(plan, ["backup"]);
+        }
     }
 }
 
