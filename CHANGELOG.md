@@ -6,6 +6,7 @@
 - Shorten Direct probe intervals outside power saving and retry new public candidates. Validate independent STUN transactions and duplicate responses.
 - Support Android CLI diagnostics with `--no-tun`. The Android app retains VPN ownership.
 
+- Refresh Android VPN paths automatically when Wi-Fi, cellular, capabilities or link properties change, retry failed native refreshes, and keep the service restartable across lifecycle transitions.
 - Show Direct path types and per-relay metrics in the desktop panel. Allow custom backups or automatic relay selection in new invitations.
 - Track LAN, public UDP and each DERP origin independently in Direct. Support up to two backup origins per paired peer and reuse connections to the same origin.
 - Verify remote pairing respects local STUN choices. On a shared public IPv4, both desktop probes obtained mappings but no public Direct path replied in three UDP trials or the paired Braid test.
