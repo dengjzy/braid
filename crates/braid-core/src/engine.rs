@@ -3105,8 +3105,11 @@ fn remote_path(peers: &BTreeMap<String, Peer>, peer: &str, link: &str) -> Path {
 
 /// Process-wide experimental switch. Disabled unless explicitly set to "1".
 fn multipath_enabled() -> bool {
-    std::env::var_os("BRAID_EXPERIMENTAL_MULTIPATH")
-        .is_some_and(|value| value.to_str() == Some("1"))
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("BRAID_EXPERIMENTAL_MULTIPATH")
+            .is_some_and(|value| value.to_str() == Some("1"))
+    })
 }
 
 /// Stable five-tuple hash used only for deterministic per-flow affinity.

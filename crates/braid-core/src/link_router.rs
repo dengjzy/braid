@@ -424,8 +424,7 @@ impl LinkRouter {
         };
         routes.egress.record(bytes, now);
         let backup = routes
-            .best_up(Some(&primary))
-            .filter(|(_, link)| link.multipath_healthy())
+            .best_healthy_up(Some(&primary))
             .map(|(id, _)| id.to_owned());
         let primary_healthy = routes
             .links
@@ -436,7 +435,9 @@ impl LinkRouter {
         } else if let Some(backup) = backup {
             (backup, None)
         } else {
-            return Vec::new();
+            // Best effort: never blackhole traffic when no link passes the
+            // stricter multipath health check.
+            (primary, None)
         };
 
         match class {
@@ -444,6 +445,31 @@ impl LinkRouter {
                 let Some(backup) = backup else {
                     return vec![primary];
                 };
+                let (Some(primary_link), Some(backup_link)) =
+                    (routes.links.get(&primary), routes.links.get(&backup))
+                else {
+                    return vec![primary];
+                };
+                if !primary_link.multipath_healthy() || !backup_link.multipath_healthy() {
+                    return vec![primary];
+                }
+                let (Some(primary_rtt), Some(backup_rtt)) =
+                    (primary_link.metrics.rtt_ms, backup_link.metrics.rtt_ms)
+                else {
+                    return vec![primary];
+                };
+                // Splitting a flow preserves per-flow order, but a large RTT gap
+                // can still push slow-path packets outside the shared replay window.
+                if (backup_rtt - primary_rtt).abs() > self.dup_max_rtt_diff_ms.min(50.0) {
+                    return vec![primary];
+                }
+                // Never spill direct UDP bulk traffic onto a relay/TCP fallback.
+                if !primary_link.relay
+                    && !primary_link.tcp
+                    && (backup_link.relay || backup_link.tcp)
+                {
+                    return vec![primary];
+                }
                 // Mix the flow key so sequential or low-entropy IPv4 tuples
                 // still spread across both healthy links deterministically.
                 if splitmix64(flow) & 1 == 0 {
@@ -684,9 +710,23 @@ impl PeerRoutes {
     }
 
     fn best_up(&self, exclude: Option<&str>) -> Option<(&str, &Link)> {
+        self.best_up_where(exclude, |_| true)
+    }
+
+    fn best_healthy_up(&self, exclude: Option<&str>) -> Option<(&str, &Link)> {
+        self.best_up_where(exclude, Link::multipath_healthy)
+    }
+
+    fn best_up_where(
+        &self,
+        exclude: Option<&str>,
+        eligible: impl Fn(&Link) -> bool,
+    ) -> Option<(&str, &Link)> {
         self.links
             .iter()
-            .filter(|(id, link)| link.state.is_up() && exclude != Some(id.as_str()))
+            .filter(|(id, link)| {
+                link.state.is_up() && exclude != Some(id.as_str()) && eligible(link)
+            })
             .min_by(|(left_id, left), (right_id, right)| {
                 left.cost()
                     .total_cmp(&right.cost())
@@ -1858,6 +1898,80 @@ mod tests {
                 primary_down,
             );
             assert_eq!(plan, ["backup"]);
+        }
+    }
+
+    #[test]
+    fn multipath_falls_back_to_primary_when_no_link_is_healthy() {
+        let start = Instant::now();
+        let mut router = measured_router(128 * 1024, start, 10.0, 25.0);
+        let routes = router.peers.get_mut(PEER).unwrap();
+        for id in ["primary", "backup"] {
+            routes.links.get_mut(id).unwrap().failures = 1;
+        }
+        for flow in 0..16 {
+            assert_eq!(
+                router.plan_multipath(PEER, PacketClass::Bulk, 1200, flow, start),
+                ["primary"]
+            );
+        }
+    }
+
+    #[test]
+    fn multipath_skips_unhealthy_best_links_for_a_third_healthy_link() {
+        let start = Instant::now();
+        let mut router = router(128 * 1024);
+        for (id, ms) in [("primary", 10.0), ("secondary", 20.0), ("third", 40.0)] {
+            router.add_link(PEER, id, false, false, start);
+            router.mark_established(PEER, id, start);
+            let routes = router.peers.get_mut(PEER).unwrap();
+            let link = routes.links.get_mut(id).unwrap();
+            link.metrics.record(Some(ms));
+            if id != "third" {
+                link.failures = 1;
+            }
+        }
+        assert_eq!(router.primary(PEER), Some("primary"));
+        for flow in 0..16 {
+            assert_eq!(
+                router.plan_multipath(PEER, PacketClass::Bulk, 1200, flow, start),
+                ["third"]
+            );
+        }
+    }
+
+    #[test]
+    fn multipath_bulk_does_not_split_across_large_rtt_gap() {
+        let start = Instant::now();
+        let mut router = measured_router(128 * 1024, start, 10.0, 100.0);
+        for flow in 0..64 {
+            assert_eq!(
+                router.plan_multipath(PEER, PacketClass::Bulk, 1200, flow, start),
+                ["primary"]
+            );
+        }
+    }
+
+    #[test]
+    fn multipath_bulk_does_not_split_direct_udp_onto_relay_or_tcp() {
+        let start = Instant::now();
+        for (relay, tcp) in [(true, false), (false, true), (true, true)] {
+            let mut router = router(128 * 1024);
+            for (id, rtt_ms, is_backup) in
+                [("primary", 10.0, false), ("backup", 15.0, true)]
+            {
+                router.add_link(PEER, id, is_backup && relay, is_backup && tcp, start);
+                router.mark_established(PEER, id, start);
+                let routes = router.peers.get_mut(PEER).unwrap();
+                routes.links.get_mut(id).unwrap().metrics.record(Some(rtt_ms));
+            }
+            for flow in 0..64 {
+                assert_eq!(
+                    router.plan_multipath(PEER, PacketClass::Bulk, 1200, flow, start),
+                    ["primary"],
+                    "relay={relay} tcp={tcp} flow={flow}"
+                );
+            }
         }
     }
 }
