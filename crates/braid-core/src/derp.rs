@@ -48,6 +48,7 @@ pub(crate) fn validate_origin(origin: &str) -> Result<(Url, ServerConnInfo)> {
     let url = Url::parse(origin)?;
     ensure!(
         url.scheme() == "https"
+            && url.host_str().is_some_and(|host| !host.is_empty())
             && url.path() == "/"
             && url.username().is_empty()
             && url.password().is_none()
@@ -126,5 +127,104 @@ impl Link {
             Ok::<(), anyhow::Error>(())
         };
         tokio::select! {r=read=>r,r=write=>r}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_canonicalize_trailing_slashes_and_default_ports() {
+        let expected = vec!["https://relay.example".to_owned()];
+        assert_eq!(origins("https://relay.example", &[]).unwrap(), expected);
+        assert_eq!(origins("https://relay.example/", &[]).unwrap(), expected);
+        assert_eq!(origins("https://relay.example:443/", &[]).unwrap(), expected);
+        assert_eq!(origins("https://RELAY.EXAMPLE/", &[]).unwrap(), expected);
+    }
+
+    #[test]
+    fn origins_accept_up_to_three_distinct_origins_in_order() {
+        let backups = vec![
+            "https://backup1.example/".to_owned(),
+            "https://backup2.example:8443".to_owned(),
+        ];
+        assert_eq!(
+            origins("https://relay.example/", &backups).unwrap(),
+            vec![
+                "https://relay.example".to_owned(),
+                "https://backup1.example".to_owned(),
+                "https://backup2.example:8443".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn origins_reject_more_than_two_backups() {
+        let backups = vec![
+            "https://backup1.example".to_owned(),
+            "https://backup2.example".to_owned(),
+            "https://backup3.example".to_owned(),
+        ];
+        assert!(origins("https://relay.example", &backups).is_err());
+    }
+
+    #[test]
+    fn origins_reject_duplicate_canonical_origins() {
+        assert!(origins(
+            "https://relay.example",
+            &["https://relay.example/".to_owned()]
+        )
+        .is_err());
+        assert!(origins(
+            "https://relay.example/",
+            &["https://relay.example:443".to_owned()]
+        )
+        .is_err());
+        assert!(origins(
+            "https://relay.example",
+            &["https://RELAY.EXAMPLE/".to_owned()]
+        )
+        .is_err());
+        assert!(origins(
+            "https://relay.example",
+            &[
+                "https://backup.example".to_owned(),
+                "https://backup.example/".to_owned(),
+            ]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn origins_reject_non_https_and_invalid_origins() {
+        for invalid in [
+            "",
+            "relay.example",
+            "http://relay.example",
+            "ftp://relay.example",
+            "https://relay.example/path",
+            "https://relay.example//",
+            "https://relay.example?query=1",
+            "https://relay.example#fragment",
+            "https://user:pass@relay.example",
+            "https://",
+        ] {
+            assert!(
+                origins(invalid, &[]).is_err(),
+                "origin {invalid:?} should be rejected"
+            );
+            assert!(
+                validate_origin(invalid).is_err(),
+                "origin {invalid:?} should fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_origin_returns_normalized_url() {
+        let (url, _) = validate_origin("https://RELAY.EXAMPLE:443/").unwrap();
+        assert_eq!(url.as_str(), "https://relay.example/");
+        assert_eq!(url.origin().ascii_serialization(), "https://relay.example");
     }
 }
