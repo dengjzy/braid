@@ -12,7 +12,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const LAN_NETS: [&str; 4] = [
@@ -28,7 +28,9 @@ enum Role {
         allow_lan: bool,
         peers: BTreeSet<Ipv4Addr>,
     },
-    Server,
+    Server {
+        allow_lan: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,8 +43,8 @@ struct Routes {
 
 pub struct ExitRouteManager {
     tun_name: Option<String>,
-    #[cfg(target_os = "macos")]
-    direct: Option<Arc<DirectTransport>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    direct: Option<Weak<DirectTransport>>,
     installed: Option<Routes>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     undo: Vec<Undo>,
@@ -55,11 +57,10 @@ impl ExitRouteManager {
         self.tun_name.as_deref()
     }
 
-    pub fn new(tun_name: Option<String>, _direct: Option<Arc<DirectTransport>>) -> Self {
+    pub fn new(tun_name: Option<String>, direct: Option<Arc<DirectTransport>>) -> Self {
         Self {
             tun_name,
-            #[cfg(target_os = "macos")]
-            direct: _direct,
+            direct: direct.as_ref().map(Arc::downgrade),
             installed: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             undo: Vec::new(),
@@ -104,7 +105,9 @@ impl ExitRouteManager {
         };
         let role = if config.advertise {
             ensure!(config.use_node.is_none(), "conflicting exit node roles");
-            Role::Server
+            Role::Server {
+                allow_lan: config.allow_lan,
+            }
         } else if config.use_node.is_some() && config.mode == ExitMode::Tun {
             Role::Client {
                 allow_lan: config.allow_lan,
@@ -210,7 +213,7 @@ enum Undo {
     #[cfg(target_os = "linux")]
     Forwarding(String),
     #[cfg(target_os = "macos")]
-    Unbind(Arc<DirectTransport>),
+    Unbind(Weak<DirectTransport>),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -234,7 +237,10 @@ impl Undo {
                 std::fs::write(IP_FORWARD, original).context("restore IPv4 forwarding")
             }
             #[cfg(target_os = "macos")]
-            Self::Unbind(direct) => direct.bind_to_interface(None).context("unbind direct UDP"),
+            Self::Unbind(direct) => match direct.upgrade() {
+                Some(direct) => direct.bind_to_interface(None).context("unbind direct UDP"),
+                None => Ok(()),
+            },
         }
     }
 }
@@ -320,28 +326,57 @@ impl ExitRouteManager {
         use crate::transport::BRAID_FWMARK;
         let overlay = routes.overlay.to_string();
         match &routes.role {
-            Role::Server => {
+            Role::Server { allow_lan } => {
                 let original =
                     std::fs::read_to_string(IP_FORWARD).context("read IPv4 forwarding")?;
                 if original.trim() != "1" {
                     std::fs::write(IP_FORWARD, "1").context("enable IPv4 forwarding")?;
                     self.undo.push(Undo::Forwarding(original));
                 }
-                self.nft_table("braid_exit", &format!(
-                    "chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;\n\
-                     iifname \"{tun}\" oifname != \"{tun}\" ip saddr {overlay} masquerade\n}}\n\
-                     chain forward {{ type filter hook forward priority filter; policy accept;\n\
-                     iifname \"{tun}\" oifname != \"{tun}\" ip saddr {overlay} accept\n\
-                     iifname != \"{tun}\" oifname \"{tun}\" ip daddr {overlay} ct state established,related accept\n}}"
-                ))?;
+                self.nft_table(
+                    "braid_exit",
+                    &server_nft_rules(tun, routes.overlay, *allow_lan),
+                )?;
             }
             Role::Client { allow_lan, peers } => {
                 // WireGuard also commonly uses 51820. Never overwrite another tunnel.
                 match run("ip", &["-4", "route", "show", "table", "51820"], None) {
-                    Ok(existing) => ensure!(
-                        existing.trim().is_empty(),
-                        "routing table 51820 is already in use"
-                    ),
+                    Ok(existing) if existing.trim().is_empty() => {}
+                    Ok(existing) => {
+                        let stale_routes = existing
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .all(|line| braid_client_stale_route(line, tun));
+                        let stale_rules = if stale_routes {
+                            let rules = run("ip", &["-4", "rule", "show"], None)?;
+                            braid_client_stale_rules(&rules, routes.overlay)
+                        } else {
+                            None
+                        };
+                        let Some(stale_rules) = stale_rules else {
+                            anyhow::bail!("routing table 51820 is already in use");
+                        };
+                        for selector in stale_rules {
+                            let args = ["-4", "rule", "del"]
+                                .into_iter()
+                                .chain(selector.iter().map(String::as_str))
+                                .collect::<Vec<_>>();
+                            match run("ip", &args, None) {
+                                Err(error) if already_absent(&error) => {}
+                                result => {
+                                    result?;
+                                }
+                            }
+                        }
+                        run("ip", &["-4", "route", "flush", "table", "51820"], None)?;
+                        match run("nft", &["delete", "table", "inet", "braid_exit"], None) {
+                            Err(error) if already_absent(&error) => {}
+                            result => {
+                                result?;
+                            }
+                        }
+                    }
                     Err(error) if already_absent(&error) => (),
                     Err(error) => return Err(error),
                 }
@@ -414,6 +449,126 @@ impl ExitRouteManager {
             .push(Undo::command("nft", &["delete", "table", "inet", name]));
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn server_nft_rules(tun: &str, overlay: Ipv4Net, allow_lan: bool) -> String {
+    let mut forward = format!(
+        "iifname \"{tun}\" ip daddr 169.254.0.0/16 drop\n\
+         iifname \"{tun}\" ip daddr 127.0.0.0/8 drop\n"
+    );
+    if !allow_lan {
+        for net in LAN_NETS {
+            forward.push_str(&format!("iifname \"{tun}\" ip daddr {net} drop\n"));
+        }
+    }
+    format!(
+        "chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;\n\
+         iifname \"{tun}\" oifname != \"{tun}\" ip saddr {overlay} masquerade\n}}\n\
+         chain forward {{ type filter hook forward priority filter; policy accept;\n\
+         {forward}\
+         iifname \"{tun}\" oifname != \"{tun}\" ip saddr {overlay} accept\n\
+         iifname != \"{tun}\" oifname \"{tun}\" ip daddr {overlay} ct state established,related accept\n}}"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn braid_client_stale_route(line: &str, tun: &str) -> bool {
+    let tokens = line.split_whitespace().collect::<Vec<_>>();
+    if tokens.first() == Some(&"throw") {
+        if let Some(prefix) = tokens.get(1).and_then(|token| token.strip_suffix("/32")) {
+            if prefix.parse::<Ipv4Addr>().is_ok() {
+                return true;
+            }
+        }
+    }
+    tokens
+        .windows(2)
+        .any(|pair| pair[0] == "dev" && pair[1] == tun)
+}
+
+#[cfg(target_os = "linux")]
+fn braid_client_stale_rules(output: &str, overlay: Ipv4Net) -> Option<Vec<Vec<String>>> {
+    use crate::transport::BRAID_FWMARK;
+    let lan_nets = LAN_NETS
+        .iter()
+        .filter_map(|net| net.parse::<Ipv4Net>().ok())
+        .collect::<Vec<_>>();
+    let mut selectors = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((pref, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(pref) = pref.trim().parse::<u32>() else {
+            continue;
+        };
+        if !matches!(pref, 5000 | 5100 | 5150 | 5200) {
+            continue;
+        }
+        let tokens = rest.split_whitespace().collect::<Vec<_>>();
+        let selector = match pref {
+            5000 if tokens.len() == 6
+                && tokens[0..2] == ["from", "all"]
+                && tokens[2] == "fwmark"
+                && tokens[4..6] == ["lookup", "main"] =>
+            {
+                let mark = tokens[3].split('/').next().unwrap_or_default();
+                let mark = mark.strip_prefix("0x").unwrap_or(mark);
+                if u32::from_str_radix(mark, 16).ok() != Some(BRAID_FWMARK) {
+                    return None;
+                }
+                vec![
+                    "pref".into(),
+                    "5000".into(),
+                    "fwmark".into(),
+                    format!("{BRAID_FWMARK:#x}"),
+                    "lookup".into(),
+                    "main".into(),
+                ]
+            }
+            5100 | 5150
+                if tokens.len() == 6
+                    && tokens[0..2] == ["from", "all"]
+                    && tokens[2] == "to"
+                    && tokens[4..6] == ["lookup", "main"] =>
+            {
+                let Ok(net) = tokens[3].parse::<Ipv4Net>() else {
+                    return None;
+                };
+                let allowed = if pref == 5100 {
+                    net == overlay
+                } else {
+                    lan_nets.contains(&net)
+                };
+                if !allowed {
+                    return None;
+                }
+                vec![
+                    "pref".into(),
+                    pref.to_string(),
+                    "to".into(),
+                    tokens[3].into(),
+                    "lookup".into(),
+                    "main".into(),
+                ]
+            }
+            5200 if tokens == ["from", "all", "lookup", "51820"] => vec![
+                "pref".into(),
+                "5200".into(),
+                "from".into(),
+                "all".into(),
+                "lookup".into(),
+                "51820".into(),
+            ],
+            _ => return None,
+        };
+        selectors.push(selector);
+    }
+    Some(selectors)
 }
 
 #[cfg(target_os = "linux")]
@@ -563,7 +718,7 @@ impl ExitRouteManager {
     fn install(&mut self, tun: &str, routes: &Routes) -> Result<()> {
         let physical = &routes.physical;
         match &routes.role {
-            Role::Server => {
+            Role::Server { .. } => {
                 let original = run("sysctl", &["-n", "net.inet.ip.forwarding"], None)?;
                 if original.trim() != "1" {
                     ensure!(original.trim() == "0", "unexpected IPv4 forwarding setting");
@@ -576,7 +731,7 @@ impl ExitRouteManager {
                 self.install_pf(&physical.iface, routes.overlay, None)?;
             }
             Role::Client { allow_lan, peers } => {
-                if let Some(direct) = &self.direct {
+                if let Some(direct) = self.direct.as_ref().and_then(|direct| direct.upgrade()) {
                     let index = if_addrs::get_if_addrs()?
                         .iter()
                         .filter(|dev| dev.name == physical.iface)
@@ -585,7 +740,7 @@ impl ExitRouteManager {
                     direct
                         .bind_to_interface(Some(index))
                         .context("pin direct UDP to physical interface")?;
-                    self.undo.push(Undo::Unbind(direct.clone()));
+                    self.undo.push(Undo::Unbind(Arc::downgrade(&direct)));
                 }
 
                 let gateway = physical.gateway.to_string();
@@ -741,6 +896,21 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(manager.undo.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn exit_route_manager_does_not_retain_direct_transport() {
+        let direct = Arc::new(
+            DirectTransport::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+        );
+        let weak = Arc::downgrade(&direct);
+        let manager = ExitRouteManager::new(None, Some(direct.clone()));
+        assert_eq!(weak.strong_count(), 1);
+        drop(direct);
+        assert_eq!(weak.strong_count(), 0);
+        drop(manager);
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -947,5 +1117,143 @@ exit 0
             .unwrap_err()
             .to_string()
             .contains("File exists"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_nft_rules_harden_forwarded_exit_traffic() {
+        let overlay: Ipv4Net = "10.173.0.0/24".parse().unwrap();
+        let restricted = server_nft_rules("braid0", overlay, false);
+        for expected in [
+            "iifname \"braid0\" ip daddr 169.254.0.0/16 drop",
+            "iifname \"braid0\" ip daddr 127.0.0.0/8 drop",
+            "iifname \"braid0\" ip daddr 10.0.0.0/8 drop",
+            "iifname \"braid0\" ip daddr 172.16.0.0/12 drop",
+            "iifname \"braid0\" ip daddr 192.168.0.0/16 drop",
+            "iifname \"braid0\" ip daddr 100.64.0.0/10 drop",
+        ] {
+            assert!(restricted.contains(expected), "missing rule: {expected}");
+        }
+        let drop = restricted.find("169.254.0.0/16 drop").unwrap();
+        let accept = restricted
+            .find("iifname \"braid0\" oifname != \"braid0\" ip saddr 10.173.0.0/24 accept")
+            .unwrap();
+        assert!(drop < accept);
+
+        let lan = server_nft_rules("braid0", overlay, true);
+        assert!(lan.contains("iifname \"braid0\" ip daddr 169.254.0.0/16 drop"));
+        assert!(lan.contains("iifname \"braid0\" ip daddr 127.0.0.0/8 drop"));
+        assert!(!lan.contains("iifname \"braid0\" ip daddr 10.0.0.0/8 drop"));
+        assert!(!lan.contains("iifname \"braid0\" ip daddr 192.168.0.0/16 drop"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_route_install_recovers_stale_braid_routes_and_rejects_unrelated() {
+        use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+        let Ok(root) = env::var("BRAID_EXIT_STALE_TEST_DIR") else {
+            let dir = tempfile::tempdir().unwrap();
+            for program in ["ip", "nft", "route"] {
+                let tool = dir.path().join(program);
+                fs::write(&tool, r#"#!/bin/sh
+printf '%s %s\n' "${0##*/}" "$*" >> "$BRAID_EXIT_STALE_TEST_DIR/log"
+case "${0##*/} $*" in
+    'ip -4 route show table 51820')
+        if [ -f "$BRAID_EXIT_STALE_TEST_DIR/unrelated" ]; then
+            echo '10.20.0.0/16 dev wg0'
+        else
+            printf 'default dev braid0\nthrow 203.0.113.8/32\n'
+        fi ;;
+    'ip -4 rule show')
+        if [ -f "$BRAID_EXIT_STALE_TEST_DIR/foreign-rule" ]; then
+            printf '0:\tfrom all lookup local\n5000:\tfrom all fwmark 0x12345 lookup main\n'
+        else
+            printf '0:\tfrom all lookup local\n5000:\tfrom all fwmark 0x52a1d lookup main\n5100:\tfrom all to 10.173.0.0/24 lookup main\n5150:\tfrom all to 10.0.0.0/8 lookup main\n5200:\tfrom all lookup 51820\n32766:\tfrom all lookup main\n'
+        fi ;;
+    'nft -f -') while IFS= read -r rule; do :; done ;;
+esac
+exit 0
+"#).unwrap();
+                fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "exit_node::tests::linux_route_install_recovers_stale_braid_routes_and_rejects_unrelated",
+                    "--nocapture",
+                ])
+                .env("BRAID_EXIT_STALE_TEST_DIR", dir.path())
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+        let root = PathBuf::from(root);
+        let log = || fs::read_to_string(root.join("log")).unwrap();
+        let clear = || fs::write(root.join("log"), "").unwrap();
+        let config = ExitNodeConfig {
+            use_node: Some("ubuntu".into()),
+            ..Default::default()
+        };
+        let overlay: Ipv4Net = "10.173.0.0/24".parse().unwrap();
+        let peers = BTreeSet::from([Ipv4Addr::new(203, 0, 113, 8)]);
+
+        let mut manager = ExitRouteManager::new(Some("braid0".into()), None);
+        manager.reconcile(&config, overlay, &peers);
+        assert!(manager.os_route_active, "{:?}", manager.os_route_error);
+        let calls = log();
+        for expected in [
+            "ip -4 rule del pref 5000 fwmark 0x52a1d lookup main",
+            "ip -4 rule del pref 5100 to 10.173.0.0/24 lookup main",
+            "ip -4 rule del pref 5150 to 10.0.0.0/8 lookup main",
+            "ip -4 rule del pref 5200 from all lookup 51820",
+            "ip -4 route flush table 51820",
+            "nft delete table inet braid_exit",
+            "ip -4 rule add pref 5200 from all lookup 51820",
+        ] {
+            assert!(
+                calls.contains(expected),
+                "missing call: {expected}\n{calls}"
+            );
+        }
+        clear();
+        drop(manager);
+        clear();
+
+        fs::write(root.join("unrelated"), "").unwrap();
+        let mut manager = ExitRouteManager::new(Some("braid0".into()), None);
+        manager.reconcile(&config, overlay, &peers);
+        assert!(!manager.os_route_active);
+        assert!(manager
+            .os_route_error
+            .as_ref()
+            .unwrap()
+            .contains("already in use"));
+        assert_eq!(log().trim(), "ip -4 route show table 51820");
+        fs::remove_file(root.join("unrelated")).unwrap();
+
+        clear();
+        fs::write(root.join("foreign-rule"), "").unwrap();
+        let mut manager = ExitRouteManager::new(Some("braid0".into()), None);
+        manager.reconcile(&config, overlay, &peers);
+        assert!(!manager.os_route_active);
+        assert!(manager
+            .os_route_error
+            .as_ref()
+            .unwrap()
+            .contains("already in use"));
+        let calls = log();
+        assert!(calls.contains("ip -4 route show table 51820"));
+        assert!(calls.contains("ip -4 rule show"));
+        assert!(!calls.contains("route flush table 51820"));
+        assert!(!calls.contains("nft delete table inet braid_exit"));
+        fs::remove_file(root.join("foreign-rule")).unwrap();
     }
 }

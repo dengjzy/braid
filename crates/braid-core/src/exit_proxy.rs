@@ -1,19 +1,28 @@
 //! TCP proxies at the two ends of an encrypted overlay connection.
 
 use ipnet::Ipv4Net;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{copy_bidirectional, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    copy_bidirectional, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+    BufReader, ReadBuf,
+};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_HTTP_HEAD: u64 = 32 * 1024;
 const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS_PER_PEER: usize = 64;
 
 struct ListenerTask {
     addr: SocketAddr,
@@ -30,12 +39,39 @@ impl ListenerTask {
         let task = tokio::spawn(async move {
             // Dropping this set cancels established tunnels as well as pending handshakes.
             let mut connections = JoinSet::new();
+            let active_peers = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
             loop {
                 tokio::select! {
                     result = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                         match result {
                             Ok((client, peer)) => {
-                                connections.spawn(serve(client, peer));
+                                let ip = peer.ip().to_canonical();
+                                let admitted = {
+                                    let mut counts = active_peers
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let count = counts.entry(ip).or_insert(0);
+                                    if *count >= MAX_CONNECTIONS_PER_PEER {
+                                        false
+                                    } else {
+                                        *count += 1;
+                                        true
+                                    }
+                                };
+                                if admitted {
+                                    let guard = PeerConnectionGuard {
+                                        ip,
+                                        active: active_peers.clone(),
+                                    };
+                                    let connection = serve(client, peer);
+                                    connections.spawn(async move {
+                                        let _guard = guard;
+                                        connection.await
+                                    });
+                                } else {
+                                    tracing::warn!(%addr, %ip, "exit proxy peer connection limit reached");
+                                    drop(client);
+                                }
                             }
                             Err(error) => {
                                 tracing::warn!(%addr, %error, "exit proxy accept failed");
@@ -62,6 +98,27 @@ impl Drop for ListenerTask {
     }
 }
 
+struct PeerConnectionGuard {
+    ip: IpAddr,
+    active: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(count) = counts.get_mut(&self.ip) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.ip);
+        }
+    }
+}
+
 pub struct ExitProxyServer(ListenerTask);
 
 impl ExitProxyServer {
@@ -79,6 +136,7 @@ impl ExitProxyServer {
             overlay: allowed_cidr,
             listener: listener.local_addr()?,
             allow_loopback_upstream,
+            allow_private: false,
         };
         let task = ListenerTask::start(listener, move |client, peer| async move {
             if matches!(peer.ip().to_canonical(), IpAddr::V4(ip) if allowed_cidr.contains(&ip)) {
@@ -126,7 +184,7 @@ impl LocalExitForwarder {
             async move {
                 if let Some(target) = target.filter(|target| *target != local) {
                     let mut exit = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target)).await??;
-                    copy_bidirectional(&mut client, &mut exit).await?;
+                    copy_bidirectional_with_idle_timeout(&mut client, &mut exit).await?;
                 }
                 Ok(())
             }
@@ -148,6 +206,7 @@ struct UpstreamPolicy {
     overlay: Ipv4Net,
     listener: SocketAddr,
     allow_loopback_upstream: bool,
+    allow_private: bool,
 }
 
 impl UpstreamPolicy {
@@ -156,10 +215,78 @@ impl UpstreamPolicy {
         if ip == self.listener.ip().to_canonical() && addr.port() == self.listener.port() {
             return false;
         }
+        match ip {
+            IpAddr::V4(ip) => self.permits_ipv4(ip),
+            IpAddr::V6(ip) => self.permits_ipv6(ip),
+        }
+    }
+
+    fn permits_ipv4(self, ip: Ipv4Addr) -> bool {
+        let [first, second, third, _last] = ip.octets();
+        if ip.is_unspecified() || first == 0 {
+            return false;
+        }
         if ip.is_loopback() {
             return self.allow_loopback_upstream;
         }
-        !ip.is_unspecified() && !matches!(ip, IpAddr::V4(ip) if self.overlay.contains(&ip))
+        if self.overlay.contains(&ip) {
+            return false;
+        }
+        // Link-local (including cloud IMDS), multicast, broadcast and reserved ranges.
+        if ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || first >= 240
+            || (first == 192 && second == 0 && third == 0)
+            || (first == 198 && matches!(second, 18 | 19))
+            || (first == 192 && second == 0 && third == 2)
+            || (first == 198 && second == 51 && third == 100)
+            || (first == 203 && second == 0 && third == 113)
+        {
+            return false;
+        }
+        let private_or_shared = first == 10
+            || (first == 172 && (16..=31).contains(&second))
+            || (first == 192 && second == 168)
+            || (first == 100 && (64..=127).contains(&second));
+        if private_or_shared {
+            return self.allow_private;
+        }
+        true
+    }
+
+    fn permits_ipv6(self, ip: Ipv6Addr) -> bool {
+        let segments = ip.segments();
+        if ip.is_unspecified() {
+            return false;
+        }
+        if ip.is_loopback() {
+            return self.allow_loopback_upstream;
+        }
+        // AWS IPv6 IMDS is always denied, even when private destinations are allowed.
+        if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+            return false;
+        }
+        // Deprecated IPv4-compatible addresses.
+        if segments[..6] == [0, 0, 0, 0, 0, 0] {
+            return false;
+        }
+        // IPv6 link-local, multicast, documentation, and deprecated site-local ranges.
+        if segments[0] & 0xffc0 == 0xfe80
+            || ip.is_multicast()
+            || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+            || segments[0] & 0xffc0 == 0xfec0
+        {
+            return false;
+        }
+        // Unique local addresses (fc00::/7).
+        if segments[0] & 0xfe00 == 0xfc00 {
+            return self.allow_private;
+        }
+        if let Some(ipv4) = ip.to_ipv4_mapped() {
+            return self.permits_ipv4(ipv4);
+        }
+        true
     }
 
     async fn connect(self, host: &str, port: u16) -> io::Result<TcpStream> {
@@ -198,8 +325,100 @@ async fn serve_client(client: TcpStream, policy: UpstreamPolicy) -> io::Result<(
     })
     .await??;
     // The reader retains payload pipelined with the HTTP or SOCKS handshake.
-    copy_bidirectional(&mut client, &mut upstream).await?;
+    copy_bidirectional_with_idle_timeout(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+struct ActivityStream<S> {
+    inner: S,
+    last_activity: Arc<Mutex<Instant>>,
+}
+
+impl<S> ActivityStream<S> {
+    fn touch(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(&result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.touch();
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
+            this.touch();
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(&result, Poll::Ready(Ok(()))) {
+            this.touch();
+        }
+        result
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let mut a = ActivityStream {
+        inner: a,
+        last_activity: last_activity.clone(),
+    };
+    let mut b = ActivityStream {
+        inner: b,
+        last_activity: last_activity.clone(),
+    };
+    let copy = copy_bidirectional(&mut a, &mut b);
+    tokio::pin!(copy);
+    loop {
+        let elapsed = last_activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .elapsed();
+        if elapsed >= IDLE_TIMEOUT {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "exit proxy connection idle timeout",
+            ));
+        }
+        tokio::select! {
+            result = &mut copy => return result.map(|_| ()),
+            _ = sleep(IDLE_TIMEOUT - elapsed) => {}
+        }
+    }
 }
 
 async fn socks_error(client: &mut BufReader<TcpStream>, code: u8) -> io::Result<TcpStream> {
@@ -451,6 +670,7 @@ mod tests {
             overlay: "10.173.0.0/24".parse().unwrap(),
             listener: "127.0.0.1:7736".parse().unwrap(),
             allow_loopback_upstream: true,
+            allow_private: false,
         };
         for blocked in [
             "10.173.0.1:80",
@@ -460,6 +680,58 @@ mod tests {
             assert!(!policy.permits(blocked.parse().unwrap()));
         }
         assert!(policy.permits("127.0.0.1:8000".parse().unwrap()));
-        assert!(policy.permits("203.0.113.1:80".parse().unwrap()));
+        assert!(policy.permits("1.1.1.1:80".parse().unwrap()));
+    }
+
+    #[test]
+    fn upstream_policy_blocks_imds_private_reserved_and_mapped_addresses() {
+        let policy = UpstreamPolicy {
+            overlay: "10.173.0.0/24".parse().unwrap(),
+            listener: "127.0.0.1:7736".parse().unwrap(),
+            allow_loopback_upstream: false,
+            allow_private: false,
+        };
+        for blocked in [
+            "169.254.169.254:80",
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
+            "[fc00::1]:80",
+            "[fe80::1]:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:80",
+            "192.0.2.1:80",
+            "203.0.113.1:80",
+            "198.18.0.1:80",
+            "224.0.0.1:80",
+            "240.0.0.1:80",
+            "255.255.255.255:80",
+            "[2001:db8::1]:80",
+            "[ff02::1]:80",
+            "[::]:80",
+            "0.0.0.0:80",
+        ] {
+            assert!(
+                !policy.permits(blocked.parse().unwrap()),
+                "{blocked} should be denied"
+            );
+        }
+        for allowed in ["1.1.1.1:80", "[2606:4700:4700::1111]:443"] {
+            assert!(
+                policy.permits(allowed.parse().unwrap()),
+                "{allowed} should be permitted"
+            );
+        }
+        let private_allowed = UpstreamPolicy {
+            allow_private: true,
+            ..policy
+        };
+        assert!(private_allowed.permits("10.0.0.1:80".parse().unwrap()));
+        assert!(private_allowed.permits("[fc00::1]:80".parse().unwrap()));
+        assert!(!private_allowed.permits("169.254.169.254:80".parse().unwrap()));
+        assert!(!private_allowed.permits("[fd00:ec2::254]:80".parse().unwrap()));
+        assert!(!private_allowed.permits("10.173.0.1:80".parse().unwrap()));
     }
 }
