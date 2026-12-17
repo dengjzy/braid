@@ -20,7 +20,12 @@ use tokio::time::{sleep, timeout, MissedTickBehavior};
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-const CANCEL_GRACE: Duration = Duration::from_secs(1);
+// Native teardown needs as much time as a normal channel stop; unit tests use
+// a short grace so cancellation tests remain fast.
+#[cfg(not(test))]
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CANCEL_GRACE: Duration = Duration::from_millis(25);
 
 pub(super) enum Source {
     Direct(Arc<DirectTransport>),
@@ -152,14 +157,12 @@ impl Backend {
 /// either a clean failure or a live handle we can explicitly close. Dropping
 /// an unfinished open requests cancellation but does not prove teardown.
 
+#[cfg(test)]
 async fn await_open(
     driver: DriverKind,
     open: impl std::future::Future<Output = Result<Backend>>,
     stopped: &mut watch::Receiver<bool>,
 ) -> Result<Backend, Outcome> {
-    if *stopped.borrow() {
-        return Err(Outcome::Stopped);
-    }
     // The ZeroTier adapter allows 30s to start and 300s for authorization.
     // Give each library time to report its own recoverable login failures.
     let limit = Duration::from_secs(if driver == DriverKind::Zerotier {
@@ -167,18 +170,62 @@ async fn await_open(
     } else {
         90
     });
+    await_open_with(open, stopped, None, limit, CANCEL_GRACE).await
+}
+
+async fn await_open_with(
+    open: impl std::future::Future<Output = Result<Backend>>,
+    stopped: &mut watch::Receiver<bool>,
+    cancel: Option<&watch::Sender<bool>>,
+    limit: Duration,
+    cancel_grace: Duration,
+) -> Result<Backend, Outcome> {
+    if *stopped.borrow() {
+        return Err(Outcome::Stopped);
+    }
     tokio::pin!(open);
+    let mut cancelled = false;
     let result = tokio::select! {
         biased;
-        _ = stopped.changed() => timeout(CANCEL_GRACE, &mut open).await,
+        _ = stopped.changed() => {
+            cancelled = true;
+            timeout(cancel_grace, &mut open).await
+        }
         result = timeout(limit, &mut open) => result,
     };
+    if cancelled {
+        return match result {
+            Ok(Ok(backend)) => Ok(backend),
+            Ok(Err(error)) => Err(Outcome::Retry(error.context("open channel"))),
+            Err(_) => Err(Outcome::Unconfirmed(anyhow::anyhow!(
+                "channel startup cancelled without acknowledgement"
+            ))),
+        };
+    }
     match result {
         Ok(Ok(backend)) => Ok(backend),
         Ok(Err(error)) => Err(Outcome::Retry(error.context("open channel"))),
-        Err(_) => Err(Outcome::Unconfirmed(anyhow::anyhow!(
-            "channel startup cancelled without acknowledgement"
-        ))),
+        Err(_) => {
+            // A startup timeout is a transient failure when the open future
+            // acknowledges cancellation. Signal stop, then wait for the
+            // adapter to prove teardown instead of quarantining immediately.
+            if let Some(cancel) = cancel {
+                cancel.send_replace(true);
+            }
+            match timeout(cancel_grace, &mut open).await {
+                Ok(Ok(backend)) => match timeout(cancel_grace, backend.stop()).await {
+                    Ok(Ok(())) => Err(Outcome::Failed(anyhow::anyhow!("channel start timed out"))),
+                    Ok(Err(error)) => Err(Outcome::Unconfirmed(error)),
+                    Err(_) => Err(Outcome::Unconfirmed(anyhow::anyhow!(
+                        "channel startup stop timed out"
+                    ))),
+                },
+                Ok(Err(_)) => Err(Outcome::Failed(anyhow::anyhow!("channel start timed out"))),
+                Err(_) => Err(Outcome::Unconfirmed(anyhow::anyhow!(
+                    "channel startup cancelled without acknowledgement"
+                ))),
+            }
+        }
     }
 }
 
@@ -187,13 +234,19 @@ pub(super) async fn run(
     events: Events,
     tx: mpsc::Receiver<Datagram>,
     mut stopped: watch::Receiver<bool>,
+    cancel: watch::Sender<bool>,
 ) -> Outcome {
     let backend = match source {
         Source::Direct(socket) => Backend::Direct(socket),
 
         Source::Library(options) => {
             let open = Backend::open(events.driver, options, stopped.clone());
-            match await_open(events.driver, open, &mut stopped).await {
+            let limit = Duration::from_secs(if events.driver == DriverKind::Zerotier {
+                360
+            } else {
+                90
+            });
+            match await_open_with(open, &mut stopped, Some(&cancel), limit, CANCEL_GRACE).await {
                 Ok(backend) => backend,
                 Err(outcome) => return outcome,
             }
@@ -361,5 +414,43 @@ mod tests {
         let unpolled = async { panic!("cancelled before initialization") };
         let outcome = await_open(DriverKind::Netbird, unpolled, &mut stopped).await;
         assert!(matches!(outcome, Err(Outcome::Stopped)));
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_with_clean_cancellation_is_retryable() {
+        let (cancel, mut stopped) = watch::channel(false);
+        let mut open_stop = cancel.subscribe();
+        let open = async move {
+            open_stop.changed().await.ok();
+            Err(anyhow::anyhow!("start cancelled"))
+        };
+        let outcome = await_open_with(
+            open,
+            &mut stopped,
+            Some(&cancel),
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+        )
+        .await;
+        match outcome {
+            Err(Outcome::Failed(error)) => {
+                assert!(error.to_string().contains("channel start timed out"));
+            }
+            _ => panic!("expected retryable Failed outcome"),
+        }
+        assert!(*cancel.borrow());
+
+        let (cancel, mut stopped) = watch::channel(false);
+        let pending = std::future::pending::<Result<Backend>>();
+        let outcome = await_open_with(
+            pending,
+            &mut stopped,
+            Some(&cancel),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert!(matches!(outcome, Err(Outcome::Unconfirmed(_))));
+        assert!(*cancel.borrow());
     }
 }

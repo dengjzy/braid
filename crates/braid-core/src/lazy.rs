@@ -14,6 +14,12 @@ const LEASE_RENEW: Duration = Duration::from_secs(25);
 const LEASE_RETRY: Duration = Duration::from_secs(1);
 const MIN_WAKE_WINDOW: Duration = Duration::from_secs(45);
 const WAKE_RETRY: Duration = Duration::from_secs(1);
+/// Upper bounds for peer-supplied wire durations. Without these a single peer
+/// could lock every channel awake or pin a follower's selection for years.
+const MAX_PROBE_WINDOW_SECS: u32 = 300;
+const MAX_LEASE_TTL_SECS: u32 = 600;
+/// Upper bound on control replies buffered between engine ticks.
+const MAX_PENDING_MESSAGES: usize = 256;
 
 type Drivers = BTreeSet<DriverKind>;
 
@@ -294,6 +300,7 @@ impl LazyController {
                 if drivers.is_empty() || *window_secs == 0 {
                     return false;
                 }
+                let window_secs = (*window_secs).min(MAX_PROBE_WINDOW_SECS);
                 if let Some(probe) = state.probe.as_ref().filter(|probe| probe.hold.valid(now)) {
                     if probe.nonce >= *nonce {
                         return probe.nonce == *nonce && probe.hold.drivers == drivers;
@@ -309,7 +316,7 @@ impl LazyController {
                     hold: Hold {
                         drivers,
                         since: now,
-                        duration: Duration::from_secs(u64::from(*window_secs)),
+                        duration: Duration::from_secs(u64::from(window_secs)),
                     },
                     round: None,
                 });
@@ -336,6 +343,7 @@ impl LazyController {
                 if peer.local_is_leader || *ttl_secs == 0 {
                     return false;
                 }
+                let ttl_secs = (*ttl_secs).min(MAX_LEASE_TTL_SECS);
                 let offered = drivers.clone();
                 let mut drivers = accepted(drivers, &self.enabled, &self.suppressed);
                 if let Some(lease) = state
@@ -351,22 +359,20 @@ impl LazyController {
                     }
                 }
                 state.accept_new_epoch = false;
-                self.pending_messages.push((
-                    peer.name.clone(),
-                    ControlMessage::LeaseAck {
-                        epoch: *epoch,
-                        drivers: wire_drivers(&drivers),
-                    },
-                ));
+                let ack = ControlMessage::LeaseAck {
+                    epoch: *epoch,
+                    drivers: wire_drivers(&drivers),
+                };
                 state.remote_lease = Some(RemoteLease {
                     epoch: *epoch,
                     offered,
                     hold: Hold {
                         drivers,
                         since: now,
-                        duration: Duration::from_secs(u64::from(*ttl_secs)),
+                        duration: Duration::from_secs(u64::from(ttl_secs)),
                     },
                 });
+                self.queue_pending(peer.name.clone(), ack);
             }
             ControlMessage::LeaseAck { epoch, drivers } => {
                 let Some(lease) = state.local_lease.as_mut() else {
@@ -529,6 +535,24 @@ impl LazyController {
         self.nonce
     }
 
+    /// Queue a control reply, coalescing repeated same-peer same-variant
+    /// messages so a burst of frames cannot grow the buffer without bound.
+    fn queue_pending(&mut self, peer: String, message: ControlMessage) {
+        let kind = std::mem::discriminant(&message);
+        if let Some((_, pending)) = self
+            .pending_messages
+            .iter_mut()
+            .find(|(name, pending)| name == &peer && std::mem::discriminant(pending) == kind)
+        {
+            *pending = message;
+            return;
+        }
+        if self.pending_messages.len() >= MAX_PENDING_MESSAGES {
+            self.pending_messages.remove(0);
+        }
+        self.pending_messages.push((peer, message));
+    }
+
     fn send_wake(
         &mut self,
         peer: &str,
@@ -649,7 +673,7 @@ impl LazyController {
             ControlMessage::Lease {
                 epoch,
                 drivers: wire_drivers(&state.selected),
-                ttl_secs: seconds(LEASE_TTL),
+                ttl_secs: seconds(LEASE_TTL).min(MAX_LEASE_TTL_SECS),
             },
         ));
     }
@@ -798,7 +822,8 @@ impl LazyController {
                         drivers: wire_drivers(&candidates),
                         window_secs: seconds(
                             self.config.warmup.saturating_add(self.config.measure),
-                        ),
+                        )
+                        .min(MAX_PROBE_WINDOW_SECS),
                     },
                     now,
                     plan,
@@ -1570,6 +1595,93 @@ mod tests {
         assert!(!waiting.desired.contains_key(&Vnt));
         let starting = tick(&mut policy, &remote, &resident, now + sec(8));
         assert_eq!(desired(&starting), [Tailscale, Netbird, Vnt].into());
+    }
+
+    #[test]
+    fn wire_durations_are_clamped_to_safe_maxima() {
+        let now = Instant::now();
+        let mut policy = controller(config(LazyMode::Symmetric), now);
+        let remote = peer("remote", true, false, &[Tailscale]);
+        assert!(policy.receive(
+            &remote,
+            &ControlMessage::ProbeSync {
+                nonce: 1,
+                drivers: vec![DriverId::Tailscale],
+                window_secs: u32::MAX,
+            },
+            now,
+        ));
+        let probe = policy.peers["remote"].probe.as_ref().unwrap();
+        assert_eq!(
+            probe.hold.duration,
+            Duration::from_secs(u64::from(MAX_PROBE_WINDOW_SECS))
+        );
+        assert!(probe
+            .hold
+            .valid(now + Duration::from_secs(u64::from(MAX_PROBE_WINDOW_SECS)) - sec(1)));
+        assert!(!probe
+            .hold
+            .valid(now + Duration::from_secs(u64::from(MAX_PROBE_WINDOW_SECS))));
+
+        assert!(policy.receive(
+            &remote,
+            &ControlMessage::Lease {
+                epoch: 1,
+                drivers: vec![DriverId::Tailscale],
+                ttl_secs: u32::MAX,
+            },
+            now,
+        ));
+        let lease = policy.peers["remote"].remote_lease.as_ref().unwrap();
+        assert_eq!(
+            lease.hold.duration,
+            Duration::from_secs(u64::from(MAX_LEASE_TTL_SECS))
+        );
+        assert!(lease
+            .hold
+            .valid(now + Duration::from_secs(u64::from(MAX_LEASE_TTL_SECS)) - sec(1)));
+        assert!(!lease
+            .hold
+            .valid(now + Duration::from_secs(u64::from(MAX_LEASE_TTL_SECS))));
+    }
+
+    #[test]
+    fn repeated_leases_coalesce_pending_acks_and_pending_messages_are_bounded() {
+        let now = Instant::now();
+        let mut policy = controller(config(LazyMode::Symmetric), now);
+        let remote = peer("remote", true, false, &[Tailscale]);
+        for epoch in 1..=1_000 {
+            assert!(policy.receive(
+                &remote,
+                &ControlMessage::Lease {
+                    epoch,
+                    drivers: vec![DriverId::Tailscale],
+                    ttl_secs: 60,
+                },
+                now,
+            ));
+        }
+        assert_eq!(policy.pending_messages.len(), 1);
+        let (name, message) = &policy.pending_messages[0];
+        assert_eq!(name, "remote");
+        assert!(matches!(
+            message,
+            ControlMessage::LeaseAck { epoch: 1_000, .. }
+        ));
+
+        for index in 0..(MAX_PENDING_MESSAGES + 20) {
+            let other = peer(&format!("peer-{index}"), true, false, &[Tailscale]);
+            assert!(policy.receive(
+                &other,
+                &ControlMessage::Lease {
+                    epoch: 1,
+                    drivers: vec![DriverId::Tailscale],
+                    ttl_secs: 60,
+                },
+                now,
+            ));
+        }
+        assert_eq!(policy.pending_messages.len(), MAX_PENDING_MESSAGES);
     }
 
     #[test]

@@ -112,6 +112,7 @@ impl Events {
 enum Outcome {
     Stopped,
     Retry(anyhow::Error),
+    Failed(anyhow::Error),
     Unconfirmed(anyhow::Error),
 }
 
@@ -192,15 +193,22 @@ impl Channel {
     }
 
     pub fn sleeping(&self) -> bool {
-        matches!(
-            self.state,
-            DriverLifecycle::Sleeping | DriverLifecycle::Stopping
-        )
+        // Stopping still owns a live task and its native memory/thread until
+        // reaped. Reporting it as sleeping lets the lazy scheduler start a
+        // replacement and break the top_k + 1 memory cap.
+        self.live.is_none()
+            && matches!(
+                self.state,
+                DriverLifecycle::Sleeping | DriverLifecycle::Stopping
+            )
     }
 
     pub fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
-            && !self.sleeping()
+            && !matches!(
+                self.state,
+                DriverLifecycle::Sleeping | DriverLifecycle::Stopping
+            )
             && self
                 .live
                 .as_ref()
@@ -224,7 +232,10 @@ impl Channel {
         let sidecar = (self.options.is_some() && self.state != DriverLifecycle::Sleeping)
             .then(|| self.snapshot());
         let mut state = self.state;
-        if !self.sleeping() && sidecar.as_ref().is_some_and(|s| s.start.is_some()) {
+        if !self.sleeping()
+            && self.state != DriverLifecycle::Stopping
+            && sidecar.as_ref().is_some_and(|s| s.start.is_some())
+        {
             state = DriverLifecycle::Running;
         }
         ComponentStatus {
@@ -303,11 +314,12 @@ impl Channel {
             input: input.clone(),
             stats: self.stats.clone(),
         };
+        let task_cancel = cancel.clone();
         self.live = Some(Instance {
             tx,
             cancel,
 
-            task: tokio::spawn(run(source, events, rx, stopped)),
+            task: tokio::spawn(run(source, events, rx, stopped, task_cancel)),
         });
         Ok(())
     }
@@ -434,8 +446,12 @@ impl Channel {
         }
         match result {
             Ok(Outcome::Stopped) => self.reset(),
-            Ok(Outcome::Retry(error)) if self.desired && !self.sleeping() => self.retry(error, now),
-            Ok(Outcome::Retry(_)) => self.reset(),
+            Ok(Outcome::Retry(error) | Outcome::Failed(error))
+                if self.desired && !self.sleeping() =>
+            {
+                self.retry(error, now)
+            }
+            Ok(Outcome::Retry(_) | Outcome::Failed(_)) => self.reset(),
             Ok(Outcome::Unconfirmed(error)) => self.quarantine(error),
             Err(_) => self.quarantine(anyhow::anyhow!("channel task aborted")),
         }
@@ -449,7 +465,7 @@ impl Channel {
                 .await
                 .context("stop timed out")??
             {
-                Outcome::Stopped | Outcome::Retry(_) => {}
+                Outcome::Stopped | Outcome::Retry(_) | Outcome::Failed(_) => {}
                 Outcome::Unconfirmed(error) => return Err(error),
             }
         }
@@ -550,6 +566,24 @@ mod tests {
         assert_eq!(packet.flags, 0);
         assert!(!channel.accepts(generation));
         std::net::UdpSocket::bind(addr).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_with_a_live_handle_is_not_sleeping() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (mut channel, _) = start_direct(&tx).await;
+        let generation = channel.generation;
+        assert!(!channel.sleeping());
+        let now = Instant::now();
+        channel.stop(now);
+        assert_eq!(channel.state, DriverLifecycle::Stopping);
+        assert!(channel.live.is_some());
+        assert!(!channel.sleeping());
+        assert!(!channel.accepts(generation));
+        assert!(!channel.needs_start(now + MAX_RETRY));
+        stop_and_reap(&mut channel).await;
+        assert!(channel.sleeping());
+        assert!(channel.needs_start(now + MAX_RETRY));
     }
 
     #[tokio::test]
