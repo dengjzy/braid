@@ -24,14 +24,14 @@
 <a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-macos-arm64.zip"><b>macOS · Apple Silicon</b><span data-zh="解压后打开 Start.command，未公证">Extract and open Start.command. Not notarized.</span><code>ZIP ↓</code></a>
 <a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-linux-x64.tar.xz"><b>Linux x64</b><span data-zh="解压后运行 bash start.sh，需 glibc 2.39+">Extract and run bash start.sh. Requires glibc 2.39+.</span><code>TAR.XZ ↓</code></a>
 <a class="package" href="https://github.com/dengjzy/braid/releases/download/v0.1.0/Braid-0.1.0-android-arm64.apk"><b>Android ARM64</b><span data-zh="大多数安卓手机，测试签名">Most phones. Test signature.</span><code>APK ↓</code></a>
-<a href="https://github.com/dengjzy/braid/releases/tag/v0.1.0" data-zh="版本说明与校验值 ↗">Release notes and checksums ↗</a></section>
+<a href="https://github.com/dengjzy/braid/releases/tag/v0.1.0" data-zh="版本说明与校验值 ↗">Release notes and checksums ↗</a> · <a href="SKILL.md" data-zh="AI 自动安装说明 (SKILL.md) ↗">AI setup skill (SKILL.md) ↗</a></section>
 <section id="start"><small>01 / QUICK START</small><h2 data-zh="先在同一网络试一试">Start on the same LAN</h2>
 <p data-zh="在电脑和另一台设备上打开 Braid。同一局域网内无需第三方账号。">Open Braid on both devices. No provider account is needed on the same LAN.</p>
 <div class="steps"><div><b data-zh="01　创建网络">01　Create a network</b><p data-zh="在电脑上点击「创建网络」，生成一次性二维码。已有网络就点「添加设备」。">Choose Create network or Add device on your computer and generate a one-time QR code.</p></div>
 <div><b data-zh="02　扫码加入">02　Scan to join</b><p data-zh="用另一台设备扫码，或粘贴一次性邀请码。邀请三分钟内有效。">Scan on the other device or paste the invitation within three minutes.</p></div>
 <div><b data-zh="03　确认连接">03　Approve the device</b><p data-zh="核对两端六位数字，点击「允许加入」。在设备列表中查看对方是否可达。">Match the six digits, approve the request and check reachability in your device list.</p></div></div>
 <a class="cta" href="https://github.com/dengjzy/braid/blob/v0.1.0/docs/START.md" data-zh="查看配对指南 ↗">Pairing guide ↗</a>
-<button id="prompt" data-zh="复制 AI 配对提示词">Copy AI pairing prompt</button><output id="result" aria-live="polite"></output></section>
+<button id="prompt" data-zh="复制 AI 一键安装提示词">Copy AI install prompt</button><output id="result" aria-live="polite"></output></section>
 <!--results-->
 <section id="results"><small>02 / R27 FIELD NOTES</small><h2 data-zh="切换网络时，实际收到了多少回包？">What got through?</h2>
 <p data-zh="一次开发预览版测试。每秒发起一轮探测，统计一秒内收到的综合路径回包。每条线路还单独探测，结果分开计算。">One preview run. We started one round per second and counted replies on the selected path within one second. Per-link probes are separate.</p>
