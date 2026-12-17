@@ -16,7 +16,7 @@ use updates::{ReleaseDiscovery, UpdateManager, UpdateRequest};
 
 use crate::config::{
     valid_node_name, BraidConfig, DriverKind, ExitMode, ExitNodeConfig, LazyMode, PeerConfig,
-    UpdateConfig, DEFAULT_EXIT_PROXY_PORT,
+    UpdateConfig, DEFAULT_EXIT_PROXY_PORT, MAX_SYNCED_STATIC_DIRECT, MAX_SYNCED_UNDERLAY,
 };
 use crate::crypto::{unix_time_ms, PeerCrypto};
 use crate::exit_node::ExitRouteManager;
@@ -56,11 +56,14 @@ use tokio::task::JoinHandle;
 /// A peer that roams (or whose kernel picks a different source address) may appear on
 /// addresses we never configured; keep the list bounded.
 pub(crate) const MAX_PATHS_PER_PEER: usize = 16;
+const MAX_REMEMBERED_IPS: usize = 256;
 
 const TICK: Duration = Duration::from_millis(25);
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const SYNC_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+const SYNC_REQ_COOLDOWN: Duration = Duration::from_secs(2);
 const ADMIN_PROBE_BIT: u64 = 1 << 63;
 const QUEUE_CAPACITY: usize = 256;
 
@@ -559,12 +562,19 @@ impl BraidEngine {
             .relays()
             .cloned()
             .collect::<Vec<_>>();
-        if actor.config.drivers.direct.enabled && !routes.is_empty() {
-            for route in routes {
-                actor.start_derp(route)?;
+        let startup = (|| -> Result<()> {
+            if actor.config.drivers.direct.enabled && !routes.is_empty() {
+                for route in routes {
+                    actor.start_derp(route)?;
+                }
+            } else if let Some(file) = std::env::var_os("BRAID_RELAY_FILE") {
+                actor.start_bridge(serde_json::from_slice(&std::fs::read(file)?)?)?;
             }
-        } else if let Some(file) = std::env::var_os("BRAID_RELAY_FILE") {
-            actor.start_bridge(serde_json::from_slice(&std::fs::read(file)?)?)?;
+            Ok(())
+        })();
+        if let Err(error) = startup {
+            let _ = actor.stop_channels().await;
+            return Err(error);
         }
         actor.init_sync_records();
         actor.reconcile_exit_node().await;
@@ -808,6 +818,37 @@ struct PendingWakeAck {
     expires: Instant,
 }
 
+struct SyncControlState {
+    started: Option<Instant>,
+    touched: Instant,
+    retry_after: HashMap<String, Instant>,
+    last_sync_req: HashMap<String, Instant>,
+}
+
+impl Default for SyncControlState {
+    fn default() -> Self {
+        Self {
+            started: None,
+            touched: Instant::now(),
+            retry_after: HashMap::new(),
+            last_sync_req: HashMap::new(),
+        }
+    }
+}
+
+impl SyncControlState {
+    fn matches(&self, started: Instant) -> bool {
+        self.started == Some(started)
+    }
+
+    fn reset(&mut self, started: Instant, now: Instant) {
+        self.started = Some(started);
+        self.touched = now;
+        self.retry_after.clear();
+        self.last_sync_req.clear();
+    }
+}
+
 struct EngineActor {
     bridge: Option<bridge::Bridge>,
     pools: HashMap<String, bridge::Pool>,
@@ -928,7 +969,7 @@ impl EngineActor {
             .iter()
             .flat_map(|(&driver, addresses)| addresses.iter().map(move |&addr| (driver, addr)));
         for (driver, addr) in static_direct.chain(underlay) {
-            self.attach_peer_endpoint(&name, driver, addr, now);
+            self.attach_configured_endpoint(&name, driver, addr, now);
         }
         // Replay endpoints already discovered for this hostname.
         let cached: Vec<_> = self
@@ -942,6 +983,21 @@ impl EngineActor {
         }
     }
 
+    fn attach_configured_endpoint(
+        &mut self,
+        name: &str,
+        driver: DriverKind,
+        addr: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        // Never let a configured/synced endpoint impersonate the internal
+        // bridge sentinel (127.0.0.1:0) or another port-0 placeholder.
+        if addr.port() == 0 || (driver == DriverKind::Direct && addr == bridge::ADDR) {
+            return false;
+        }
+        self.attach_peer_endpoint(name, driver, addr, now)
+    }
+
     fn attach_peer_endpoint(
         &mut self,
         name: &str,
@@ -949,7 +1005,9 @@ impl EngineActor {
         addr: SocketAddr,
         now: Instant,
     ) -> bool {
-        self.remember_endpoint(Path::new(driver, addr));
+        if !self.attachable_endpoint(driver, addr) {
+            return false;
+        }
         if !self.channels.contains_key(&driver) {
             return false;
         }
@@ -960,11 +1018,11 @@ impl EngineActor {
         let Some(remote) = self.peers.get_mut(name) else {
             return false;
         };
-        // An explicit configuration or a signed peer record takes precedence.
-        remote.lazy_endpoints.remove(&link);
         if remote.paths.contains_key(&link) || remote.paths.len() >= MAX_PATHS_PER_PEER {
             return false;
         }
+        // An explicit configuration or a signed peer record takes precedence.
+        remote.lazy_endpoints.remove(&link);
         remote.paths.insert(link.clone(), path);
         self.router
             .add_link(name, &link, class.relay, class.tcp, now);
@@ -972,7 +1030,29 @@ impl EngineActor {
         if self.probe_active.contains(&driver) {
             self.router.set_probe_active(name, &link, true, now);
         }
+        self.remember_endpoint(path);
         true
+    }
+
+    fn attachable_endpoint(&self, driver: DriverKind, addr: SocketAddr) -> bool {
+        let path = Path::new(driver, addr);
+        let addr = path.addr;
+        let internal = driver == DriverKind::Direct
+            && (addr == bridge::ADDR || self.destinations.contains_key(&addr));
+        if addr.port() == 0 && !internal {
+            return false;
+        }
+        let allow_loopback = internal || self.config.drivers.direct.listen.ip().is_loopback();
+        valid_endpoint_ip(addr.ip(), self.config.overlay.cidr, allow_loopback)
+    }
+
+    fn synced_endpoint_allowed(&self, driver: DriverKind, addr: SocketAddr) -> bool {
+        if addr.port() == 0 || (driver == DriverKind::Direct && addr == bridge::ADDR) {
+            return false;
+        }
+        let path = Path::new(driver, addr);
+        let allow_loopback = self.config.drivers.direct.listen.ip().is_loopback();
+        valid_endpoint_ip(path.addr.ip(), self.config.overlay.cidr, allow_loopback)
     }
 
     fn remember_endpoint(&mut self, path: Path) {
@@ -983,8 +1063,12 @@ impl EngineActor {
                 None => return,
             },
         };
-        self.underlay_ips.insert(ip);
-        if path.driver == DriverKind::Direct {
+        if self.underlay_ips.len() < MAX_REMEMBERED_IPS || self.underlay_ips.contains(&ip) {
+            self.underlay_ips.insert(ip);
+        }
+        if path.driver == DriverKind::Direct
+            && (self.direct_ips.len() < MAX_REMEMBERED_IPS || self.direct_ips.contains(&ip))
+        {
             self.direct_ips.insert(ip);
         }
     }
@@ -1635,8 +1719,19 @@ impl EngineActor {
         if remote.paths.contains_key(&link) {
             return true;
         }
-        if remote.paths.len() >= MAX_PATHS_PER_PEER {
+        if !self.attachable_endpoint(path.driver, path.addr) {
             return false;
+        }
+        if remote.paths.len() >= MAX_PATHS_PER_PEER {
+            let Some(victim) = self.path_eviction_candidate(name) else {
+                return false;
+            };
+            self.router.forget_link(name, &victim, now);
+            if let Some(remote) = self.peers.get_mut(name) {
+                remote.paths.remove(&victim);
+                remote.lazy_endpoints.remove(&victim);
+            }
+            tracing::debug!(peer = name, evicted = %victim, "evicted stale path to make room");
         }
         let class = crate::scoring::classify_path(
             path.driver,
@@ -1646,6 +1741,7 @@ impl EngineActor {
         );
         let path = *path;
         if let Some(remote) = self.peers.get_mut(name) {
+            remote.lazy_endpoints.remove(&link);
             remote.paths.insert(link.clone(), path);
         }
         self.remember_endpoint(path);
@@ -1657,6 +1753,72 @@ impl EngineActor {
         }
         tracing::debug!(peer = name, link = %link, "adopted an unconfigured peer address");
         true
+    }
+
+    fn can_adopt_path(&self, name: &str, path: &Path) -> bool {
+        let link = self.path_id(path);
+        let Some(remote) = self.peers.get(name) else {
+            return false;
+        };
+        if remote.paths.contains_key(&link) {
+            return true;
+        }
+        if !self.attachable_endpoint(path.driver, path.addr) {
+            return false;
+        }
+        remote.paths.len() < MAX_PATHS_PER_PEER || self.path_eviction_candidate(name).is_some()
+    }
+
+    /// Pick one non-primary, non-internal dynamic path to replace when a peer
+    /// exhausts its path slots. Down/suspect links are evicted before healthy
+    /// ones, and dynamic Direct paths are preferred over other transport paths.
+    fn path_eviction_candidate(&self, name: &str) -> Option<String> {
+        let remote = self.peers.get(name)?;
+        let primary = self.router.primary(name).map(str::to_owned);
+        let states: HashMap<String, LinkState> = self
+            .router
+            .links(name)
+            .into_iter()
+            .map(|link| (link.id, link.state))
+            .collect();
+        let mut configured = BTreeSet::new();
+        if let Some(cfg) = self.config.peers.get(name) {
+            for addr in &cfg.static_direct {
+                configured.insert(Path::new(DriverKind::Direct, *addr).id());
+            }
+            for (&driver, addrs) in &cfg.underlay {
+                for addr in addrs {
+                    configured.insert(Path::new(driver, *addr).id());
+                }
+            }
+        }
+        let mut candidates: Vec<(u8, u8, String)> = Vec::new();
+        for (link, path) in &remote.paths {
+            if primary.as_deref() == Some(link.as_str()) || configured.contains(link) {
+                continue;
+            }
+            if path.driver == DriverKind::Direct {
+                if path.addr == bridge::ADDR
+                    || link == "direct/tcp-relay"
+                    || link.starts_with("direct/derp@")
+                    || self.destinations.contains_key(&path.addr)
+                {
+                    continue;
+                }
+            }
+            let state_rank = match states.get(link).copied().unwrap_or(LinkState::Down) {
+                LinkState::Down => 0,
+                LinkState::Suspect => 1,
+                LinkState::Idle => 2,
+                LinkState::Handshaking => 3,
+                LinkState::Sleeping => 4,
+                LinkState::Up { .. } => 5,
+            };
+            let direct_rank = u8::from(path.driver != DriverKind::Direct);
+            candidates.push((state_rank, direct_rank, link.clone()));
+        }
+        candidates.sort();
+        candidates.into_iter().next().map(|(_, _, link)| link)
     }
 
     async fn inbound(&mut self, path: Path, flags: u8, bytes: &[u8], now: Instant) {
@@ -1688,6 +1850,9 @@ impl EngineActor {
                 {
                     return;
                 }
+                if !self.can_adopt_path(&name, &path) {
+                    return;
+                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if let Some(response) =
                     remote
@@ -1717,6 +1882,9 @@ impl EngineActor {
                 {
                     return;
                 }
+                if !self.can_adopt_path(&name, &path) {
+                    return;
+                }
                 let remote = self.peers.get_mut(&name).expect("configured peer");
                 if remote.crypto.receive_response(frame, now) && self.adopt_path(&name, &path, now)
                 {
@@ -1740,8 +1908,16 @@ impl EngineActor {
                 let discover = self.config.lazy.mode == LazyMode::Symmetric
                     && kind == FrameType::ProbeReq
                     && path.driver != DriverKind::Direct;
+                let lan_candidate = self
+                    .lan
+                    .as_ref()
+                    .is_some_and(|l| matches!(path.addr.ip(), IpAddr::V4(ip) if l.on_link(ip)))
+                    || matches!(
+                        path.addr.ip(),
+                        IpAddr::V6(ip) if is_ipv6_lan_candidate(ip)
+                    );
                 let discovery_session = if discover
-                    || ((self.nat.is_some() || self.lan.as_ref().is_some_and(|l| matches!(path.addr.ip(),IpAddr::V4(ip) if l.on_link(ip))))
+                    || ((self.nat.is_some() || lan_candidate)
                         && path.driver == DriverKind::Direct
                         && matches!(kind, FrameType::ProbeReq | FrameType::ProbeResp))
                 {
@@ -1752,21 +1928,35 @@ impl EngineActor {
                 } else {
                     None
                 };
-                let frame = self.peers.iter_mut().find_map(|(name, remote)| {
+                let names: Vec<String> = self.peers.keys().cloned().collect();
+                let mut frame = None;
+                for name in names {
                     if self.destinations.contains_key(&path.addr)
-                        && !self.mailboxes.get(name).is_some_and(|v| v.contains(&path.addr))
+                        && !self
+                            .mailboxes
+                            .get(&name)
+                            .is_some_and(|v| v.contains(&path.addr))
                     {
-                        return None;
+                        continue;
                     }
+                    if !self.can_adopt_path(&name, &path) {
+                        continue;
+                    }
+                    let Some(remote) = self.peers.get_mut(&name) else {
+                        continue;
+                    };
                     if !remote.paths.contains_key(&link)
                         && !discovery_session
                             .is_some_and(|id| remote.crypto.accepts_session(id, now))
                     {
-                        return None;
+                        continue;
                     }
-                    let (header, payload) = remote.crypto.decrypt(bytes, now).ok()?;
-                    Some((name.clone(), header, payload))
-                });
+                    let Ok((header, payload)) = remote.crypto.decrypt(bytes, now) else {
+                        continue;
+                    };
+                    frame = Some((name, header, payload));
+                    break;
+                }
                 let Some((name, header, mut payload)) = frame else {
                     return;
                 };
@@ -1846,6 +2036,8 @@ impl EngineActor {
             && exit.use_node.as_deref() == Some(peer)
             && dst == overlay.ip
             && !overlay.cidr.contains(&src)
+            && valid_exit_destination(src)
+            && !(exit.allow_lan && is_private_lan(src))
     }
 
     fn encrypt(&mut self, peer: &str, kind: FrameType, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1954,15 +2146,19 @@ impl EngineActor {
                 driver,
                 addr: SocketAddr::new(endpoint.underlay_ip, endpoint.port),
             };
+            if endpoint.port == 0 || endpoint.underlay_ip.is_unspecified() {
+                continue;
+            }
+            if !self.attachable_endpoint(driver, path.addr) {
+                continue;
+            }
             let link = self.path_id(&path);
             let Some(peer) = self.peers.get_mut(name) else {
                 continue;
             };
             let is_configured = peer.paths.contains_key(&link);
-            if endpoint.port == 0
-                || endpoint.underlay_ip.is_unspecified()
-                || (!is_configured
-                    && (name != endpoint.hostname || peer.paths.len() >= MAX_PATHS_PER_PEER))
+            if !is_configured
+                && (name != endpoint.hostname || peer.paths.len() >= MAX_PATHS_PER_PEER)
             {
                 continue;
             }
@@ -2007,13 +2203,69 @@ impl EngineActor {
         }
     }
 
-    async fn send_control_on(&mut self, peer: &str, path: Path, msg: &ControlMessage) {
+    fn with_sync_control<R>(
+        &self,
+        now: Instant,
+        apply: impl FnOnce(&mut SyncControlState) -> R,
+    ) -> R {
+        static STATES: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<usize, SyncControlState>>,
+        > = std::sync::OnceLock::new();
+        let states = STATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut states = states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if states.len() >= 256 {
+            states.retain(|_, state| {
+                now.saturating_duration_since(state.touched) < Duration::from_secs(120)
+            });
+        }
+        let key = self as *const Self as usize;
+        let state = states.entry(key).or_default();
+        if !state.matches(self.started) {
+            state.reset(self.started, now);
+        }
+        state.touched = now;
+        apply(state)
+    }
+
+    fn sync_retry_ready(&self, peer: &str, now: Instant) -> bool {
+        self.with_sync_control(now, |state| {
+            state
+                .retry_after
+                .get(peer)
+                .is_none_or(|at| now >= *at)
+        })
+    }
+
+    fn defer_sync_retry(&self, peer: &str, now: Instant) {
+        self.with_sync_control(now, |state| {
+            state
+                .retry_after
+                .insert(peer.to_owned(), now + SYNC_RETRY_COOLDOWN);
+        });
+    }
+
+    fn accept_sync_req(&self, peer: &str, now: Instant) -> bool {
+        self.with_sync_control(now, |state| {
+            if state
+                .last_sync_req
+                .get(peer)
+                .is_some_and(|at| now.saturating_duration_since(*at) < SYNC_REQ_COOLDOWN)
+            {
+                return false;
+            }
+            state.last_sync_req.insert(peer.to_owned(), now);
+            true
+        })
+    }
+
+    async fn send_control_on(&mut self, peer: &str, path: Path, msg: &ControlMessage) -> bool {
         let Ok(payload) = msg.encode() else {
-            return;
+            return false;
         };
         if let Some(frame) = self.encrypt(peer, FrameType::Control, &payload) {
-            self.send(path, &frame);
+            return self.send(path, &frame);
         }
+        false
     }
 
     fn control_path_for(&self, peer: &str) -> Option<Path> {
@@ -2060,10 +2312,14 @@ impl EngineActor {
         let Some(path) = preferred_path.or_else(|| self.control_path_for(peer)) else {
             return;
         };
+        let mut all_queued = true;
         if self.config.mesh.sync_peers {
             // Refresh announcements for our configured peers with live endpoints so newcomers connect fast.
             let peer_names: Vec<String> = self.config.peers.keys().cloned().collect();
             for name in peer_names {
+                if !all_queued {
+                    break;
+                }
                 if name == peer {
                     continue;
                 }
@@ -2073,50 +2329,84 @@ impl EngineActor {
                         .build_signed_peer(&name)
                         .or_else(|| self.peer_announces.get(&key_bytes).cloned());
                     if let Some(announce) = msg {
-                        self.send_control_on(peer, path, &ControlMessage::PeerAnnounce(announce))
+                        all_queued = self
+                            .send_control_on(peer, path, &ControlMessage::PeerAnnounce(announce))
                             .await;
                     }
                 }
             }
         }
-        if self.config.mesh.sync_metadata {
+        if all_queued && self.config.mesh.sync_metadata {
             let metas: Vec<SignedMeta> = self.meta_records.values().cloned().collect();
             for meta in metas {
-                self.send_control_on(peer, path, &ControlMessage::MetaUpdate(meta))
-                    .await;
+                if !self
+                    .send_control_on(peer, path, &ControlMessage::MetaUpdate(meta))
+                    .await
+                {
+                    all_queued = false;
+                    break;
+                }
             }
         }
-        self.send_control_on(
-            peer,
-            path,
-            &ControlMessage::ExitCap(self.local_exit_cap.clone()),
-        )
-        .await;
-        let caps: Vec<_> = self
-            .peers
-            .iter()
-            .filter(|(name, _)| name.as_str() != peer)
-            .filter_map(|(_, p)| p.exit_cap.clone())
-            .collect();
-        for cap in caps {
-            self.send_control_on(peer, path, &ControlMessage::ExitCap(cap))
+        if all_queued {
+            all_queued = self
+                .send_control_on(
+                    peer,
+                    path,
+                    &ControlMessage::ExitCap(self.local_exit_cap.clone()),
+                )
                 .await;
         }
-        for offer in self.local_offers.clone() {
-            self.send_control_on(peer, path, &ControlMessage::ReleaseAnnounce(offer))
-                .await;
+        if all_queued {
+            let caps: Vec<_> = self
+                .peers
+                .iter()
+                .filter(|(name, _)| name.as_str() != peer)
+                .filter_map(|(_, p)| p.exit_cap.clone())
+                .collect();
+            for cap in caps {
+                if !self
+                    .send_control_on(peer, path, &ControlMessage::ExitCap(cap))
+                    .await
+                {
+                    all_queued = false;
+                    break;
+                }
+            }
         }
-        self.peer_synced_gen
-            .insert(peer.to_owned(), self.sync_generation);
+        if all_queued {
+            for offer in self.local_offers.clone() {
+                if !self
+                    .send_control_on(peer, path, &ControlMessage::ReleaseAnnounce(offer))
+                    .await
+                {
+                    all_queued = false;
+                    break;
+                }
+            }
+        }
+        if all_queued {
+            self.peer_synced_gen
+                .insert(peer.to_owned(), self.sync_generation);
+        } else {
+            // Force a future full-sync retry, even when a peer explicitly
+            // requested a refresh without a new local generation.
+            if self.peer_synced_gen.get(peer) == Some(&self.sync_generation) {
+                self.peer_synced_gen.remove(peer);
+            }
+            self.defer_sync_retry(peer, Instant::now());
+        }
     }
 
     async fn sync_outdated_peers(&mut self) {
+        let now = Instant::now();
         let targets: Vec<String> = self
             .peers
             .iter()
             .filter(|(name, remote)| {
                 remote.crypto.has_session()
                     && self.peer_synced_gen.get(*name) != Some(&self.sync_generation)
+                    && self.sync_retry_ready(name, now)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2204,7 +2494,9 @@ impl EngineActor {
             }
             ControlMessage::ExitCap(cap) => self.apply_exit_cap(sender, cap).await,
             ControlMessage::SyncReq => {
-                self.send_full_sync(sender, Some(path)).await;
+                if self.accept_sync_req(sender, now) {
+                    self.send_full_sync(sender, Some(path)).await;
+                }
             }
             ControlMessage::MetaUpdate(signed) => {
                 if !self.config.mesh.sync_metadata {
@@ -2367,24 +2659,63 @@ impl EngineActor {
         if let Some(existing_name) = self.public_peers.get(&peer_bytes).cloned() {
             // Known peer by pubkey: merge any newly discovered endpoints & newer metadata.
             for &addr in &signed.static_direct {
+                if !self.synced_endpoint_allowed(DriverKind::Direct, addr) {
+                    continue;
+                }
+                let (present, full) = self.config.peers.get(&existing_name).map_or(
+                    (false, false),
+                    |cfg| {
+                        (
+                            cfg.static_direct.contains(&addr),
+                            cfg.static_direct.len() >= MAX_SYNCED_STATIC_DIRECT,
+                        )
+                    },
+                );
+                if full && !present {
+                    continue;
+                }
                 if self.attach_peer_endpoint(&existing_name, DriverKind::Direct, addr, now) {
                     changed = true;
                 }
-                if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
-                    if !cfg.static_direct.contains(&addr) {
-                        cfg.static_direct.push(addr);
+                if !present {
+                    if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                        if cfg.static_direct.len() < MAX_SYNCED_STATIC_DIRECT {
+                            cfg.static_direct.push(addr);
+                            changed = true;
+                        }
                     }
                 }
             }
             for (&driver, addrs) in &signed.underlay {
                 for &addr in addrs {
+                    if !self.synced_endpoint_allowed(driver, addr) {
+                        continue;
+                    }
+                    let (present, full) = self.config.peers.get(&existing_name).map_or(
+                        (false, false),
+                        |cfg| {
+                            let present =
+                                cfg.underlay.get(&driver).is_some_and(|list| list.contains(&addr));
+                            let total: usize = cfg.underlay.values().map(Vec::len).sum();
+                            (present, total >= MAX_SYNCED_UNDERLAY)
+                        },
+                    );
+                    if full && !present {
+                        continue;
+                    }
                     if self.attach_peer_endpoint(&existing_name, driver, addr, now) {
                         changed = true;
                     }
-                    if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
-                        let list = cfg.underlay.entry(driver).or_default();
-                        if !list.contains(&addr) {
-                            list.push(addr);
+                    if !present {
+                        if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
+                            let total: usize = cfg.underlay.values().map(Vec::len).sum();
+                            if total < MAX_SYNCED_UNDERLAY {
+                                let list = cfg.underlay.entry(driver).or_default();
+                                if !list.contains(&addr) {
+                                    list.push(addr);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -2437,11 +2768,42 @@ impl EngineActor {
             return;
         }
 
+        let static_direct: Vec<SocketAddr> = signed
+            .static_direct
+            .iter()
+            .copied()
+            .filter(|&addr| self.synced_endpoint_allowed(DriverKind::Direct, addr))
+            .fold(Vec::new(), |mut list, addr| {
+                if list.len() < MAX_SYNCED_STATIC_DIRECT && !list.contains(&addr) {
+                    list.push(addr);
+                }
+                list
+            });
+        let mut underlay = BTreeMap::new();
+        let mut underlay_total = 0;
+        for (&driver, addrs) in &signed.underlay {
+            if underlay_total >= MAX_SYNCED_UNDERLAY {
+                break;
+            }
+            let mut list = Vec::new();
+            for &addr in addrs {
+                if underlay_total + list.len() >= MAX_SYNCED_UNDERLAY {
+                    break;
+                }
+                if self.synced_endpoint_allowed(driver, addr) && !list.contains(&addr) {
+                    list.push(addr);
+                }
+            }
+            if !list.is_empty() {
+                underlay_total += list.len();
+                underlay.insert(driver, list);
+            }
+        }
         let peer_cfg = PeerConfig {
             ip: signed.ip,
             pubkey: peer_key,
-            static_direct: signed.static_direct.clone(),
-            underlay: signed.underlay.clone(),
+            static_direct,
+            underlay,
             note: signed.note_option(),
             tags: signed.tags.clone(),
             meta_updated_ms: signed.updated_ms,
@@ -2862,7 +3224,7 @@ impl EngineActor {
             );
             // Already known: merge any newly added static endpoints.
             for &addr in &peer.static_direct {
-                self.attach_peer_endpoint(&existing_name, DriverKind::Direct, addr, now);
+                self.attach_configured_endpoint(&existing_name, DriverKind::Direct, addr, now);
                 if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
                     if !cfg.static_direct.contains(&addr) {
                         cfg.static_direct.push(addr);
@@ -2871,7 +3233,7 @@ impl EngineActor {
             }
             for (&driver, addrs) in &peer.underlay {
                 for &addr in addrs {
-                    self.attach_peer_endpoint(&existing_name, driver, addr, now);
+                    self.attach_configured_endpoint(&existing_name, driver, addr, now);
                     if let Some(cfg) = self.config.peers.get_mut(&existing_name) {
                         let list = cfg.underlay.entry(driver).or_default();
                         if !list.contains(&addr) {
@@ -3045,6 +3407,36 @@ fn default_exit_proxy_port() -> u16 {
     DEFAULT_EXIT_PROXY_PORT
 }
 
+fn is_ipv6_lan_candidate(ip: std::net::Ipv6Addr) -> bool {
+    let first = ip.segments()[0];
+    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+}
+
+fn valid_endpoint_ip(ip: IpAddr, overlay: ipnet::Ipv4Net, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !(ip.is_loopback() && !allow_loopback)
+                && !overlay.contains(&ip)
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_unspecified() || ip.is_multicast() || (ip.is_loopback() && !allow_loopback) {
+                return false;
+            }
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !(ip.is_loopback() && !allow_loopback)
+                    && !overlay.contains(&ip);
+            }
+            true
+        }
+    }
+}
+
 fn is_private_lan(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     ip.is_private() || (a == 100 && (64..=127).contains(&b))
@@ -3152,6 +3544,418 @@ fn multipath_fragments_share_the_datagram_key() {
     assert_eq!(first, ipv4_flow_key(&ip, &packet));
     packet[5] += 1;
     assert_ne!(first, ipv4_flow_key(&ip, &packet));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_EXIT_PROXY_PORT;
+    use crate::crypto::PeerCrypto;
+    use crate::engine::channel::Channel;
+    use crate::engine::updates::ReleaseDiscovery;
+    use crate::exit_node::ExitRouteManager;
+    use crate::lazy::LazyController;
+    use crate::sync::SignedExitCap;
+    use crate::tun::{ChannelPacketDevice, PacketDevice};
+    use std::sync::Arc;
+
+    const BASE: &str = "node: local\noverlay:\n  cidr: 10.173.0.0/16\n  ip: 10.173.0.20\n";
+
+    fn test_actor_from(yaml: &str) -> (EngineActor, Identity, Identity) {
+        let config = BraidConfig::from_yaml(yaml).unwrap();
+        let identity = Identity::from_seed([1; 32]);
+        let peer_identity = Identity::from_seed([2; 32]);
+        let started = Instant::now();
+        let lazy = LazyController::new(config.lazy.clone(), BTreeSet::new(), Vec::new(), started);
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            "peer".to_owned(),
+            Peer {
+                exit_cap: None,
+                ip: Ipv4Addr::new(10, 173, 0, 10),
+                crypto: PeerCrypto::new(peer_identity.public_key()),
+                paths: BTreeMap::new(),
+                lazy_endpoints: BTreeMap::new(),
+                next_rekey_attempt: started,
+                control_session: None,
+                primary: None,
+                link_epoch: 0,
+            },
+        );
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            DriverKind::Direct,
+            Channel::new(
+                DriverKind::Direct,
+                None,
+                Some(SocketAddr::from(([127, 0, 0, 1], 7733))),
+                true,
+            ),
+        );
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let (tun_tx, _tun_rx) = mpsc::channel(8);
+        let (device, _port) = ChannelPacketDevice::new(1200, 1);
+        let device: Arc<dyn PacketDevice> = Arc::new(device);
+        let actor = EngineActor {
+            bridge: None,
+            pools: HashMap::new(),
+            mailboxes: HashMap::new(),
+            destinations: HashMap::new(),
+            nat: None,
+            #[cfg(target_os = "linux")]
+            interfaces: crate::engine::interfaces::Interfaces::new(None),
+            lan: None,
+            release_discovery: Arc::new(std::sync::Mutex::new(ReleaseDiscovery::default())),
+            local_offers: Vec::new(),
+            exit_routes: ExitRouteManager::new(None, None),
+            _device: device,
+            exit_proxies: ExitProxies::default(),
+            local_exit_cap: SignedExitCap::sign(&identity, false, DEFAULT_EXIT_PROXY_PORT, 1)
+                .unwrap(),
+            backlog: backlog::Backlog::default(),
+            tailscale_passive_until: started,
+            next_exit_check: started,
+            underlay_ips: BTreeSet::new(),
+            direct_ips: BTreeSet::new(),
+            config,
+            config_path: None,
+            identity: identity.clone(),
+            router: LinkRouter::new(0.15, 1024 * 1024, Duration::from_millis(150)),
+            peers,
+            overlay_peers: HashMap::from([(
+                Ipv4Addr::new(10, 173, 0, 10),
+                "peer".to_owned(),
+            )]),
+            public_peers: HashMap::from([(
+                peer_identity.public_key().to_bytes(),
+                "peer".to_owned(),
+            )]),
+            channels,
+            lazy,
+            pinned_by: BTreeMap::new(),
+            probe_active: BTreeSet::new(),
+            wake_acks: BTreeMap::new(),
+            input_tx,
+            tun_tx,
+            started,
+            pings: Vec::new(),
+            next_ping_seq: ADMIN_PROBE_BIT,
+            meta_records: HashMap::new(),
+            meta_signers: HashMap::new(),
+            peer_announces: HashMap::new(),
+            sync_generation: 1,
+            peer_synced_gen: HashMap::new(),
+            next_sync_check: started,
+        };
+        (actor, identity, peer_identity)
+    }
+
+    fn test_actor() -> (EngineActor, Identity, Identity) {
+        test_actor_from(&format!(
+            "{BASE}drivers:\n  direct:\n    enabled: true\n    listen: '127.0.0.1:0'\n"
+        ))
+    }
+
+    fn establish_session(
+        actor: &mut EngineActor,
+        remote_identity: &Identity,
+        now: Instant,
+    ) -> PeerCrypto {
+        let now_ms = crate::crypto::unix_time_ms();
+        let actor_identity = actor.identity.clone();
+        let init = actor
+            .peers
+            .get_mut("peer")
+            .unwrap()
+            .crypto
+            .begin_handshake(&actor_identity, now, now_ms)
+            .unwrap();
+        let frame = HandshakeInit::decode_at(&init, now_ms).unwrap();
+        let mut remote = PeerCrypto::new(actor_identity.public_key());
+        let response = remote
+            .receive_init(remote_identity, frame, now, now_ms)
+            .unwrap();
+        let response = HandshakeResp::decode(&response).unwrap();
+        assert!(actor
+            .peers
+            .get_mut("peer")
+            .unwrap()
+            .crypto
+            .receive_response(response, now));
+        remote
+    }
+
+    fn establish_remote_initiated_session(
+        actor: &mut EngineActor,
+        remote_identity: &Identity,
+        now: Instant,
+    ) -> PeerCrypto {
+        let now_ms = crate::crypto::unix_time_ms();
+        let actor_identity = actor.identity.clone();
+        let mut remote = PeerCrypto::new(actor_identity.public_key());
+        let init = remote
+            .begin_handshake(remote_identity, now, now_ms)
+            .unwrap();
+        let frame = HandshakeInit::decode_at(&init, now_ms).unwrap();
+        let response = actor
+            .peers
+            .get_mut("peer")
+            .unwrap()
+            .crypto
+            .receive_init(&actor_identity, frame, now, now_ms)
+            .unwrap();
+        let response = HandshakeResp::decode(&response).unwrap();
+        assert!(remote.receive_response(response, now));
+        remote
+    }
+
+    fn derp_destination(
+        actor: &mut EngineActor,
+        addr: SocketAddr,
+        capacity: usize,
+    ) -> mpsc::Receiver<(ts_keys::NodePublicKey, Vec<u8>)> {
+        let key: ts_keys::NodePublicKey = crate::derp::public(&actor.identity).parse().unwrap();
+        let (tx, rx) = mpsc::channel(capacity);
+        actor
+            .destinations
+            .insert(addr, (tx, key, "direct/derp@test".into()));
+        rx
+    }
+
+    #[test]
+    fn adopt_path_evicts_stale_dynamic_direct_path_when_full() {
+        let (mut actor, _identity, _peer_identity) = test_actor();
+        let now = Instant::now();
+        let stale = SocketAddr::from(([198, 51, 100, 1], 4000));
+        for i in 0..MAX_PATHS_PER_PEER {
+            let addr = SocketAddr::from(([198, 51, 100, 1], 4000 + i as u16));
+            let path = Path::new(DriverKind::Direct, addr);
+            let link = path.id();
+            actor
+                .peers
+                .get_mut("peer")
+                .unwrap()
+                .paths
+                .insert(link.clone(), path);
+            actor.router.add_link("peer", &link, false, false, now);
+            if addr == stale {
+                actor.router.mark_offline("peer", &link, now);
+            }
+        }
+        assert_eq!(actor.peers["peer"].paths.len(), MAX_PATHS_PER_PEER);
+        let incoming = Path::new(
+            DriverKind::Direct,
+            SocketAddr::from(([203, 0, 113, 9], 5000)),
+        );
+        assert!(actor.adopt_path("peer", &incoming, now));
+        let paths = &actor.peers["peer"].paths;
+        assert_eq!(paths.len(), MAX_PATHS_PER_PEER);
+        assert!(!paths.contains_key(&Path::new(DriverKind::Direct, stale).id()));
+        assert!(paths.contains_key(&incoming.id()));
+    }
+
+    #[test]
+    fn accept_data_rejects_invalid_return_exit_sources() {
+        let (mut actor, _identity, _peer_identity) = test_actor();
+        actor.config.exit_node.use_node = Some("peer".into());
+        actor.config.exit_node.mode = ExitMode::Tun;
+        actor.config.exit_node.advertise = false;
+        actor.config.exit_node.allow_lan = true;
+        let dst = actor.config.overlay.ip;
+        assert!(!actor.accept_data("peer", "127.0.0.1".parse().unwrap(), dst, 64));
+        assert!(!actor.accept_data(
+            "peer",
+            "169.254.169.254".parse().unwrap(),
+            dst,
+            64
+        ));
+        assert!(!actor.accept_data(
+            "peer",
+            "192.168.1.5".parse().unwrap(),
+            dst,
+            64
+        ));
+        assert!(!actor.accept_data("peer", "10.173.0.99".parse().unwrap(), dst, 64));
+        assert!(actor.accept_data("peer", "8.8.8.8".parse().unwrap(), dst, 64));
+    }
+
+    #[tokio::test]
+    async fn sync_req_is_rate_limited_per_peer() {
+        let (mut actor, _identity, peer_identity) = test_actor();
+        let now = Instant::now();
+        let _remote = establish_session(&mut actor, &peer_identity, now);
+        let dest = SocketAddr::from(([127, 2, 0, 1], 0));
+        let mut rx = derp_destination(&mut actor, dest, 64);
+        let path = Path::new(DriverKind::Direct, dest);
+        let payload = ControlMessage::SyncReq.encode().unwrap();
+        actor.handle_control("peer", path, &payload, now).await;
+        assert!(rx.try_recv().is_ok(), "first SyncReq should send a sync");
+        actor
+            .handle_control("peer", path, &payload, now + Duration::from_secs(1))
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate SyncReq inside the 2s window must be ignored"
+        );
+        actor
+            .handle_control("peer", path, &payload, now + Duration::from_secs(3))
+            .await;
+        assert!(rx.try_recv().is_ok(), "SyncReq after cooldown should work");
+    }
+
+    #[tokio::test]
+    async fn send_full_sync_does_not_advance_generation_when_queue_fills() {
+        let (mut actor, identity, peer_identity) = test_actor();
+        let now = Instant::now();
+        let _remote = establish_session(&mut actor, &peer_identity, now);
+        let meta = SignedMeta::sign(&identity, peer_identity.public_key(), Some("n"), &[], 1).unwrap();
+        actor
+            .meta_records
+            .insert(peer_identity.public_key().to_bytes(), meta);
+        let dest = SocketAddr::from(([127, 2, 0, 2], 0));
+        let mut rx = derp_destination(&mut actor, dest, 1);
+        let path = Path::new(DriverKind::Direct, dest);
+        actor.send_full_sync("peer", Some(path)).await;
+        assert!(rx.try_recv().is_ok(), "the first frame fit in the queue");
+        assert_ne!(
+            actor.peer_synced_gen.get("peer"),
+            Some(&actor.sync_generation),
+            "partial sync must leave the peer outdated"
+        );
+        assert!(!actor.sync_retry_ready("peer", Instant::now()));
+    }
+
+    #[test]
+    fn attach_peer_endpoint_rejects_bad_addresses_without_recording_ips() {
+        let (mut actor, _identity, _peer_identity) = test_actor();
+        let now = Instant::now();
+        for addr in [
+            "0.0.0.0:4000",
+            "239.1.2.3:4000",
+            "255.255.255.255:4000",
+            "10.173.0.5:4000",
+            "198.51.100.1:0",
+        ] {
+            assert!(
+                !actor.attach_peer_endpoint(
+                    "peer",
+                    DriverKind::Direct,
+                    addr.parse().unwrap(),
+                    now,
+                ),
+                "{addr} should be rejected"
+            );
+        }
+        assert!(actor.direct_ips.is_empty());
+        assert!(actor.underlay_ips.is_empty());
+        let valid: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+        assert!(actor.attach_peer_endpoint("peer", DriverKind::Direct, valid, now));
+        assert!(actor.direct_ips.contains(&Ipv4Addr::new(203, 0, 113, 5)));
+        assert!(actor.underlay_ips.contains(&Ipv4Addr::new(203, 0, 113, 5)));
+
+        let (mut strict, identity, peer_identity) = test_actor_from(BASE);
+        assert!(!strict.attach_peer_endpoint(
+            "peer",
+            DriverKind::Direct,
+            "127.0.0.1:4000".parse().unwrap(),
+            now,
+        ));
+        let peer_cfg = PeerConfig {
+            ip: Ipv4Addr::new(10, 173, 0, 11),
+            pubkey: peer_identity.public_key(),
+            static_direct: vec!["127.0.0.1:0".parse().unwrap()],
+            underlay: BTreeMap::new(),
+            note: None,
+            tags: Vec::new(),
+            meta_updated_ms: 0,
+        };
+        strict.register_peer_runtime("other".into(), &peer_cfg, now);
+        assert!(strict.peers["other"].paths.is_empty());
+        assert!(!strict.direct_ips.contains(&Ipv4Addr::LOCALHOST));
+        let _ = identity;
+    }
+
+    #[tokio::test]
+    async fn apply_incoming_peer_bounds_announced_endpoints() {
+        let (mut actor, identity, peer_identity) = test_actor();
+        actor.config.peers.insert(
+            "peer".into(),
+            PeerConfig {
+                ip: Ipv4Addr::new(10, 173, 0, 10),
+                pubkey: peer_identity.public_key(),
+                static_direct: Vec::new(),
+                underlay: BTreeMap::new(),
+                note: None,
+                tags: Vec::new(),
+                meta_updated_ms: 0,
+            },
+        );
+        let record = SignedPeer::sign(
+            &identity,
+            "peer".into(),
+            Ipv4Addr::new(10, 173, 0, 10),
+            peer_identity.public_key(),
+            (0..12)
+                .map(|port| SocketAddr::from(([198, 51, 100, 3], 6000 + port)))
+                .collect(),
+            BTreeMap::from([(
+                DriverKind::Tailscale,
+                (0..12)
+                    .map(|port| SocketAddr::from(([198, 51, 100, 4], 6000 + port)))
+                    .collect(),
+            )]),
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+        actor
+            .apply_incoming_peer("peer", record, Instant::now())
+            .await;
+        let peer = &actor.config.peers["peer"];
+        assert_eq!(peer.static_direct.len(), MAX_SYNCED_STATIC_DIRECT);
+        let underlay_count: usize = peer.underlay.values().map(Vec::len).sum();
+        assert_eq!(underlay_count, MAX_SYNCED_UNDERLAY);
+        let direct_count = actor.peers["peer"]
+            .paths
+            .values()
+            .filter(|path| path.driver == DriverKind::Direct)
+            .count();
+        assert!(direct_count <= MAX_SYNCED_STATIC_DIRECT);
+    }
+
+    #[tokio::test]
+    async fn ipv6_ula_and_link_local_probe_discovery_works_without_stun() {
+        let (mut actor, _identity, peer_identity) = test_actor();
+        assert!(actor.nat.is_none());
+        let now = Instant::now();
+        let mut remote = establish_remote_initiated_session(&mut actor, &peer_identity, now);
+        let payload = ProbePayload {
+            probe_seq: 1,
+            sent_time_us: 1,
+        }
+        .encode();
+        for addr in ["[fd12:3456::1]:7733", "[fe80::1]:7733"] {
+            let frame = remote.encrypt(FrameType::ProbeReq, 0, &payload).unwrap();
+            let path = Path::new(DriverKind::Direct, addr.parse().unwrap());
+            actor.inbound(path, 0, &frame, now).await;
+            let link = actor.path_id(&path);
+            assert!(
+                actor.peers["peer"].paths.contains_key(&link),
+                "{addr} should be adopted after authenticated discovery"
+            );
+        }
+        let global = Path::new(
+            DriverKind::Direct,
+            "[2001:db8::1]:7733".parse().unwrap(),
+        );
+        let frame = remote.encrypt(FrameType::ProbeReq, 0, &payload).unwrap();
+        actor.inbound(global, 0, &frame, now).await;
+        assert!(!actor
+            .peers["peer"]
+            .paths
+            .contains_key(&actor.path_id(&global)));
+    }
 }
 
 async fn read_device(

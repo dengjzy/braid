@@ -277,7 +277,7 @@ impl EngineActor {
             for peer in self.peers.keys().cloned().collect::<Vec<_>>() {
                 if let Some(p) = self.control_path_for(&peer) {
                     self.send_control_on(&peer, p, &ControlMessage::Candidate { addr, reply: true })
-                        .await
+                        .await;
                 }
             }
         }
@@ -326,7 +326,7 @@ impl EngineActor {
                         reply: false,
                     },
                 )
-                .await
+                .await;
             }
         }
         #[cfg(target_os = "linux")]

@@ -21,6 +21,8 @@ use crate::sync::{validate_meta_fields, SignedPeer};
 pub const DEFAULT_LISTEN_PORT: u16 = 7733;
 pub const DEFAULT_MTU: u16 = 1200;
 pub const DEFAULT_EXIT_PROXY_PORT: u16 = 7736;
+pub(crate) const MAX_SYNCED_STATIC_DIRECT: usize = 8;
+pub(crate) const MAX_SYNCED_UNDERLAY: usize = 8;
 
 // Serialize read/modify/rename across the settings panel and the gossip actor.
 pub(crate) fn config_edit_lock() -> MutexGuard<'static, ()> {
@@ -972,6 +974,79 @@ mod tests {
         let saved = fs::read(&path).unwrap();
         BraidConfig::apply_node_meta(&path, "laptop", None, &[], 41).unwrap();
         assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn synced_peer_endpoint_lists_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        fs::write(&path, OVERLAY).unwrap();
+        let signer = Identity::generate();
+        let peer_key = Identity::generate().public_key();
+        let mut static_direct: Vec<SocketAddr> = (0..12)
+            .map(|port| SocketAddr::from(([198, 51, 100, 1], 4000 + port)))
+            .collect();
+        static_direct.insert(0, "127.0.0.1:0".parse().unwrap());
+        let underlay = BTreeMap::from([
+            (
+                DriverKind::Tailscale,
+                (0..6)
+                    .map(|port| SocketAddr::from(([100, 64, 0, 1], 4000 + port)))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                DriverKind::Netbird,
+                (0..6)
+                    .map(|port| SocketAddr::from(([100, 64, 0, 2], 4000 + port)))
+                    .collect::<Vec<_>>(),
+            ),
+        ]);
+        let record = SignedPeer::sign(
+            &signer,
+            "nas".into(),
+            "10.173.0.10".parse().unwrap(),
+            peer_key,
+            static_direct,
+            underlay,
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert!(BraidConfig::upsert_synced_peer(&path, &record).unwrap());
+        let fresh = BraidConfig::load(&path).unwrap();
+        let peer = &fresh.peers["nas"];
+        assert_eq!(peer.static_direct.len(), MAX_SYNCED_STATIC_DIRECT);
+        assert!(!peer.static_direct.contains(&"127.0.0.1:0".parse().unwrap()));
+        let underlay_count: usize = peer.underlay.values().map(Vec::len).sum();
+        assert_eq!(underlay_count, MAX_SYNCED_UNDERLAY);
+
+        // A second record for the same peer cannot grow past the caps either.
+        let more = SignedPeer::sign(
+            &signer,
+            "nas".into(),
+            "10.173.0.10".parse().unwrap(),
+            peer_key,
+            (0..12)
+                .map(|port| SocketAddr::from(([198, 51, 100, 2], 5000 + port)))
+                .collect(),
+            BTreeMap::from([(
+                DriverKind::Tailscale,
+                (0..12)
+                    .map(|port| SocketAddr::from(([100, 64, 0, 2], 5000 + port)))
+                    .collect(),
+            )]),
+            None,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert!(!BraidConfig::upsert_synced_peer(&path, &more).unwrap());
+        let fresh = BraidConfig::load(&path).unwrap();
+        let peer = &fresh.peers["nas"];
+        assert_eq!(peer.static_direct.len(), MAX_SYNCED_STATIC_DIRECT);
+        let underlay_count: usize = peer.underlay.values().map(Vec::len).sum();
+        assert_eq!(underlay_count, MAX_SYNCED_UNDERLAY);
     }
 
     #[test]
@@ -2088,6 +2163,41 @@ impl BraidConfig {
 
     /// Persist a peer received via encrypted mesh sync (adding it if new, or merging endpoints/meta).
     pub fn upsert_synced_peer(path: &Path, record: &SignedPeer) -> Result<bool, EditError> {
+        // Defense in depth: a compromised peer may sign a record with many
+        // endpoints. Never let it grow the YAML or install bogus bypasses.
+        fn allowed(addr: &SocketAddr, overlay: Ipv4Net) -> bool {
+            if addr.port() == 0 {
+                return false;
+            }
+            let v4 = match addr.ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                    Some(ip) => ip,
+                    None => return !ip.is_unspecified() && !ip.is_multicast(),
+                },
+            };
+            !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !overlay.contains(&v4)
+        }
+        fn trim_underlay(
+            underlay: &mut BTreeMap<DriverKind, Vec<SocketAddr>>,
+            max: usize,
+        ) -> bool {
+            let mut changed = false;
+            let mut remaining = max;
+            for addresses in underlay.values_mut() {
+                if addresses.len() > remaining {
+                    addresses.truncate(remaining);
+                    changed = true;
+                }
+                remaining = remaining.saturating_sub(addresses.len());
+            }
+            let before = underlay.len();
+            underlay.retain(|_, addresses| !addresses.is_empty());
+            changed || underlay.len() != before
+        }
         let _guard = config_edit_lock();
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let current = BraidConfig::from_yaml(&text)
@@ -2119,15 +2229,24 @@ impl BraidConfig {
                 .and_then(serde_yaml::Value::as_mapping_mut)
                 .ok_or_else(|| EditError::not_found(format!("unknown peer {existing_name}")))?;
             let mut changed = false;
-            if !record.static_direct.is_empty() {
+            {
                 let mut merged = existing_cfg.static_direct.clone();
+                let mut static_changed = false;
+                if merged.len() > MAX_SYNCED_STATIC_DIRECT {
+                    merged.truncate(MAX_SYNCED_STATIC_DIRECT);
+                    static_changed = true;
+                }
                 for addr in &record.static_direct {
-                    if !merged.contains(addr) {
+                    if merged.len() >= MAX_SYNCED_STATIC_DIRECT {
+                        break;
+                    }
+                    if allowed(addr, current.overlay.cidr) && !merged.contains(addr) {
                         merged.push(*addr);
-                        changed = true;
+                        static_changed = true;
                     }
                 }
-                if changed {
+                if static_changed {
+                    changed = true;
                     let seq = merged
                         .iter()
                         .map(|addr| serde_yaml::Value::from(addr.to_string()))
@@ -2135,12 +2254,18 @@ impl BraidConfig {
                     entry.insert("static_direct".into(), serde_yaml::Value::Sequence(seq));
                 }
             }
-            if !record.underlay.is_empty() {
+            {
                 let mut merged = existing_cfg.underlay.clone();
-                let mut underlay_changed = false;
+                let mut underlay_changed = trim_underlay(&mut merged, MAX_SYNCED_UNDERLAY);
                 for (&driver, addrs) in &record.underlay {
-                    let list = merged.entry(driver).or_default();
                     for addr in addrs {
+                        if merged.values().map(Vec::len).sum::<usize>() >= MAX_SYNCED_UNDERLAY {
+                            break;
+                        }
+                        if !allowed(addr, current.overlay.cidr) {
+                            continue;
+                        }
+                        let list = merged.entry(driver).or_default();
                         if !list.contains(addr) {
                             list.push(*addr);
                             underlay_changed = true;
@@ -2186,26 +2311,49 @@ impl BraidConfig {
                 serde_yaml::Value::from(format_public_key(&peer_key)),
             );
             if !record.static_direct.is_empty() {
-                entry.insert(
-                    "static_direct".into(),
-                    serde_yaml::Value::Sequence(
-                        record
-                            .static_direct
-                            .iter()
-                            .map(|a| serde_yaml::Value::from(a.to_string()))
-                            .collect(),
-                    ),
-                );
+                let mut addresses = Vec::new();
+                for addr in &record.static_direct {
+                    if addresses.len() >= MAX_SYNCED_STATIC_DIRECT {
+                        break;
+                    }
+                    if allowed(addr, current.overlay.cidr) && !addresses.contains(addr) {
+                        addresses.push(*addr);
+                    }
+                }
+                if !addresses.is_empty() {
+                    entry.insert(
+                        "static_direct".into(),
+                        serde_yaml::Value::Sequence(
+                            addresses
+                                .iter()
+                                .map(|a| serde_yaml::Value::from(a.to_string()))
+                                .collect(),
+                        ),
+                    );
+                }
             }
             if !record.underlay.is_empty() {
                 let mut map = serde_yaml::Mapping::new();
+                let mut total = 0;
                 for (driver, addrs) in &record.underlay {
-                    if !addrs.is_empty() {
+                    if total >= MAX_SYNCED_UNDERLAY {
+                        break;
+                    }
+                    let mut list = Vec::new();
+                    for addr in addrs {
+                        if total + list.len() >= MAX_SYNCED_UNDERLAY {
+                            break;
+                        }
+                        if allowed(addr, current.overlay.cidr) && !list.contains(addr) {
+                            list.push(*addr);
+                        }
+                    }
+                    if !list.is_empty() {
+                        total += list.len();
                         map.insert(
                             serde_yaml::Value::from(driver.to_string()),
                             serde_yaml::Value::Sequence(
-                                addrs
-                                    .iter()
+                                list.iter()
                                     .map(|a| serde_yaml::Value::from(a.to_string()))
                                     .collect(),
                             ),
