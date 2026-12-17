@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[path = "common/http.rs"]
 mod http;
 use http::Response;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Panel {
     ui: WebUi,
@@ -132,6 +133,59 @@ async fn post(panel: &Panel, path: &str, body: Value) -> Response {
 
 async fn put(panel: &Panel, path: &str, body: Value) -> Response {
     request(panel, "PUT", path, Some(&body)).await
+}
+
+struct RawResponse {
+    status: u16,
+    body: String,
+}
+
+impl RawResponse {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|error| panic!("response is not JSON ({error}): {}", self.body))
+    }
+}
+
+async fn raw_request(
+    panel: &Panel,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> RawResponse {
+    let mut stream = tokio::net::TcpStream::connect(panel.ui.addr())
+        .await
+        .unwrap();
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    ));
+    stream.write_all(head.as_bytes()).await.unwrap();
+    if body.is_some() {
+        stream.write_all(payload.as_bytes()).await.unwrap();
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .expect("complete HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("status line");
+    RawResponse {
+        status,
+        body: body.to_string(),
+    }
 }
 
 #[tokio::test]
@@ -913,4 +967,170 @@ async fn mobile_cards_round_trip_and_reject_invalid_writes() {
     let name = BraidConfig::load(&phone).unwrap().node;
     assert_eq!(config.drivers.direct.derp.unwrap().peer, name);
     assert!(config.peers.contains_key(&name));
+}
+
+#[tokio::test]
+async fn cross_origin_mutating_api_requests_are_rejected() {
+    let panel = start_panel().await;
+    let host = format!("127.0.0.1:{}", panel.ui.addr().port());
+    let cases = [
+        ("/api/join", json!({"ticket": "braid1:not-a-ticket"})),
+        ("/api/exit-node", json!({"advertise": false})),
+        (
+            "/api/credential",
+            json!({"driver": "tailscale", "value": "attacker-key", "activate": true}),
+        ),
+    ];
+    for (path, body) in &cases {
+        let origin = raw_request(
+            &panel,
+            "POST",
+            path,
+            &[
+                ("Host", &host),
+                ("Origin", "https://evil.example"),
+                ("Content-Type", "application/json"),
+            ],
+            Some(body),
+        )
+        .await;
+        assert!(
+            matches!(origin.status, 400 | 403),
+            "{path} with cross-origin Origin: {}",
+            origin.body
+        );
+
+        let form = raw_request(
+            &panel,
+            "POST",
+            path,
+            &[("Host", &host), ("Content-Type", "text/plain")],
+            Some(body),
+        )
+        .await;
+        assert!(
+            matches!(form.status, 400 | 403),
+            "{path} with text/plain body: {}",
+            form.body
+        );
+
+        let fetch = raw_request(
+            &panel,
+            "POST",
+            path,
+            &[
+                ("Host", &host),
+                ("Content-Type", "application/json"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            Some(body),
+        )
+        .await;
+        assert!(
+            matches!(fetch.status, 400 | 403),
+            "{path} with cross-site fetch metadata: {}",
+            fetch.body
+        );
+    }
+    let cross_origin_read = raw_request(
+        &panel,
+        "GET",
+        "/api/config",
+        &[("Host", &host), ("Origin", "https://evil.example")],
+        None,
+    )
+    .await;
+    assert!(
+        matches!(cross_origin_read.status, 400 | 403),
+        "{}",
+        cross_origin_read.body
+    );
+    let cross_site_read = raw_request(
+        &panel,
+        "GET",
+        "/api/config",
+        &[("Host", &host), ("Sec-Fetch-Site", "cross-site")],
+        None,
+    )
+    .await;
+    assert!(
+        matches!(cross_site_read.status, 400 | 403),
+        "{}",
+        cross_site_read.body
+    );
+    // None of the rejected requests may have changed the config or written a secret.
+    let config = panel.config();
+    assert!(!config.peers.contains_key("attacker"));
+    assert!(!panel.base().join("secrets/tailscale.key").exists());
+    assert!(!config.drivers.tailscale.process.enabled);
+}
+
+#[tokio::test]
+async fn dns_rebinding_host_headers_are_rejected_even_for_reads() {
+    let panel = start_panel().await;
+    for path in ["/api/config", "/api/invite"] {
+        let response = raw_request(
+            &panel,
+            "GET",
+            path,
+            &[("Host", "attacker.example:7735")],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(response.status, 400 | 403),
+            "{path}: {}",
+            response.body
+        );
+        assert!(!response.body.contains("ticket"));
+    }
+}
+
+#[tokio::test]
+async fn valid_loopback_requests_with_host_port_and_json_content_type_succeed() {
+    let panel = start_panel().await;
+    let host = format!("127.0.0.1:{}", panel.ui.addr().port());
+    let origin = format!("http://{host}");
+    let config = raw_request(
+        &panel,
+        "GET",
+        "/api/config",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(config.status, 200, "{}", config.body);
+    assert_eq!(config.json()["node"], "laptop");
+
+    let updated = raw_request(
+        &panel,
+        "POST",
+        "/api/overlay",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Content-Type", "application/json; charset=utf-8"),
+        ],
+        Some(&json!({"split_dns": true})),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{}", updated.body);
+    assert!(panel.config().overlay.split_dns);
+
+    // Bodyless writes used by the UI must not be blocked by the JSON content type rule.
+    let restart = raw_request(&panel, "POST", "/api/restart", &[("Host", &host)], None).await;
+    assert_eq!(restart.status, 409, "{}", restart.body);
+    let delete = raw_request(
+        &panel,
+        "DELETE",
+        "/api/peers/missing",
+        &[("Host", &host)],
+        None,
+    )
+    .await;
+    assert_eq!(delete.status, 404, "{}", delete.body);
 }

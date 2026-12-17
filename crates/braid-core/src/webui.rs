@@ -38,6 +38,8 @@ fn embedded_panel_matches_build_input() {
     assert_eq!(panel_html(), include_bytes!("webui_page.html").as_slice());
 }
 const MAX_REQUEST_BYTES: usize = 65_536;
+const MAX_CONNECTIONS: usize = 64;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_EVENTS: usize = 500;
 const DEFAULT_EVENT_LIMIT: usize = 50;
 const MAX_PING_ROUNDS: usize = 20;
@@ -62,8 +64,13 @@ impl WebUi {
             .await
             .with_context(|| format!("bind web panel {addr}"))?;
         let addr = listener.local_addr()?;
+        let token = std::env::var("BRAID_WEBUI_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(String::into_bytes);
         let panel = Panel {
             pairing: tokio::sync::Mutex::new(None),
+            token,
             startup: restart_fingerprint(&serde_json::to_value(SettingsView::build(
                 config,
                 base,
@@ -357,6 +364,8 @@ fn format_public_key(bytes: &[u8; 32]) -> String {
 
 struct Panel {
     pairing: tokio::sync::Mutex<Option<crate::pairing::Session>>,
+    /// Optional shared secret read from `BRAID_WEBUI_TOKEN` at startup.
+    token: Option<Vec<u8>>,
     /// Restart-sensitive portion of the configuration as it looked at startup.
     startup: Value,
     /// The running engine keeps these settings until restart.
@@ -430,6 +439,15 @@ impl ApiError {
         Self {
             status: 404,
             reason: "Not Found",
+            message: message.into(),
+            allow: None,
+        }
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: 401,
+            reason: "Unauthorized",
             message: message.into(),
             allow: None,
         }
@@ -510,14 +528,25 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 
 async fn serve(listener: TcpListener, engine: EngineHandle, panel: Panel) {
     let panel = std::sync::Arc::new(panel);
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "web panel accept failed; retrying");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            tracing::debug!(%peer, "web panel connection limit reached; dropping connection");
+            drop(stream);
             continue;
         };
         let engine = engine.clone();
         let panel = panel.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(error) = respond(stream, engine, &panel).await {
                 tracing::debug!(%error, "web panel request failed");
             }
@@ -526,11 +555,21 @@ async fn serve(listener: TcpListener, engine: EngineHandle, panel: Panel) {
 }
 
 async fn respond(mut stream: TcpStream, engine: EngineHandle, panel: &Panel) -> Result<()> {
-    let request = match read_request(&mut stream).await {
-        Ok(request) => request,
-        Err(message) => {
-            let response = ApiError::bad(message).response();
+    let request = match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        read_request(&mut stream, panel.token.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(request)) => request,
+        Ok(Err(error)) => {
+            let response = error.response();
             return finish(&mut stream, response).await;
+        }
+        Err(_) => {
+            let response = ApiError::bad("request timed out").response();
+            let _ = finish(&mut stream, response).await;
+            return Ok(());
         }
     };
     let (path, query) = request
@@ -542,8 +581,13 @@ async fn respond(mut stream: TcpStream, engine: EngineHandle, panel: &Panel) -> 
 }
 
 async fn finish(stream: &mut TcpStream, response: Vec<u8>) -> Result<()> {
-    stream.write_all(&response).await?;
-    stream.flush().await?;
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        stream.write_all(&response).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("response write timed out"))??;
     Ok(())
 }
 
@@ -844,13 +888,18 @@ async fn pair(panel: &Panel, engine: &EngineHandle, body: &[u8]) -> ApiResult<Va
     }
     let pending = progress.pending.filter(|p| Some(&p.id)==cmd.request.as_ref())
         .ok_or_else(|| ApiError::bad("请求已变化，请重新核对"))?;
-    let decision = session.decision.take().ok_or_else(|| ApiError::conflict("邀请已使用"))?;
     let approve = cmd.action == "approve";
+    // Deliver the decision first: a dead session or failed send must not leave the
+    // mobile peer committed locally while the phone never receives approval.
+    if !session.decision.as_ref().is_some_and(|decision| !decision.is_closed()) {
+        return Err(ApiError::bad("配对会话已结束，请检查设备列表"));
+    }
+    let decision = session.decision.take().ok_or_else(|| ApiError::conflict("邀请已使用"))?;
+    decision.send(approve).map_err(|_| ApiError::bad("配对会话已结束，请检查设备列表"))?;
     if approve {
         engine.accept_mobile(panel.config_path.clone(), pending.card,pending.remote).await.map_err(|e|ApiError::bad(e.to_string()))?;
         panel.record_hot_peer(&pending.name);
     }
-    decision.send(approve).map_err(|_| ApiError::bad("配对会话已结束，请检查设备列表"))?;
     Ok(json!({"state": if approve {"sending"} else {"denied"}}))
 }
 
@@ -1223,20 +1272,25 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, String> {
+async fn read_request(
+    stream: &mut TcpStream,
+    token: Option<&[u8]>,
+) -> std::result::Result<Request, ApiError> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ApiError::bad(error.to_string()))?;
         if read == 0 {
-            return Err("connection closed before the request completed".into());
+            return Err(ApiError::bad(
+                "connection closed before the request completed",
+            ));
         }
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > MAX_REQUEST_BYTES {
-            return Err("request too large".into());
+            return Err(ApiError::bad("request too large"));
         }
         if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             break position + 4;
@@ -1244,59 +1298,88 @@ async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, St
     };
     let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
     let mut lines = head.lines();
-    let request_line = lines.next().ok_or_else(|| "empty request".to_string())?;
+    let request_line = lines.next().ok_or_else(|| ApiError::bad("empty request"))?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let target = parts.next().unwrap_or("/").to_string();
-    if (method == "POST" && target.starts_with("/api/updates/"))
-        || matches!(target.split('?').next(), Some("/api/card" | "/api/pair"))
-    {
-        // A web page on another origin must not change the signing keys or install software.
-        let header = |name: &str| {
-            lines
-                .clone()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.trim())
-        };
-        if (target.starts_with("/api/card") || target.starts_with("/api/pair"))
-            && method == "POST"
-            && !header("Content-Type").is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
-            })
-        {
-            return Err("device cards require JSON".into());
-        }
-        let host = header("Host").ok_or("missing Host on update request")?;
-        if !loopback_authority(host)
-            || header("Origin").is_some_and(|origin| {
-                let authority = origin
-                    .strip_prefix("http://")
-                    .or_else(|| origin.strip_prefix("https://"));
-                !authority.is_some_and(|authority| authority.eq_ignore_ascii_case(host))
-            })
-        {
-            return Err("update requests must originate on the local panel".into());
+    let headers: Vec<(&str, &str)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim(), value.trim()))
+        .collect();
+    let path = target.split('?').next().unwrap_or(target.as_str());
+    let is_api = path == "/api" || path.starts_with("/api/");
+
+    if is_api {
+        if let Some(expected) = token {
+            if !request_has_token(&headers, expected) {
+                return Err(ApiError::unauthorized("missing or invalid Web UI token"));
+            }
         }
     }
-    let length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+
+    // Every route, including reads, must be addressed to loopback so a DNS
+    // rebinding attack cannot reach the panel through an attacker hostname.
+    let host = header_value(&headers, "Host")
+        .ok_or_else(|| ApiError::bad("missing Host header"))?;
+    if !loopback_authority(host) {
+        return Err(ApiError::bad(
+            "web panel only accepts loopback Host headers",
+        ));
+    }
+
+    let length = header_value(&headers, "Content-Length")
+        .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     if length > MAX_REQUEST_BYTES {
-        return Err("request body too large".into());
+        return Err(ApiError::bad("request body too large"));
     }
+
+    if is_api {
+        if header_value(&headers, "Origin").is_some_and(|origin| {
+            !origin_authority(origin)
+                .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+        }) {
+            return Err(ApiError::bad("cross-origin API request refused"));
+        }
+        if header_value(&headers, "Sec-Fetch-Site")
+            .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+        {
+            return Err(ApiError::bad("cross-site API request refused"));
+        }
+        let mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+        let always_json = method == "POST"
+            && (matches!(
+                path,
+                "/api/card"
+                    | "/api/pair"
+                    | "/api/join"
+                    | "/api/exit-node"
+                    | "/api/credential"
+                    | "/api/driver"
+                    | "/api/overlay"
+                    | "/api/routing"
+            ) || path.starts_with("/api/updates/"));
+        if mutating && (length > 0 || always_json) {
+            let is_json = header_value(&headers, "Content-Type")
+                .is_some_and(is_json_content_type);
+            if !is_json {
+                return Err(ApiError::bad(
+                    "mutating API requests require Content-Type: application/json",
+                ));
+            }
+        }
+    }
+
     let mut body = buffer[head_end..].to_vec();
     while body.len() < length {
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ApiError::bad(error.to_string()))?;
         if read == 0 {
-            return Err("connection closed before the body completed".into());
+            return Err(ApiError::bad(
+                "connection closed before the body completed",
+            ));
         }
         body.extend_from_slice(&chunk[..read]);
     }
@@ -1306,6 +1389,53 @@ async fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, St
         target,
         body,
     })
+}
+
+fn header_value<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| *value)
+}
+
+fn origin_authority(origin: &str) -> Option<&str> {
+    let (scheme, authority) = origin.split_once("://")?;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .then_some(authority)
+}
+
+fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn request_has_token(headers: &[(&str, &str)], expected: &[u8]) -> bool {
+    if let Some(authorization) = header_value(headers, "Authorization") {
+        let authorization = authorization.trim();
+        if let Some((scheme, candidate)) = authorization.split_once(|c: char| c.is_whitespace())
+        {
+            if scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(candidate.trim().as_bytes(), expected)
+            {
+                return true;
+            }
+        }
+    }
+    header_value(headers, "X-Braid-Token")
+        .is_some_and(|candidate| constant_time_eq(candidate.trim().as_bytes(), expected))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 // The panel's browser-visible port can differ when reached through a local SSH forward.
