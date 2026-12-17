@@ -5,16 +5,54 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 // An internal-only sentinel. Never advertise it in membership records.
 pub(super) const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+const BRIDGE_HEADER_TIMEOUT: Duration = Duration::from_secs(90);
+const BRIDGE_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn read_bridge_frame<R>(
+    reader: &mut R,
+    header_timeout: Duration,
+    body_timeout: Duration,
+) -> Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let n = timeout(header_timeout, reader.read_u16()).await??;
+    ensure!(n > 0 && n <= 8192, "relay frame length");
+    let mut b = vec![0; n as usize];
+    timeout(body_timeout, reader.read_exact(&mut b)).await??;
+    Ok(b)
+}
+
+async fn write_bridge_frame<W>(
+    writer: &mut W,
+    b: &[u8],
+    write_timeout: Duration,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    timeout(write_timeout, async {
+        writer.write_u16(b.len() as u16).await?;
+        writer.write_all(b).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
 pub(super) struct Bridge {
     pub tx: mpsc::Sender<Vec<u8>>,
     task: JoinHandle<()>,
-    refresh: Option<tokio::sync::watch::Sender<()>>,
+    refresh: tokio::sync::watch::Sender<u64>,
 }
 impl Bridge {
     pub(super) fn refresh(&self) {
-        if let Some(tx) = &self.refresh {
-            tx.send_replace(());
-        }
+        self.refresh.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
     }
 }
 impl Drop for Bridge {
@@ -40,6 +78,7 @@ impl EngineActor {
             Instant::now(),
         );
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let (refresh, mut refresh_rx) = tokio::sync::watch::channel(0u64);
         let input = self.input_tx.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -50,10 +89,12 @@ impl EngineActor {
                     let (mut r, mut w) = s.split();
                     let read = async {
                         loop {
-                            let n = timeout(Duration::from_secs(90), r.read_u16()).await??;
-                            ensure!(n > 0 && n <= 8192, "relay frame length");
-                            let mut b = vec![0; n as usize];
-                            r.read_exact(&mut b).await?;
+                            let b = read_bridge_frame(
+                                &mut r,
+                                BRIDGE_HEADER_TIMEOUT,
+                                BRIDGE_BODY_TIMEOUT,
+                            )
+                            .await?;
                             input
                                 .send(Input::Relay(b))
                                 .await
@@ -67,20 +108,39 @@ impl EngineActor {
                             if b.len() > 8192 {
                                 continue;
                             }
-                            w.write_u16(b.len() as u16).await?;
-                            w.write_all(&b).await?;
+                            write_bridge_frame(&mut w, &b, BRIDGE_WRITE_TIMEOUT).await?;
                         }
-                        Ok::<(), std::io::Error>(())
+                        Ok::<(), anyhow::Error>(())
                     };
-                    tokio::select! {_=read=>{},_=write=>{}}
+                    let refreshed = tokio::select! {
+                        _ = read => false,
+                        _ = write => false,
+                        changed = refresh_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            true
+                        }
+                    };
+                    if refreshed {
+                        // The network changed; reconnect immediately instead of waiting.
+                        continue;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    changed = refresh_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         });
         self.bridge = Some(Bridge {
             tx,
             task,
-            refresh: None,
+            refresh,
         });
         Ok(())
     }
@@ -246,46 +306,144 @@ impl Drop for Pool {
         self.task.abort()
     }
 }
-impl Pool {
-    fn open(link: crate::derp::Link, input: mpsc::Sender<Input>) -> Self {
-        let (tx, mut rx) = mpsc::channel(256);
-        let (members, table) = tokio::sync::watch::channel(Vec::new());
-        let (refresh, mut signal) = tokio::sync::watch::channel(());
-        let task = tokio::spawn(async move {
-            let dial = || tokio::time::timeout(Duration::from_secs(15), link.connect());
-            let mut ready = None;
-            loop {
-                let client = match ready.take() {
-                    Some(c) => c,
-                    None => match dial().await {
-                        Ok(Ok(c)) => c,
-                        _ => {
-                            tokio::select! {_=signal.changed()=>{},_=tokio::time::sleep(Duration::from_secs(3))=>{}}
-                            continue;
-                        }
-                    },
-                };
-                // Frames queued during an outage belong to expired probes or old routes.
-                while rx.try_recv().is_ok() {}
-                let session = link.session(client, &mut rx, &table, &input);
-                tokio::pin!(session);
-                loop {
+
+/// Owns a spawned DERP session task and aborts it when dropped so the pool
+/// supervisor can never leak an inner session task on panic, reconnect, or drop.
+struct SessionGuard {
+    handle: JoinHandle<Result<()>>,
+}
+impl SessionGuard {
+    fn spawn<F>(session: F) -> Self
+    where
+        F: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        Self {
+            handle: tokio::spawn(session),
+        }
+    }
+
+    fn abort(&self) {
+        self.handle.abort();
+    }
+
+    async fn wait(
+        &mut self,
+    ) -> std::result::Result<Result<()>, tokio::task::JoinError> {
+        (&mut self.handle).await
+    }
+}
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Runs each DERP session in its own spawned task so a panic in `ts_derp`
+/// cannot kill the pool supervisor permanently. On refresh, a replacement
+/// connection is dialed while the old session keeps forwarding; if that dial
+/// fails, the stale session is aborted so the next iteration redials cleanly.
+async fn supervise_sessions<C, D, DFut, S, SFut>(
+    mut dial: D,
+    mut session: S,
+    mut signal: tokio::sync::watch::Receiver<()>,
+    retry_backoff: Duration,
+    dial_backoff: Duration,
+) -> ()
+where
+    C: Send + 'static,
+    D: FnMut() -> DFut,
+    DFut: std::future::Future<Output = Result<C>>,
+    S: FnMut(C) -> SFut,
+    SFut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let mut ready = None;
+    loop {
+        let client = match ready.take() {
+            Some(client) => client,
+            None => match dial().await {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(%error, "DERP dial failed");
                     tokio::select! {
-                        result=&mut session=>{
-                            if let Err(error)=result{tracing::warn!(%error,"DERP session ended");}
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            break;
+                        _ = signal.changed() => {}
+                        _ = tokio::time::sleep(dial_backoff) => {}
+                    }
+                    continue;
+                }
+            },
+        };
+        let mut guard = SessionGuard::spawn(session(client));
+        loop {
+            tokio::select! {
+                result = guard.wait() => {
+                    match result {
+                        Ok(Ok(())) => tracing::warn!("DERP session ended"),
+                        Ok(Err(error)) => tracing::warn!(%error, "DERP session ended"),
+                        Err(error) if error.is_panic() => {
+                            tracing::warn!(?error, "DERP session panicked; reconnecting");
                         }
-                        _=signal.changed()=>{
-                            // Keep forwarding while the replacement handshake is in flight.
-                            tokio::select!{
-                                _=&mut session=>break,
-                                result=dial()=>if let Ok(Ok(next))=result{ready=Some(next);break}
-                            }
+                        Err(error) => tracing::warn!(%error, "DERP session task failed"),
+                    }
+                    tokio::time::sleep(retry_backoff).await;
+                    break;
+                }
+                _ = signal.changed() => {
+                    // Keep forwarding while the replacement handshake is in flight.
+                    match dial().await {
+                        Ok(next) => ready = Some(next),
+                        Err(error) => {
+                            tracing::warn!(%error, "DERP replacement dial failed; reconnecting");
                         }
                     }
+                    guard.abort();
+                    break;
                 }
             }
+        }
+    }
+}
+
+impl Pool {
+    fn open(link: crate::derp::Link, input: mpsc::Sender<Input>) -> Self {
+        let (tx, rx) = mpsc::channel(256);
+        let (members, table) = tokio::sync::watch::channel(Vec::new());
+        let (refresh, signal) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(async move {
+            let rx = Arc::new(tokio::sync::Mutex::new(rx));
+            let dial = || {
+                let link = link.clone();
+                async move {
+                    match tokio::time::timeout(Duration::from_secs(15), link.connect()).await {
+                        Ok(Ok(client)) => Ok(client),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(anyhow::anyhow!("DERP connect timed out")),
+                    }
+                }
+            };
+            let session_link = link.clone();
+            let session_rx = rx.clone();
+            let session_table = table.clone();
+            let session_input = input.clone();
+            let session = move |client: ts_derp::DefaultClient| {
+                let link = session_link.clone();
+                let rx = session_rx.clone();
+                let table = session_table.clone();
+                let input = session_input.clone();
+                async move {
+                    let mut rx = rx.lock().await;
+                    // Frames queued during an outage belong to expired probes or old routes.
+                    while rx.try_recv().is_ok() {}
+                    link.session(client, &mut rx, &table, &input).await
+                }
+            };
+            supervise_sessions(
+                dial,
+                session,
+                signal,
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+            )
+            .await;
         });
         Self {
             tx,
@@ -564,5 +722,188 @@ mod tests {
             assert!(*addr != base && *addr != skip);
             assert!(!addresses[..index].contains(addr));
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_refresh_reconnects_running_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if stream.write_all(&[0u8; 32]).await.is_err() {
+                        return;
+                    }
+                    let mut hello = [0u8; 57];
+                    if stream.read_exact(&mut hello).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&[1]).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 16];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut actor = test_actor();
+        let route = Route {
+            peer: "peer".to_owned(),
+            grant: crate::relay::Grant::issue(relay_addr, &[0u8; 32], 0),
+            side: 0,
+        };
+        actor.start_bridge(route).unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            while accepts.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bridge did not establish its initial connection");
+
+        actor.bridge.as_ref().unwrap().refresh();
+
+        timeout(Duration::from_secs(2), async {
+            while accepts.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Bridge::refresh() did not reconnect the running bridge session");
+
+        server.abort();
+        actor.bridge.take();
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_read_times_out_on_stalled_mid_frame_body() {
+        use tokio::io::AsyncWriteExt;
+
+        assert_eq!(BRIDGE_BODY_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(BRIDGE_WRITE_TIMEOUT, Duration::from_secs(10));
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_u16(16).await.unwrap();
+        writer.write_all(&[1, 2, 3]).await.unwrap();
+        let started = Instant::now();
+        let result = read_bridge_frame(
+            &mut reader,
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(result.is_err(), "stalled frame body should time out");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "body timed out too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled frame body hung: {elapsed:?}"
+        );
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn derp_pool_supervisor_recovers_from_panicked_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_signal_tx, signal) = tokio::sync::watch::channel(());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        let starts_session = starts.clone();
+        let notify = second_started.clone();
+        let supervisor = tokio::spawn(supervise_sessions(
+            || async { Ok::<u8, anyhow::Error>(7) },
+            move |_client: u8| {
+                let attempt = starts_session.fetch_add(1, Ordering::SeqCst) + 1;
+                let notify = notify.clone();
+                async move {
+                    if attempt == 1 {
+                        panic!("injected DERP session panic");
+                    }
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            },
+            signal,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        ));
+
+        timeout(Duration::from_secs(2), second_started.notified())
+            .await
+            .expect("supervisor did not restart after a panicked DERP session");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        supervisor.abort();
+        let _ = supervisor.await;
+    }
+
+    #[tokio::test]
+    async fn derp_pool_supervisor_drop_aborts_inner_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (_signal_tx, signal) = tokio::sync::watch::channel(());
+        let session_started = Arc::new(tokio::sync::Notify::new());
+        let session_dropped = Arc::new(AtomicBool::new(false));
+        let notify = session_started.clone();
+        let dropped = session_dropped.clone();
+        let supervisor = tokio::spawn(supervise_sessions(
+            || async { Ok::<u8, anyhow::Error>(7) },
+            move |_client: u8| {
+                let notify = notify.clone();
+                let dropped = dropped.clone();
+                async move {
+                    let _flag = DropFlag(dropped);
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            },
+            signal,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        ));
+
+        timeout(Duration::from_secs(2), session_started.notified())
+            .await
+            .expect("supervisor did not start its session");
+        // Dropping Pool aborts its supervisor task, which must also abort the
+        // inner spawned session task instead of leaking it.
+        supervisor.abort();
+        let _ = supervisor.await;
+        timeout(Duration::from_secs(2), async {
+            while !session_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("inner DERP session task was not aborted when supervisor dropped");
     }
 }

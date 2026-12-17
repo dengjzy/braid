@@ -38,6 +38,7 @@ fn mailbox(id: &Identity) -> NodeKeyPair {
 pub fn public(id: &Identity) -> String {
     mailbox(id).public.to_string()
 }
+#[derive(Clone)]
 pub struct Link {
     local: NodeKeyPair,
     pub(crate) remote: NodePublicKey,
@@ -103,8 +104,17 @@ impl Link {
 
         tracing::info!("Rust DERP handshake completed");
         let read = async {
-            while !incoming.is_closed() {
-                let (from, b) = timeout(Duration::from_secs(90), client.recv_one()).await??;
+            loop {
+                // `recv_one()` already consumes DERP control frames (KeepAlive, Ping, PeerGone)
+                // in-band, so a quiet session with no peer data frames is healthy. Do not impose
+                // an application-data read timeout here; rely on the server keepalive/transport
+                // errors to detect a dead connection, while still stopping immediately when the
+                // engine closes its input channel.
+                let (from, b) = tokio::select! {
+                    biased;
+                    _ = incoming.closed() => return Ok(()),
+                    result = client.recv_one() => result?,
+                };
                 let source = members
                     .borrow()
                     .iter()
@@ -118,6 +128,7 @@ impl Link {
                         .context("engine stopped")?;
                 }
             }
+            #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
         };
         let write = async {
