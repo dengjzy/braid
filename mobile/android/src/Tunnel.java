@@ -75,10 +75,12 @@ public final class Tunnel extends VpnService {
         b.append(n.toString());
         NetworkCapabilities caps=cm.getNetworkCapabilities(n);
         if(caps!=null){
-            int[] types=caps.getTransportTypes();
-            int[] sorted=types==null?new int[0]:types.clone();
-            Arrays.sort(sorted);
-            b.append("|t=").append(Arrays.toString(sorted));
+            b.append("|t=");
+            for(int type:new int[]{NetworkCapabilities.TRANSPORT_CELLULAR,NetworkCapabilities.TRANSPORT_WIFI,
+                    NetworkCapabilities.TRANSPORT_ETHERNET,NetworkCapabilities.TRANSPORT_BLUETOOTH,
+                    NetworkCapabilities.TRANSPORT_WIFI_AWARE}){
+                if(caps.hasTransport(type))b.append(type).append(",");
+            }
             b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)?'I':'-');
             b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)?'V':'-');
             b.append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)?'N':'-');
@@ -86,7 +88,7 @@ public final class Tunnel extends VpnService {
         LinkProperties lp=cm.getLinkProperties(n);
         if(lp!=null){
             b.append("|i=").append(lp.getInterfaceName());
-            b.append("|m=").append(lp.getMtu());
+            if(android.os.Build.VERSION.SDK_INT>=29)b.append("|m=").append(lp.getMtu());
             appendSorted(b,lp.getLinkAddresses());
             appendSorted(b,lp.getRoutes());
             appendSorted(b,lp.getDnsServers());
