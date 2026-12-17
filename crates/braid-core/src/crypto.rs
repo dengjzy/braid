@@ -24,6 +24,7 @@ pub const REKEY_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 pub const PREVIOUS_SESSION_GRACE: Duration = Duration::from_secs(30);
 const ATTEMPT_LIFETIME: Duration = Duration::from_secs(5);
 const HANDSHAKE_CACHE_LIFETIME: Duration = Duration::from_millis(HANDSHAKE_MAX_CLOCK_SKEW_MS * 2);
+const MAX_RECEIVED_HANDSHAKES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -344,6 +345,16 @@ impl PeerCrypto {
         );
         // Wait for the initiator to authenticate a frame under the new key.
         self.candidate = Some(session);
+        if self.received.len() >= MAX_RECEIVED_HANDSHAKES {
+            if let Some(oldest) = self
+                .received
+                .iter()
+                .min_by_key(|(_, cached)| cached.created)
+                .map(|(key, _)| *key)
+            {
+                self.received.remove(&oldest);
+            }
+        }
         self.received.insert(
             cache_key,
             CachedHandshake {
@@ -607,6 +618,35 @@ mod tests {
         assert!(b
             .receive_init(&low, init, now, WALL_TIME + 60_000)
             .is_some());
+    }
+
+    #[test]
+    fn received_handshake_cache_is_bounded_and_dedupes_recent_replays() {
+        let (high, low) = identities();
+        let mut b = PeerCrypto::new(high.public_key());
+        let now = Instant::now();
+        let mut last = None;
+        for i in 1u32..=(MAX_RECEIVED_HANDSHAKES as u32 + 24) {
+            let secret = StaticSecret::random_from_rng(OsRng);
+            let mut init = HandshakeInit {
+                initiator_session_id: i,
+                initiator_ed25519_pubkey: high.public_key().to_bytes(),
+                initiator_ephemeral_x25519_pubkey: PublicKey::from(&secret).to_bytes(),
+                timestamp_ms: WALL_TIME,
+                handshake_nonce: (i as u64).to_be_bytes(),
+                ed25519_signature: [0; 64],
+            };
+            init.ed25519_signature = high
+                .sign(&init.signing_transcript(low.public_key().as_bytes()))
+                .to_bytes();
+            let response = b.receive_init(&low, init.clone(), now, WALL_TIME).unwrap();
+            assert!(b.received.len() <= MAX_RECEIVED_HANDSHAKES);
+            last = Some((init, response));
+        }
+        assert_eq!(b.received.len(), MAX_RECEIVED_HANDSHAKES);
+        let (init, response) = last.unwrap();
+        assert_eq!(b.receive_init(&low, init, now, WALL_TIME), Some(response));
+        assert_eq!(b.received.len(), MAX_RECEIVED_HANDSHAKES);
     }
 
     #[test]
