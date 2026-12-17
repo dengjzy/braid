@@ -162,7 +162,7 @@ pub fn init(dir: &Path) -> Result<std::path::PathBuf> {
         if !key.exists() {
             Identity::generate().write(&key)?;
         }
-        fs::write(&path, yaml)?;
+        ticket::write_private(&path, &yaml)?;
     }
     Ok(path)
 }
@@ -170,6 +170,18 @@ pub fn init(dir: &Path) -> Result<std::path::PathBuf> {
 fn configure_test_relay(path: &Path) {
     set_relay(path, "https://relay.example.org").unwrap();
 }
+#[test]
+fn init_writes_private_config_permissions() {
+    let d = tempfile::tempdir().unwrap();
+    let path = init(&d.path().join("a")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
 #[test]
 fn cards_roundtrip() {
     let d = tempfile::tempdir().unwrap();

@@ -56,7 +56,11 @@ impl Ticket {
             "ticket version {} is not supported",
             self.version
         );
-        ensure!(!self.node.is_empty(), "ticket has no node name");
+        ensure!(
+            crate::config::valid_node_name(&self.node),
+            "ticket has an invalid node name {:?}",
+            self.node
+        );
         parse_public_key(&self.public_key).context("ticket has an invalid public key")?;
         Ok(())
     }
@@ -208,6 +212,15 @@ pub fn bootstrap(
     listen: SocketAddr,
 ) -> Result<()> {
     ensure!(!path.exists(), "{} already exists", path.display());
+    ensure!(
+        crate::config::valid_node_name(node),
+        "invalid node name {node:?}"
+    );
+    ensure!(
+        crate::config::valid_node_name(&ticket.node),
+        "ticket has an invalid node name {:?}",
+        ticket.node
+    );
     ensure!(node != ticket.node, "node name collides with the ticket");
     let direct = if ticket.direct.is_empty() {
         String::new()
@@ -242,17 +255,11 @@ pub fn bootstrap(
     write_private(path, &rendered)
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::config::rewrite(path, text).map_err(Into::into)
 }
 
 /// Addresses a peer can dial directly: the configured port on every usable local IPv4,
@@ -501,6 +508,56 @@ mod tests {
             preview(&config, &duplicate).conflict.is_some(),
             "an address already used by another peer conflicts"
         );
+    }
+
+    #[test]
+    fn rejects_yaml_injection_in_ticket_and_local_node_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        let injected = [
+            "nas\n  evil: true",
+            "nas: evil",
+            "nas\"quoted\"",
+            "nas'quoted'",
+            "nas\n",
+            " nas",
+            "nas name",
+            "nas{brace}",
+        ];
+        for bad in injected {
+            let mut incoming = ticket();
+            incoming.node = bad.into();
+            assert!(incoming.validate().is_err(), "ticket node {bad:?}");
+            assert!(
+                Ticket::decode(&incoming.encode()).is_err(),
+                "decoded ticket node {bad:?}"
+            );
+            assert!(
+                bootstrap(
+                    &path,
+                    &incoming,
+                    "laptop",
+                    "10.173.0.20".parse().unwrap(),
+                    "[::]:7733".parse().unwrap(),
+                )
+                .is_err(),
+                "bootstrap with ticket node {bad:?}"
+            );
+            assert!(!path.exists());
+            let valid = ticket();
+            assert!(
+                bootstrap(
+                    &path,
+                    &valid,
+                    bad,
+                    "10.173.0.20".parse().unwrap(),
+                    "[::]:7733".parse().unwrap(),
+                )
+                .is_err(),
+                "bootstrap with local node {bad:?}"
+            );
+            assert!(!path.exists());
+        }
     }
 
     #[test]

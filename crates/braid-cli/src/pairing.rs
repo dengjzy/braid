@@ -114,11 +114,31 @@ impl Pair {
                     format!("braid2:{}", B64.encode(serde_json::to_vec(&i)?)).as_bytes(),
                 )?;
                 timeout(Duration::from_secs(300), async {
-                    let s = match lan {
-                        Some((l, u)) => listen(l, u, i.lan).await?,
-                        None => i.via.as_ref().unwrap().connect(0).await?,
-                    };
-                    exchange(s, &i, 0, &config, ticket, data).await
+                    match lan {
+                        Some((l, u)) => loop {
+                            let s = listen(&l, &u, i.lan).await?;
+                            match timeout(
+                                Duration::from_secs(15),
+                                exchange(s, &i, 0, &config, ticket.clone(), data.clone()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => return Ok(()),
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, "ignoring invalid LAN pairing attempt");
+                                    continue;
+                                }
+                                Err(_) => {
+                                    tracing::warn!("LAN pairing attempt timed out");
+                                    continue;
+                                }
+                            }
+                        },
+                        None => {
+                            let s = i.via.as_ref().unwrap().connect(0).await?;
+                            exchange(s, &i, 0, &config, ticket, data).await
+                        }
+                    }
                 })
                 .await?
             }
@@ -146,13 +166,18 @@ impl Pair {
         }
     }
 }
-async fn listen(l: TcpListener, u: UdpSocket, id: [u8; 16]) -> Result<TcpStream> {
+async fn listen(l: &TcpListener, u: &UdpSocket, id: [u8; 16]) -> Result<TcpStream> {
     let mut b = [0; 17];
     let mut reply = id.to_vec();
     reply.extend(l.local_addr()?.port().to_be_bytes());
     loop {
         tokio::select! {
-        r=u.recv_from(&mut b)=>{let(n,a)=r?;if b[..n]==id{u.send_to(&reply,a).await?;}}
+        r=u.recv_from(&mut b)=>{
+            let(n,a)=r?;
+            if n == 16 && b[..n]==id {
+                u.send_to(&reply,a).await?;
+            }
+        }
         r=l.accept()=>return Ok(r?.0)
         }
     }

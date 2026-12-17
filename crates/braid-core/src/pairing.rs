@@ -11,13 +11,19 @@ use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch, Semaphore},
+    task::JoinSet,
     time::{timeout, Duration},
 };
 
@@ -36,7 +42,7 @@ fn local(path: &Path) -> Result<(String, Identity)> {
     let id = Identity::load(cfg.private_key_path(path.parent().context("missing parent")?))?;
     Ok((cfg.node, id))
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Invite {
     host: String,
     key: String,
@@ -50,7 +56,7 @@ struct Invite {
     secret: String,
     until: u64,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Offer {
     free: Ipv4Addr,
     used: String,
@@ -247,6 +253,15 @@ async fn send_frame(stream: &mut TcpStream, inv: &Invite, msg: &Message) -> Resu
     stream.write_all(&bytes).await?;
     Ok(())
 }
+fn lan_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V6(ip) => {
+            let bits = ip.segments()[0];
+            bits & 0xfe00 == 0xfc00 || bits & 0xffc0 == 0xfe80
+        }
+    }
+}
 pub fn preview(path: &Path, code: &str) -> Result<String> {
     let inv = Invite::parse(code)?;
     let staged = Staged::prepare(path, &inv)?;
@@ -331,22 +346,36 @@ pub async fn join(
             "电脑身份不匹配"
         );
         peer.direct = vec![SocketAddr::new(stream.peer_addr()?.ip(), inv.data)];
+        let mut hot_added = false;
         if let Some(remote) = &inv.remote {
             if let Some(handle) = &engine {
-                handle
+                // Persist the LAN endpoint first; accept_mobile then adds the
+                // relay route and hot-adds the peer in one engine update.
+                let original = std::fs::read_to_string(path)?;
+                ticket::merge_peer(path, &peer)?;
+                if let Err(error) = handle
                     .accept_mobile(path.into(), reply.card.clone(), Some(remote.clone()))
-                    .await?;
+                    .await
+                {
+                    let _ = crate::config::rewrite(path, &original);
+                    return Err(error);
+                }
+                hot_added = true;
             } else {
                 profile::accept_remote(path, &reply.card, remote)?;
+                ticket::merge_peer(path, &peer)?;
             }
+        } else {
+            ticket::merge_peer(path, &peer)?;
         }
-        ticket::merge_peer(path, &peer)?;
         if let Some(handle) = engine {
-            let cfg = BraidConfig::load(path)?;
-            let saved = cfg.peers.get(&peer.node).context("设备配置已变化")?;
-            handle
-                .hot_add_peer(peer.node.clone(), saved.clone())
-                .await?;
+            if !hot_added {
+                let cfg = BraidConfig::load(path)?;
+                let saved = cfg.peers.get(&peer.node).context("设备配置已变化")?;
+                handle
+                    .hot_add_peer(peer.node.clone(), saved.clone())
+                    .await?;
+            }
         }
         if let Some(stage) = &staged {
             stage.commit()?;
@@ -465,6 +494,8 @@ impl Session {
         let task = tokio::spawn(async move {
             let code = worker_code;
             let answer = std::sync::Mutex::new(Some(answer));
+            let lan_claimed = AtomicBool::new(false);
+            let relay_claimed = AtomicBool::new(false);
             let lan = async {
                 if inv.hosts.is_empty() {
                     return std::future::pending().await;
@@ -473,41 +504,68 @@ impl Session {
                     state: "waiting",
                     pending: None,
                 });
-                let (request, pending, mut stream, phone_key) = loop {
-                    let (mut stream, addr) = listener.accept().await?;
-                    if !match addr.ip().to_canonical() {
-                        std::net::IpAddr::V4(ip) => ip.is_private(),
-                        std::net::IpAddr::V6(ip) => ticket::usable_v6(ip),
-                    } {
-                        continue;
+                let (found_tx, mut found_rx) =
+                    mpsc::channel::<(Pending, TcpStream, String)>(4);
+                let permits = Arc::new(Semaphore::new(16));
+                let mut handshakes = JoinSet::new();
+                let (pending, mut stream, phone_key) = loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((mut stream, addr)) => {
+                                    if !lan_peer(addr.ip()) {
+                                        continue;
+                                    }
+                                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                                        continue;
+                                    };
+                                    let tx = found_tx.clone();
+                                    let path = path.clone();
+                                    let inv = inv.clone();
+                                    let code = code.clone();
+                                    handshakes.spawn(async move {
+                                        let _permit = permit;
+                                        let verified = timeout(Duration::from_secs(2), async {
+                                            let msg = read_frame(&mut stream, &inv).await?;
+                                            if msg.kind != "request" || msg.request.len() != 43 {
+                                                anyhow::bail!("invalid pairing request");
+                                            }
+                                            let (peer, _) = profile::verify_card(&path, &msg.card)?;
+                                            if msg.verify(&code, &peer.public_key).is_err() {
+                                                anyhow::bail!("bad pairing signature");
+                                            }
+                                            Ok::<_, anyhow::Error>((msg, peer))
+                                        })
+                                        .await;
+                                        if let Ok(Ok((msg, peer))) = verified {
+                                            let pending = Pending {
+                                                name: peer.node,
+                                                ip: peer.overlay_ip.to_string(),
+                                                check: compare(&code, &msg.card),
+                                                id: msg.request,
+                                                card: msg.card,
+                                                remote: inv.remote.clone(),
+                                            };
+                                            let _ = tx.send((pending, stream, peer.public_key)).await;
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "LAN pairing accept failed");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            }
+                        }
+                        Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
+                        Some(found) = found_rx.recv() => break found,
                     }
-                    let Ok(Ok(msg)) =
-                        timeout(Duration::from_secs(2), read_frame(&mut stream, &inv)).await
-                    else {
-                        continue;
-                    };
-                    if msg.kind != "request" || msg.request.len() != 43 {
-                        continue;
-                    }
-                    let Ok((peer, _)) = profile::verify_card(&path, &msg.card) else {
-                        continue;
-                    };
-                    if msg.verify(&code, &peer.public_key).is_err() {
-                        continue;
-                    }
-                    let pending = Pending {
-                        name: peer.node,
-                        ip: peer.overlay_ip.to_string(),
-                        check: compare(&code, &msg.card),
-                        id: msg.request.clone(),
-                        card: msg.card,
-                        remote: inv.remote.clone(),
-                    };
-                    break (pending.id.clone(), pending, stream, peer.public_key);
                 };
+                handshakes.abort_all();
+                let request = pending.id.clone();
                 let Some(answer) = answer.lock().unwrap().take() else {
                     return std::future::pending().await;
                 };
+                lan_claimed.store(true, Ordering::SeqCst);
                 tx.send_replace(Progress {
                     state: "pending",
                     pending: Some(pending.clone()),
@@ -589,6 +647,7 @@ impl Session {
                 let Some(answer) = answer.lock().unwrap().take() else {
                     return std::future::pending().await;
                 };
+                relay_claimed.store(true, Ordering::SeqCst);
                 tx.send_replace(Progress {
                     state: "pending",
                     pending: Some(pending.clone()),
@@ -626,16 +685,18 @@ impl Session {
                 Ok::<(), anyhow::Error>(())
             };
 
-            let run = async {
-                tokio::pin!(lan, relay);
-                tokio::select! {
-                    result=&mut lan=>result,
-                    result=&mut relay=>{
-                        if result.is_err() && answer.lock().unwrap().is_some() && !inv.hosts.is_empty(){lan.await}else{result}
-                    }
-                }
-            };
-            let state = match timeout(Duration::from_secs(TTL), run).await {
+            let state = match timeout(
+                Duration::from_secs(TTL),
+                race_transports(
+                    lan,
+                    relay,
+                    &lan_claimed,
+                    &relay_claimed,
+                    !inv.hosts.is_empty(),
+                ),
+            )
+            .await
+            {
                 Ok(Ok(())) => return,
                 Ok(Err(_)) => "failed",
                 Err(_) => "expired",
@@ -653,6 +714,39 @@ impl Session {
             decision: Some(decision),
             task,
         })
+    }
+}
+
+async fn race_transports<L, R>(
+    lan: L,
+    relay: R,
+    lan_claimed: &AtomicBool,
+    relay_claimed: &AtomicBool,
+    has_lan: bool,
+) -> Result<()>
+where
+    L: std::future::Future<Output = Result<()>>,
+    R: std::future::Future<Output = Result<()>>,
+{
+    tokio::pin!(lan, relay);
+    tokio::select! {
+        result=&mut lan=>{
+            if result.is_err() && relay_claimed.load(Ordering::SeqCst) {
+                relay.await
+            } else {
+                result
+            }
+        },
+        result=&mut relay=>{
+            if result.is_err()
+                && (lan_claimed.load(Ordering::SeqCst)
+                    || (!relay_claimed.load(Ordering::SeqCst) && has_lan))
+            {
+                lan.await
+            } else {
+                result
+            }
+        }
     }
 }
 
@@ -821,6 +915,121 @@ mod tests {
         stage.commit().unwrap();
         assert_ne!(BraidConfig::load(&path).unwrap().overlay.ip, cfg.overlay.ip);
     }
+    #[test]
+    fn lan_peer_accepts_private_ipv4_and_local_ipv6_only() {
+        for addr in ["192.168.1.2", "10.0.0.2", "172.16.0.2", "fc00::1", "fd12::1", "fe80::1"] {
+            assert!(lan_peer(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in ["8.8.8.8", "2001:db8::1", "::1", "::ffff:127.0.0.1"] {
+            assert!(!lan_peer(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_claimed_session_survives_derp_failure_or_timeout() {
+        let lan_claimed = AtomicBool::new(false);
+        let relay_claimed = AtomicBool::new(false);
+        let (failed_tx, failed_rx) = oneshot::channel();
+        let result = race_transports(
+            async {
+                lan_claimed.store(true, Ordering::SeqCst);
+                // LAN stays pending on user confirmation; only returns after
+                // the relay already failed.
+                failed_rx.await.unwrap();
+                Ok(())
+            },
+            async {
+                while !lan_claimed.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                let _ = failed_tx.send(());
+                Err(anyhow::anyhow!("DERP connect timed out"))
+            },
+            &lan_claimed,
+            &relay_claimed,
+            true,
+        )
+        .await;
+        assert!(result.is_ok(), "DERP failure aborted claimed LAN session");
+
+        let lan_claimed = AtomicBool::new(false);
+        let relay_claimed = AtomicBool::new(false);
+        let (failed_tx, failed_rx) = oneshot::channel();
+        let result = race_transports(
+            async {
+                while !relay_claimed.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                let _ = failed_tx.send(());
+                Err(anyhow::anyhow!("LAN phone disconnected"))
+            },
+            async {
+                relay_claimed.store(true, Ordering::SeqCst);
+                failed_rx.await.unwrap();
+                Ok(())
+            },
+            &lan_claimed,
+            &relay_claimed,
+            true,
+        )
+        .await;
+        assert!(result.is_ok(), "LAN failure aborted claimed DERP session");
+    }
+
+    #[tokio::test]
+    async fn lan_pairing_confirmation_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = profile::init(&dir.path().join("desktop")).unwrap();
+        let phone = profile::init(&dir.path().join("phone")).unwrap();
+        let mut session = Session::new(
+            desktop.clone(),
+            SocketAddr::from(([0, 0, 0, 0], 7733)),
+            None,
+        )
+        .unwrap();
+        let mut progress = session.progress.clone();
+        let join = tokio::spawn({
+            let code = session.code.clone();
+            let phone = phone.clone();
+            async move { join(&phone, &code, None).await }
+        });
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if progress.borrow().state == "pending" {
+                    break;
+                }
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("LAN request should become pending");
+        session
+            .decision
+            .take()
+            .unwrap()
+            .send(true)
+            .expect("decision delivered");
+        let host = timeout(Duration::from_secs(5), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(host, BraidConfig::load(&desktop).unwrap().node);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if progress.borrow().state == "approved" {
+                    break;
+                }
+                progress.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let cfg = BraidConfig::load(&phone).unwrap();
+        assert_eq!(cfg.peers.len(), 1);
+        assert_eq!(cfg.peers.values().next().unwrap().ip, BraidConfig::load(&desktop).unwrap().overlay.ip);
+    }
+
     #[test]
     fn ipv6_candidates_exclude_scoped_and_mapped_addresses() {
         for addr in ["::", "::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1"] {
