@@ -932,6 +932,15 @@ impl EngineActor {
             .collect();
         for (name, peer) in initial {
             self.register_peer_runtime(name, &peer, self.started);
+            // Local operator-configured underlay endpoints still participate in
+            // exit-loop protection even when their optional channel is disabled.
+            for (&driver, addresses) in &peer.underlay {
+                for &addr in addresses {
+                    if self.synced_endpoint_allowed(driver, addr) {
+                        self.remember_underlay_ip(addr.ip());
+                    }
+                }
+            }
         }
     }
 
@@ -1055,8 +1064,8 @@ impl EngineActor {
         valid_endpoint_ip(path.addr.ip(), self.config.overlay.cidr, allow_loopback)
     }
 
-    fn remember_endpoint(&mut self, path: Path) {
-        let ip = match path.addr.ip() {
+    fn remember_underlay_ip(&mut self, ip: IpAddr) {
+        let ip = match ip {
             IpAddr::V4(ip) => ip,
             IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
                 Some(ip) => ip,
@@ -1066,6 +1075,17 @@ impl EngineActor {
         if self.underlay_ips.len() < MAX_REMEMBERED_IPS || self.underlay_ips.contains(&ip) {
             self.underlay_ips.insert(ip);
         }
+    }
+
+    fn remember_endpoint(&mut self, path: Path) {
+        self.remember_underlay_ip(path.addr.ip());
+        let ip = match path.addr.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(ip) => ip,
+                None => return,
+            },
+        };
         if path.driver == DriverKind::Direct
             && (self.direct_ips.len() < MAX_REMEMBERED_IPS || self.direct_ips.contains(&ip))
         {
