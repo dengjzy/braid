@@ -5,7 +5,7 @@
 - Select Linux Direct interfaces with authenticated UDP probes without changing the host routing table. Release the socket during channel sleep.
 - Shorten Direct probe intervals outside power saving and retry new public candidates. Validate independent STUN transactions and duplicate responses.
 - Support Android CLI diagnostics with `--no-tun`. The Android app retains VPN ownership.
-
+- Add experimental flow-based multipath for bulk IPv4 traffic, disabled by default. Set `BRAID_EXPERIMENTAL_MULTIPATH=1` to try it. Fragments of a datagram share a route key.
 - Refresh Android VPN paths automatically when Wi-Fi, cellular, capabilities or link properties change, retry failed native refreshes, and keep the service restartable across lifecycle transitions.
 - Use one shared quality score and path classification for all six channels, including Direct path types, with deterministic cross-channel tests.
 - Show Direct path types and per-relay metrics in the desktop panel. Allow custom backups or automatic relay selection in new invitations.
