@@ -9,7 +9,7 @@ pub(super) struct Nat {
     id: [u8; 12],
     sent: Option<Instant>,
     next: Instant,
-    mapped: Option<(SocketAddr, Instant)>,
+    mapped: Vec<(SocketAddr, Instant)>,
     last: HashMap<(String, SocketAddr), Instant>,
     retries: HashMap<(String, SocketAddr), (Instant, u8)>,
     transactions: Vec<([u8; 12], Instant)>,
@@ -24,7 +24,7 @@ impl Nat {
             id: [0; 12],
             sent: None,
             next: Instant::now(),
-            mapped: None,
+            mapped: Vec::new(),
             last: HashMap::new(),
             retries: HashMap::new(),
             transactions: Vec::new(),
@@ -138,8 +138,42 @@ impl Nat {
     }
     pub(super) fn current(&self, now: Instant) -> Option<SocketAddr> {
         self.mapped
-            .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(40))
-            .map(|p| p.0)
+            .iter()
+            .find(|(_, t)| now.duration_since(*t) < Duration::from_secs(40))
+            .map(|(addr, _)| *addr)
+    }
+    pub(super) fn currents(&self, now: Instant) -> Vec<SocketAddr> {
+        let mut fresh = Vec::new();
+        for (addr, t) in &self.mapped {
+            if now.duration_since(*t) >= Duration::from_secs(40) || fresh.contains(addr) {
+                continue;
+            }
+            fresh.push(*addr);
+            if fresh.len() >= 4 {
+                break;
+            }
+        }
+        fresh
+    }
+    fn remember(&mut self, addr: SocketAddr, now: Instant) {
+        const MAX_MAPPINGS: usize = 8;
+        self.mapped
+            .retain(|(_, t)| now.duration_since(*t) < Duration::from_secs(40));
+        if let Some((_, t)) = self.mapped.iter_mut().find(|(a, _)| *a == addr) {
+            *t = now;
+            return;
+        }
+        if self.mapped.len() >= MAX_MAPPINGS {
+            // Preserve the primary (first) mapping so current() stays stable.
+            if let Some((idx, _)) = self.mapped[1..]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, t))| *t)
+            {
+                self.mapped.remove(idx + 1);
+            }
+        }
+        self.mapped.push((addr, now));
     }
 }
 pub(super) fn suitable(a: SocketAddr) -> bool {
@@ -233,12 +267,12 @@ impl EngineActor {
         };
         if suitable(mapped) {
             let addr = mapped;
+            s.remember(addr, now);
             if s.advertised.contains(&addr) {
                 return true;
             }
             s.advertised.push(addr);
             s.sent = None;
-            s.mapped = Some((addr, now));
             tracing::debug!("STUN mapping verified");
             for peer in self.peers.keys().cloned().collect::<Vec<_>>() {
                 if let Some(p) = self.control_path_for(&peer) {
@@ -281,16 +315,19 @@ impl EngineActor {
         {
             s.retries.insert(key, (now + Duration::from_millis(150), 2));
         }
-        if let (true, Some(local)) = (reply, s.current(now)) {
-            self.send_control_on(
-                name,
-                path,
-                &ControlMessage::Candidate {
-                    addr: local,
-                    reply: false,
-                },
-            )
-            .await
+        if reply {
+            let locals = s.currents(now);
+            for local in locals {
+                self.send_control_on(
+                    name,
+                    path,
+                    &ControlMessage::Candidate {
+                        addr: local,
+                        reply: false,
+                    },
+                )
+                .await
+            }
         }
         #[cfg(target_os = "linux")]
         self.race_interfaces(name, addr, now);
@@ -334,4 +371,156 @@ fn local_only_socket_does_not_send_public_stun() {
     assert!(Nat::configured(&config).is_some());
     config.stun_enabled = Some(false);
     assert!(Nat::configured(&config).is_none());
+}
+
+#[cfg(test)]
+fn stun_reply(id: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+    let SocketAddr::V4(v4) = mapped else {
+        panic!("STUN reply helper only supports IPv4");
+    };
+    let mut b = vec![0u8; 32];
+    b[0] = 1;
+    b[1] = 1;
+    b[3] = 12;
+    b[4..8].copy_from_slice(&COOKIE);
+    b[8..20].copy_from_slice(&id);
+    b[21] = 32;
+    b[23] = 8;
+    b[25] = 1;
+    b[26..28].copy_from_slice(&(v4.port() ^ 0x2112).to_be_bytes());
+    for (i, (octet, key)) in v4
+        .ip()
+        .octets()
+        .into_iter()
+        .zip(COOKIE.into_iter().chain(id))
+        .enumerate()
+    {
+        b[28 + i] = octet ^ key;
+    }
+    b
+}
+
+#[test]
+fn multiple_stun_mappings_stay_stable_and_expire() {
+    let now = Instant::now();
+    let mut s = Nat::new("127.0.0.1:3478".parse().unwrap());
+    let base = s.request(now);
+    let mut ids = vec![<[u8; 12]>::try_from(&base[8..20]).unwrap()];
+    for byte in 2u8..=3 {
+        let mut id = [byte; 12];
+        while ids.contains(&id) {
+            id[0] ^= 0xff;
+        }
+        s.transactions.push((id, now));
+        ids.push(id);
+    }
+    let first: SocketAddr = "203.0.113.10:1111".parse().unwrap();
+    let second: SocketAddr = "203.0.113.20:2222".parse().unwrap();
+    let third: SocketAddr = "203.0.113.30:3333".parse().unwrap();
+    assert!(suitable(first) && suitable(second) && suitable(third));
+
+    let reply = |id, addr| stun_reply(id, addr);
+    assert_eq!(s.response(&reply(ids[0], first), now), Some(first));
+    s.remember(first, now);
+    let second_at = now + Duration::from_secs(1);
+    assert_eq!(s.response(&reply(ids[1], second), second_at), Some(second));
+    s.remember(second, second_at);
+    let third_at = now + Duration::from_secs(2);
+    assert_eq!(s.response(&reply(ids[2], third), third_at), Some(third));
+    s.remember(third, third_at);
+
+    // Later replies do not overwrite the primary mapping.
+    let t = now + Duration::from_secs(3);
+    assert_eq!(s.current(t), Some(first));
+    assert_eq!(s.currents(t), vec![first, second, third]);
+    assert_eq!(s.current(t), Some(first));
+
+    // Refreshing a mapping updates its timestamp without clobbering the others.
+    let refreshed = now + Duration::from_secs(20);
+    s.remember(first, refreshed);
+    assert_eq!(s.currents(refreshed), vec![first, second, third]);
+    assert_eq!(s.current(now + Duration::from_secs(39)), Some(first));
+    // second aged out at +41s, third at +43s, first remains fresh until +60s.
+    assert_eq!(
+        s.currents(now + Duration::from_secs(41)),
+        vec![first, third]
+    );
+    assert_eq!(s.currents(now + Duration::from_secs(43)), vec![first]);
+    assert_eq!(
+        s.currents(refreshed + Duration::from_secs(40)),
+        Vec::<SocketAddr>::new()
+    );
+    assert_eq!(s.current(refreshed + Duration::from_secs(40)), None);
+}
+
+#[test]
+fn stun_mapping_expires_after_40s() {
+    let now = Instant::now();
+    let mut s = Nat::new("127.0.0.1:3478".parse().unwrap());
+    let mapped: SocketAddr = "203.0.113.7:4567".parse().unwrap();
+    s.remember(mapped, now);
+    assert_eq!(s.current(now + Duration::from_secs(39)), Some(mapped));
+    assert_eq!(s.currents(now + Duration::from_secs(39)), vec![mapped]);
+    assert_eq!(s.current(now + Duration::from_secs(40)), None);
+    assert_eq!(
+        s.currents(now + Duration::from_secs(40)),
+        Vec::<SocketAddr>::new()
+    );
+}
+
+#[test]
+fn fresh_stun_mappings_are_bounded_and_keep_primary() {
+    let now = Instant::now();
+    let mut s = Nat::new("127.0.0.1:3478".parse().unwrap());
+    let mut first = None;
+    for i in 0..10u8 {
+        let addr: SocketAddr = format!("203.0.113.{}:{}", i + 1, 1000 + i as u16)
+            .parse()
+            .unwrap();
+        if first.is_none() {
+            first = Some(addr);
+        }
+        s.remember(addr, now + Duration::from_secs(i as u64));
+    }
+    assert_eq!(s.mapped.len(), 8);
+    assert_eq!(s.current(now + Duration::from_secs(9)), first);
+    assert_eq!(s.currents(now + Duration::from_secs(9)).len(), 4);
+    assert_eq!(s.currents(now + Duration::from_secs(9))[0], first.unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn direct_transport_preferred_loopback_and_invalid_fallback() {
+    use braid_direct::DirectTransport;
+    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = receiver.local_addr().unwrap();
+    let sender = DirectTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let index: u32 = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut buf = [0u8; 16];
+
+    sender.prefer(target, Some(index));
+    assert_eq!(sender.send_to(b"pinned", target).await.unwrap(), 6);
+    let (len, from) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..len], b"pinned");
+    assert_eq!(from, sender.local_addr().unwrap());
+
+    sender.prefer(target, Some(u32::MAX));
+    assert_eq!(sender.send_to(b"fallback", target).await.unwrap(), 8);
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..len], b"fallback");
+
+    sender.prefer(target, None);
+    assert_eq!(sender.send_to(b"default", target).await.unwrap(), 7);
 }
