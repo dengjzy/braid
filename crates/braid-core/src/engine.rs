@@ -3122,18 +3122,33 @@ fn ipv4_flow_key(summary: &Ipv4Summary, packet: &[u8]) -> u64 {
     feed(&summary.dst.octets());
     feed(&[summary.proto]);
     let transport = summary.header_len;
-    if matches!(summary.proto, 6 | 17)
+    if packet.len() >= 8 && u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+        // All fragments share the identification field, but not the offset or ports.
+        feed(&packet[4..6]);
+    } else if matches!(summary.proto, 6 | 17) && summary.payload_len >= 4
         && packet.len() >= transport.saturating_add(4)
     {
         feed(&packet[transport..transport + 4]);
-    } else if packet.len() >= 8 {
-        let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff;
-        if fragment != 0 {
-            // Non-initial fragments have no ports; group them by datagram id.
-            feed(&packet[4..8]);
-        }
     }
     hash
+}
+
+#[test]
+fn multipath_fragments_share_the_datagram_key() {
+    let mut packet = [0u8; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[5] = 42;
+    packet[6] = 0x20;
+    packet[9] = 17;
+    let (ip, _) = classify_ipv4_packet(&packet, 96).unwrap();
+    let first = ipv4_flow_key(&ip, &packet);
+    packet[6] = 0;
+    packet[7] = 1;
+    packet[20] = 7;
+    assert_eq!(first, ipv4_flow_key(&ip, &packet));
+    packet[5] += 1;
+    assert_ne!(first, ipv4_flow_key(&ip, &packet));
 }
 
 async fn read_device(
