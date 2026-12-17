@@ -862,10 +862,13 @@ impl Link {
     }
 
     fn cost(&self) -> f64 {
-        self.metrics.rtt_ms.unwrap_or(500.0) * (1.0 + 5.0 * self.metrics.loss())
-            + if self.relay { 30.0 } else { 0.0 }
-            + if self.tcp { 100.0 } else { 0.0 }
-            + self.metrics.jitter_ms
+        crate::scoring::score_link(
+            self.metrics.rtt_ms,
+            self.metrics.loss(),
+            self.metrics.jitter_ms,
+            self.relay,
+            self.tcp,
+        )
     }
 
     fn miss(&mut self, sent: Instant, now: Instant) {
@@ -1506,6 +1509,61 @@ mod tests {
             }
         );
         assert_eq!(router.tick(idle + IDLE_PROBE_INTERVAL).len(), 1);
+    }
+
+    #[test]
+    fn all_six_channels_use_the_shared_score_for_metrics_and_path_penalties() {
+        let now = Instant::now();
+        let links = [
+            ("direct", false, false, 80.0),
+            ("tailscale", false, false, 80.0),
+            ("netbird", true, false, 110.0),
+            ("easytier", true, false, 110.0),
+            ("vnt", false, true, 180.0),
+            ("zerotier", true, true, 210.0),
+        ];
+        let mut measured = router(4096);
+        for (id, relay, tcp, _) in links {
+            measured.add_link(PEER, id, relay, tcp, now);
+            measured.mark_established(PEER, id, now);
+            let routes = measured.peers.get_mut(PEER).unwrap();
+            let metrics = &mut routes.links.get_mut(id).unwrap().metrics;
+            metrics.record(Some(40.0));
+            metrics.record(None);
+            // 80% loss-free window: one of five samples lost, RTT stays 40 ms.
+            for _ in 0..3 {
+                metrics.record(Some(40.0));
+            }
+        }
+        for (id, relay, tcp, expected) in links {
+            let loss = measured.peers[PEER].links[id].metrics.loss();
+            let jitter = measured.peers[PEER].links[id].metrics.jitter_ms;
+            let shared = crate::scoring::score_link(Some(40.0), loss, jitter, relay, tcp);
+            assert_eq!(measured.link_cost(PEER, id), Some(shared));
+            assert!(
+                (shared - expected).abs() < 1e-9,
+                "{id}: {shared} != {expected}"
+            );
+        }
+        // Equal measured direct paths fall back to the configured preference.
+        let mut preferred = router(4096);
+        for id in ["direct", "tailscale", "netbird"] {
+            preferred.add_link(PEER, id, false, false, now);
+            preferred.mark_established(PEER, id, now);
+            preferred
+                .peers
+                .get_mut(PEER)
+                .unwrap()
+                .links
+                .get_mut(id)
+                .unwrap()
+                .metrics
+                .record(Some(40.0));
+        }
+        preferred.set_preference(PEER, vec!["tailscale".into()]);
+        assert_eq!(preferred.primary(PEER), Some("direct"));
+        preferred.mark_sleeping(PEER, "direct", now);
+        assert_eq!(preferred.primary(PEER), Some("tailscale"));
     }
 
     #[test]
