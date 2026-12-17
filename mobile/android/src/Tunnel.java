@@ -20,6 +20,7 @@ public final class Tunnel extends VpnService {
     ConnectivityManager cm;
     ScheduledExecutorService changes;
     ScheduledFuture<?> pending;
+    long pendingAtMs;
     Network last,callbackNetwork;
     String lastKey;
     boolean refreshIssue;
@@ -100,41 +101,79 @@ public final class Tunnel extends VpnService {
     void scheduleRefresh(long delayMs){
         synchronized(state){
             if(!active || changes==null)return;
-            if(pending!=null && !pending.isDone())return;
+            long targetAtMs=TimeUnit.NANOSECONDS.toMillis(System.nanoTime())+delayMs;
+            if(pending!=null && !pending.isDone()){
+                if(targetAtMs>=pendingAtMs)return;
+                pending.cancel(false);
+            }
             try{
                 pending=changes.schedule(this::refreshRoute,delayMs,TimeUnit.MILLISECONDS);
-            }catch(RejectedExecutionException ignored){pending=null;}
+                pendingAtMs=targetAtMs;
+            }catch(RejectedExecutionException ignored){pending=null;pendingAtMs=0;}
         }
     }
     void refreshRoute(){
+        final long gen;
+        final Network n;
+        final String key;
+        final boolean changed;
         synchronized(state){
             pending=null;
+            pendingAtMs=0;
             if(!active || cm==null)return;
-            Network n=selectNetworkLocked();
+            gen=generation;
+            n=selectNetworkLocked();
             if(n==null){
                 boolean had=last!=null || lastKey!=null;
-                last=null;lastKey=null;
-                if(had)try{setUnderlyingNetworks(null);}catch(RuntimeException ignored){}
-                return;
+                if(!had)return;
+                key=null;
+                changed=false;
+            }else{
+                key=networkKeyLocked(n);
+                changed=!n.equals(last) || !key.equals(lastKey);
+                if(!changed && !refreshIssue)return;
             }
-            String key=networkKeyLocked(n);
-            boolean changed=!n.equals(last) || !key.equals(lastKey);
-            if(!changed && !refreshIssue)return;
-            Network previousLast=last;
-            String previousKey=lastKey;
-            if(changed){
-                last=n;lastKey=key;
-                try{
-                    setUnderlyingNetworks(new Network[]{n});
-                }catch(RuntimeException e){
-                    last=previousLast;lastKey=previousKey;
+        }
+        if(!current(gen))return;
+        if(n==null){
+            try{
+                setUnderlyingNetworks(null);
+            }catch(RuntimeException e){
+                synchronized(state){
+                    if(!current(gen))return;
                     refreshIssue=true;
                     issue="切换网络失败，请重试";
                     scheduleRefresh(RETRY_DELAY_MS);
-                    return;
                 }
+                return;
             }
-            String result=Core.call(this,"networkChanged");
+            synchronized(state){
+                if(!current(gen))return;
+                last=null;lastKey=null;
+                if(selectNetworkLocked()!=null)scheduleRefresh(REFRESH_DELAY_MS);
+            }
+            return;
+        }
+        if(changed){
+            try{
+                setUnderlyingNetworks(new Network[]{n});
+            }catch(RuntimeException e){
+                synchronized(state){
+                    if(!current(gen))return;
+                    refreshIssue=true;
+                    issue="切换网络失败，请重试";
+                    scheduleRefresh(RETRY_DELAY_MS);
+                }
+                return;
+            }
+        }
+        if(!current(gen))return;
+        String result=Core.call(this,"networkChanged");
+        synchronized(state){
+            if(!current(gen))return;
+            if(changed){
+                last=n;lastKey=key;
+            }
             if(result.startsWith("!")){
                 refreshIssue=true;
                 issue="切换网络失败，请重试";
@@ -142,6 +181,10 @@ public final class Tunnel extends VpnService {
             }else if(refreshIssue){
                 refreshIssue=false;
                 if("切换网络失败，请重试".equals(issue))issue=null;
+            }
+            Network now=selectNetworkLocked();
+            if(now==null || !now.equals(n) || !key.equals(networkKeyLocked(now))){
+                scheduleRefresh(REFRESH_DELAY_MS);
             }
         }
     }
@@ -185,6 +228,7 @@ public final class Tunnel extends VpnService {
                 cm=manager;
                 changes=executor;
                 pending=null;
+                pendingAtMs=0;
                 last=null;lastKey=null;callbackNetwork=null;
                 refreshIssue=false;
                 active=true;
@@ -243,6 +287,7 @@ public final class Tunnel extends VpnService {
             active=false;
             generation++;
             pending=null;
+            pendingAtMs=0;
             last=null;lastKey=null;callbackNetwork=null;
             refreshIssue=false;
             manager=cm;cm=null;
