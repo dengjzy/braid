@@ -47,6 +47,10 @@
 
 Rust 核心由桌面和手机共享，Android 使用 Java VpnService，iOS 使用 Swift Network Extension。桌面保留 Web UI。vendor 目录提供移动端依赖兼容补丁，打包时保留相对符号链接。
 
+### Android ARM64 内存页
+
+使用 NDK r27 时，`mobile/release.rs` 在链接最终 `cdylib` 时设置 `-Wl,-z,max-page-size=16384` 和 `-Wl,-z,common-page-size=16384`。打包脚本用 Build Tools 35 的 `zipalign -P 16` 对齐并验证 APK。检查原生库时，按 [Android 内存页指南](https://developer.android.com/guide/practices/page-sizes) 核对每个 ELF LOAD 段的对齐和 RELRO 边界。归档校验不能代替 4 KB 和 16 KB 设备上的实际安装、启动与 VPN 测试。
+
 ### Android 许可与签名
 
 移动库使用 `braid-core/embedded`，其中的 EasyTier 按 LGPLv3 静态链接。从干净检出执行 `cargo fetch --locked` 准备构建机和目标平台的依赖。用 `python3 -B mobile/android/notices.py --check aarch64-linux-android` 严格检查 Android 运行时许可，再使用上面的 Rust 构建入口。脚本映射构建路径，拒绝仍带本机路径的原生库。APK 的 assets 包含许可、依赖清单、第三方材料和原生库摘要。

@@ -27,7 +27,7 @@ printf '%s  %s\n' 8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd
 javac -encoding UTF-8 --release 11 -cp "$jar:$qr" -d "$out/classes" src/*.java
 "$tools/d8" --min-api 26 --lib "$jar" --output "$out" "$out"/classes/org/braidmesh/app/*.class "$qr"
 (cd "$out";zip -q raw.apk classes.dex lib/$abi/libbraid_mobile.so)
-"$tools/zipalign" -f 4 "$out/raw.apk" "$out/ready.apk"
+"$tools/zipalign" -P 16 -f 4 "$out/raw.apk" "$out/ready.apk"
 # Keep local previews distinct from release signing. Never store signing keys in the repo.
 if [[ -n "${BRAID_ANDROID_KEYSTORE:-}" ]]; then
   : "${BRAID_ANDROID_KEY_ALIAS:?}" "${BRAID_ANDROID_STORE_PASS:?}" "${BRAID_ANDROID_KEY_PASS:?}"
@@ -46,6 +46,7 @@ else
   "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$apk" "$out/ready.apk"
 fi
 "$tools/apksigner" verify "$apk"
+"$tools/zipalign" -c -P 16 4 "$apk"
 if [[ -n "${BRAID_ANDROID_KEYSTORE:-}" ]]; then
   (cd "$out" && sha256sum Braid-signed.apk "Braid-source-$rev.tar.gz" >SHA256SUMS)
 fi

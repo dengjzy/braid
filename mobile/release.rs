@@ -88,6 +88,12 @@ fn main() {
                     "--lib",
                     "--crate-type",
                     "cdylib",
+                    // NDK r27 defaults to 4 KiB. Support 16 KiB Android pages too.
+                    "--",
+                    "-C",
+                    "link-arg=-Wl,-z,max-page-size=16384",
+                    "-C",
+                    "link-arg=-Wl,-z,common-page-size=16384",
                 ]));
                 run(Command::new("bash")
                     .arg("mobile/android/build.sh")
