@@ -3,6 +3,13 @@ name: macOS desktop size
 on:
   workflow_dispatch:
     inputs:
+      image:
+        description: "Apple Silicon runner image"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+        default: macos-15
       source_commit:
         description: "Optional full commit SHA in the selected branch's history"
         type: string
@@ -17,7 +24,7 @@ permissions:
 
 jobs:
   desktop:
-    runs-on: macos-15
+    runs-on: ${{ inputs.image == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "3"
@@ -84,7 +91,6 @@ jobs:
           unzip -tq Braid-*-macos-arm64.zip
           bytes=$(stat -f '%z' Braid-*-macos-arm64.zip)
           printf 'macOS arm64 ZIP | %s bytes | limit 20,346,169 bytes\n' "$bytes" >> "$GITHUB_STEP_SUMMARY"
-
 
       - name: Encrypt the verified ZIP for the requesting maintainer
         if: inputs.recipient != ''

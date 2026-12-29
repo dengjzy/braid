@@ -75,7 +75,8 @@ the Rust modules, lockfile, embedded page, `bundle/desktop.py`,
 The runner sees only files in the selected revision.
 
 In GitHub Actions, select **macOS desktop size**, then **Run workflow**,
-choose the branch and start the run. The job fetches the locked dependencies
+choose the branch and an Apple Silicon image (`macos-15` or `macos-26`) and
+start the run. The job fetches the locked dependencies
 before switching Cargo to offline mode. It builds the six-channel ZIP, checks
 the 110% budget, verifies SHA-256 and tests ZIP integrity. Read the byte
 count in the job summary or the packaging step log on failure. The job has
