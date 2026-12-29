@@ -79,7 +79,29 @@ choose the branch and start the run. The job fetches the locked dependencies
 before switching Cargo to offline mode. It builds the six-channel ZIP, checks
 the 110% budget, verifies SHA-256 and tests ZIP integrity. Read the byte
 count in the job summary or the packaging step log on failure. The job has
-read-only repository access and uploads no artifacts or releases.
+read-only repository access and creates no releases. The default run uploads
+no artifacts. To match a build on another platform, supply the full commit
+SHA in `source_commit`. It must belong to the selected branch's history.
+
+To retrieve a preview without publishing the ZIP, optionally supply an
+[age](https://github.com/FiloSottile/age) public recipient. Keep your key
+outside the checkout. Only enter the `age1...` output of the second command
+in the workflow's `recipient` field. The runner uploads only encrypted bytes
+as a one-day Actions artifact. Anyone with access to the run can download
+the ciphertext. After the run, use its numeric ID and compare the decrypted
+ZIP's digest to the SHA-256 printed by the verification step.
+
+```sh
+age-keygen -o "$HOME/braid-preview.key"
+age-keygen -y "$HOME/braid-preview.key"
+gh run download "$RUN_ID" -n Braid-macos-arm64-encrypted -D "$HOME/braid-preview"
+cd "$HOME/braid-preview"
+age -d -i "$HOME/braid-preview.key" -o Braid-macos-arm64.zip Braid-macos-arm64.zip.age
+shasum -a 256 Braid-macos-arm64.zip
+```
+
+Keep the source archive and notices with any distribution. The macOS
+preview uses an ad-hoc code signature and has no Apple notarization.
 
 To keep a ZIP locally, use a native Apple Silicon Mac with Xcode command
 line tools, current stable Rust, `protoc` and Python 3 with lzma support.

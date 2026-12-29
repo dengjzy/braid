@@ -2,6 +2,15 @@ name: macOS desktop size
 
 on:
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "Optional full commit SHA in the selected branch's history"
+        type: string
+        required: false
+      recipient:
+        description: "Optional age public recipient (age1...) for an encrypted test ZIP. Never enter a private key."
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -18,6 +27,30 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select source and check the optional transfer recipient
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          RECIPIENT: ${{ inputs.recipient }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if [[ -n "$SOURCE_COMMIT" ]]; then
+            [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$SOURCE_COMMIT" HEAD
+            git switch --detach "$SOURCE_COMMIT"
+          fi
+          git rev-parse HEAD
+          if [[ -n "$RECIPIENT" ]]; then
+            [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]]
+            if ! command -v age >/dev/null; then brew install age; fi
+            printf 'check' | age -r "$RECIPIENT" >/dev/null
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
 
       - name: Prepare native Apple Silicon toolchain
         run: |
@@ -43,7 +76,29 @@ jobs:
       - name: Verify ZIP and record size
         run: |
           cd "$CARGO_TARGET_DIR"/desktop-*
+          test -s "Braid-source-$(git rev-parse HEAD).tar.gz"
           shasum -a 256 -c SHA256SUMS
+          shasum -a 256 Braid-*-macos-arm64.zip
+          codesign --verify --strict Braid-*-macos-arm64/bin/braid
+          lipo Braid-*-macos-arm64/bin/braid -verify_arch arm64
           unzip -tq Braid-*-macos-arm64.zip
           bytes=$(stat -f '%z' Braid-*-macos-arm64.zip)
           printf 'macOS arm64 ZIP | %s bytes | limit 20,346,169 bytes\n' "$bytes" >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Encrypt the verified ZIP for the requesting maintainer
+        if: inputs.recipient != ''
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          cd "$CARGO_TARGET_DIR"/desktop-*
+          age -r "$RECIPIENT" -o "$RUNNER_TEMP/Braid-macos-arm64.zip.age" Braid-*-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.recipient != ''
+        with:
+          name: Braid-macos-arm64-encrypted
+          path: ${{ runner.temp }}/Braid-macos-arm64.zip.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
