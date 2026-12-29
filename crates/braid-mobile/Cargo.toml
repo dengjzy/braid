@@ -1,0 +1,20 @@
+[package]
+name="braid-mobile"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+
+[lib]
+crate-type=["staticlib","cdylib","rlib"]
+
+[dependencies]
+anyhow.workspace=true
+tempfile="3"
+serde_yaml.workspace=true
+braid-core = {path="../braid-core",features=["embedded"]}
+tokio.workspace=true
+serde_json.workspace=true
+rustls = {version="0.23",default-features=false,features=["aws_lc_rs","std"]}
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni="0.21"

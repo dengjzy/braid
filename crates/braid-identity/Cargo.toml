@@ -1,0 +1,21 @@
+[package]
+name = "braid-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+zerotier = ["dep:ed25519-dalek", "dep:sha2", "dep:salsa20", "dep:hex", "dep:tempfile"]
+netbird = ["dep:crypto_box"]
+
+[dependencies]
+anyhow.workspace = true
+rand.workspace = true
+x25519-dalek.workspace = true
+zeroize = "1"
+ed25519-dalek = {workspace=true, optional=true}
+sha2 = {workspace=true, optional=true}
+hex = {workspace=true, optional=true}
+salsa20 = {version="0.10", optional=true}
+tempfile = {version="3", optional=true}
+crypto_box = {version="0.9", optional=true}

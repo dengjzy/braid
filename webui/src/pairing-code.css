@@ -1,0 +1,23 @@
+.pair-code { display:block; width:min(100%,248px); height:auto; margin:0 auto; border-radius:12px; }
+.pair-input { display:block; box-sizing:border-box; margin-top:8px; width:100%; min-height:72px; padding:10px; border:1px solid var(--braid-line); border-radius:8px; color:inherit; background:transparent; resize:vertical; }
+.ticket-dialog .settings-tabs { flex-direction:row; flex-wrap:wrap; }
+.pair-start, .pair-check { display:grid; gap:10px; margin-top:16px; }
+.pair-start .muted,.pair-start summary { font-size:13px; line-height:1.6; }
+.pair-start summary { color:var(--braid-accent); cursor:pointer; }
+.pair-steps { list-style:none; padding:0; display:grid; gap:9px; margin:0 0 6px; }
+.pair-steps li { display:flex; align-items:baseline; gap:9px; counter-increment:step; }
+.pair-steps li::before {
+  content:counter(step); flex:none; text-align:center; background:var(--braid-surface-subtle);
+  width:24px; line-height:24px; border-radius:50%; font-size:13px; font-weight:650; color:var(--braid-accent);
+}
+.pair-check h2 {
+  text-align:center; font:600 30px/2.2 var(--braid-mono,monospace); letter-spacing:.22em;
+  background:var(--braid-surface-subtle); border-radius:12px;
+}
+.ticket-dialog .pair-actions { margin-top:6px; }
+.ticket-dialog .pair-actions button { min-height:44px; justify-content:center; flex:1 0 auto; }
+.ticket-dialog .pair-actions button.primary { flex-grow:2; }
+.online-choice { display:flex;align-items:center;gap:8px;margin:10px 0;font-size:14px; }
+.online-pair { display:grid;gap:10px;padding:12px;border:1px solid var(--braid-line);border-radius:12px;margin:10px 0;font-size:13px; }
+.online-pair label { display:grid;gap:4px; }
+.online-pair input,.online-pair select { min-width:0;width:100%;box-sizing:border-box;padding:8px;color:inherit;background:transparent;border-radius:8px;border:1px solid var(--braid-line); }

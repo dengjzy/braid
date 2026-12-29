@@ -1,0 +1,76 @@
+name: Publication checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B tests/publication.py --history
+      - run: python3 -B tests/test_publication.py
+      - run: python3 -B tests/test_webui_licenses.py
+      - run: python3 -B -m unittest bundle.test_desktop bundle.test_notices
+      - run: python3 -B tests/test_wan.py
+
+  licenses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - x86_64-pc-windows-gnu
+          - aarch64-apple-darwin
+          - aarch64-linux-android
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Offline cross-target resolution also consults host-only packages.
+      - run: cargo fetch --locked
+      - name: Check locked runtime notices offline
+        shell: bash
+        run: |
+          if [[ "$TARGET" == aarch64-linux-android ]]; then
+            python3 -B mobile/android/notices.py --check "$TARGET"
+          else
+            profiles=$(python3 -B -c 'from bundle.dependencies import PROFILES; print(*PROFILES)')
+            for profile in $profiles; do
+              echo "Checking $profile"
+              python3 -B bundle/dependencies.py --strict --profile "$profile" --target "$TARGET"
+            done
+          fi
+
+  pages:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [files, licenses]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "@ui-sdk/core": {"version": "0.1.0-beta.24", "notices": ["ui-sdk.txt"]},
+    "@ui-sdk/react": {"version": "0.1.0-beta.24", "notices": ["ui-sdk.txt"]},
+    "jsqr": {"version": "1.4.0", "notices": ["jsqr.txt"]},
+    "qrcode.react": {"version": "4.2.0", "notices": ["qrcode.react.txt", "qrcodegen.txt"]},
+    "react": {"version": "19.1.0", "notices": ["react.txt"]},
+    "react-dom": {"version": "19.1.0", "notices": ["react.txt"]}
+  },
+  "sha256": {
+    "jsqr.txt": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+    "qrcode.react.txt": "908a4454d01d77cd6a0ae1eea0bafaa74a2e3befdbc4b7b714de2499a22351ce",
+    "qrcodegen.txt": "599db1239531f756b57da2da2b5f383f48fa38dfca4af854909b0eb4f960d95e",
+    "react.txt": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+    "ui-sdk.txt": "85dc930b9f77edd477ceddd7658dd3a4bb4411186718d19e137a7a5724ee7007"
+  }
+}

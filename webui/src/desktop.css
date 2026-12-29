@@ -1,0 +1,89 @@
+:root {
+  --braid-max: 1340px;
+  --braid-bg: light-dark(#f5f7fb,#101521);
+  --braid-surface: light-dark(#fff,#161f30);
+  --braid-surface-subtle: light-dark(#f4f7fc,#1d293e);
+  --braid-hover: light-dark(#ebf1fb,#26344d);
+  --braid-line: light-dark(#e3e9f3,#2c3b53);
+  --braid-text: light-dark(#182338,#edf4ff);
+  --braid-muted: light-dark(#596b86,#acbbd2);
+  --braid-accent: light-dark(#305fea,#98b4ff);
+  --braid-accent-soft: light-dark(#e8efff,#253c69);
+  --braid-line-strong: light-dark(#bccae0,#526486);
+  --braid-primary-strand: var(--braid-accent);
+  --braid-primary-strand-soft: var(--braid-accent-soft);
+  --braid-primary-flow: light-dark(#85cfb7,#bcf8e8);
+  --braid-topo-node: var(--braid-surface);
+  --braid-topo-active: var(--braid-accent-soft);
+  --braid-radius: 13px;
+  --braid-radius-sm: 8px;
+}
+.wordmark { display:flex; align-items:center; gap:10px; font-size:22px; font-weight:720; letter-spacing:-.8px }
+.wordmark svg { flex: none }
+.topbar-inner { min-height:60px }
+.topbar .main-tabs [data-slot="tabs-tab"] { font: 550 14px var(--braid-sans); padding-inline:16px; border-radius:8px }
+.topbar .top-add-btn { background:#305fea; border:0; color:white; border-radius:9px; padding:10px 16px; font-weight:600 }
+.pair-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px }
+.pair-hint { margin:12px 0; padding:12px; background:var(--braid-accent-soft); border-radius:9px; color:var(--braid-text) }
+.topbar .wordmark {
+  background: none;
+  color: var(--braid-text);
+  border: 0;
+  padding: 0;
+  font-family: inherit;
+  border-radius: 10px;
+}
+.topbar .main-tabs [data-slot="tabs-tab"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding-inline: 14px;
+  white-space: nowrap;
+}
+.topbar .main-tabs [data-slot="tabs-tab"][data-selected] {
+  background: var(--braid-accent-soft);
+  color: var(--braid-accent);
+  border-color: transparent;
+  font-weight: 650;
+}
+.topbar .main-tabs svg, .topbar .top-actions svg { width: 17px; height: 17px; flex: none }
+.topbar .top-actions button { min-height: 36px; min-width: 36px; border-radius: 10px }
+.topbar .top-add-btn {
+  font: 600 14px var(--braid-sans);
+  padding: 9px 14px;
+  white-space: nowrap;
+}
+.topbar .top-add-btn:hover { background: #204fda }
+.shell-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 16px;
+}
+.shell-identity .brand-title {
+  font: 600 14px var(--braid-sans);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.shell-identity .local-note-chip { display: block; min-width: 38px }
+@media (width < 1020px) {
+  .topbar .topbar-inner { grid-template-columns: auto minmax(0,1fr) auto; gap: 10px }
+  .topbar .main-tabs [data-slot="tabs-tab"] { padding-inline: 9px }
+  .topbar .command-trigger kbd { display: none }
+}
+@media (width < 820px) {
+  .topbar .topbar-inner { grid-template-columns: minmax(0,1fr) auto; padding-block: 10px 6px }
+  .topbar .top-nav { grid-column: 1 / -1; order: 3; border-top: 0; padding-top: 0 }
+  .topbar .main-tabs { width: 100% }
+  .topbar .main-tabs [data-slot="tabs-tab"] { flex: 1; justify-content: center; padding-inline: 3px; gap: 4px }
+  .topbar .brand-cluster { display: flex }
+  .topbar .top-actions { gap: 3px }
+}
+@media (width < 430px) {
+  .topbar .top-add-btn { padding-inline: 9px }
+  .topbar .top-add-btn span { display: none }
+  .topbar .main-tabs svg { display: none }
+  .topbar .wordmark { font-size: 19px; gap: 6px }
+}

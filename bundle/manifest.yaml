@@ -1,0 +1,12 @@
+version: "__VERSION__"
+os: __OS__
+arch: amd64
+target: __OS__-x86_64
+rust_target: __TARGET__
+embedded: true
+components:
+  braid:
+    version: "__VERSION__"
+    path: bin/__EXE__
+    size: __SIZE__
+    sha256: "__SHA256__"

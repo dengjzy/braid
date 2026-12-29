@@ -1,0 +1,6 @@
+# Keep the reviewed upstream bytes identical on Windows and Unix.
+licenses/upstream/*.txt -text
+webui/licenses/*.txt -text
+# This original MIT file ends with an extra line.
+licenses/upstream/encoding_index_tests-LICENSE.txt whitespace=-blank-at-eof
+.githooks/* text eol=lf

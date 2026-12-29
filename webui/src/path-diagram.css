@@ -1,0 +1,196 @@
+.ub-diagram {
+  --route-blue: light-dark(#305fea, #94b4ff);
+  --route-teal: light-dark(#078576, #55d5bd);
+  --route-muted: light-dark(#566680, #a4b5d3);
+  --route-white: light-dark(#fff, #1a253a);
+  container: ub-diagram / inline-size;
+  width: 100%;
+  min-width: 0;
+  color: light-dark(#182338, #eef4fd);
+  border: 1px solid light-dark(#dbe6ff, #303e5a);
+  border-radius: 18px;
+  background:
+    radial-gradient(circle at 10px 10px, light-dark(#9db7e766, #a7bce32b) .85px, transparent 1px) 0 0 / 16px 16px,
+    linear-gradient(light-dark(#f5f9ff, #192239), light-dark(#ecf2ff, #151e32));
+}
+
+.ub-diagram-stage {
+  --endpoint-center: min(19.8cqw, 184px);
+  --device-width: min(23.5cqw, 152px);
+  --wire-inset: calc(var(--endpoint-center) + var(--device-width) * .49);
+  height: 232px;
+  position: relative;
+}
+
+.ub-diagram-tools,
+.ub-diagram-tools > * {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ub-diagram-tools {
+  justify-content: space-between;
+  padding: 9px 13px;
+  color: var(--route-muted);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.ub-diagram-tools svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ub-diagram-tools button {
+  color: var(--route-blue);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  padding: 7px;
+  border-radius: 8px;
+}
+
+.ub-diagram-tools button:hover {
+  background: light-dark(#305fea12, #94b4ff22);
+}
+
+.ub-diagram-end {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  width: calc(var(--endpoint-center) * 2);
+  text-align: center;
+}
+
+.ub-diagram-end[data-local="true"] { left: 0; right: auto; }
+
+.ub-diagram-end > svg {
+  display: block;
+  width: var(--device-width);
+  height: auto;
+  margin-inline: auto;
+}
+
+.ub-diagram-end > div {
+  position: absolute;
+  top: calc(100% + 8px);
+  inset-inline: 6px;
+  line-height: 1.45;
+}
+
+.ub-diagram-end strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 610;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ub-diagram-end span {
+  color: var(--route-muted);
+  font-size: 12px;
+}
+
+.ub-diagram-wires {
+  position: absolute;
+  inset-inline: var(--wire-inset);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--route-blue);
+  height: 54px;
+}
+
+.ub-diagram-wires[data-tone="idle"] { color: var(--route-muted); }
+.ub-diagram-wires[data-tone="backup"],
+.ub-diagram-wires .ub-diagram-backup { color: var(--route-teal); }
+
+.ub-diagram-wires::before,
+.ub-diagram-wires::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2.5px solid currentColor;
+  background: var(--route-white);
+  z-index: 1;
+}
+.ub-diagram-wires::before { left: -5px; }
+.ub-diagram-wires::after { right: -5px; }
+
+.ub-diagram-wires svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.ub-diagram-wires path {
+  stroke: currentColor;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.ub-diagram-pill {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 30px;
+  max-width: calc(100% - 16px);
+  padding: 4px 11px;
+  color: inherit;
+  font: inherit;
+  font-weight: 560;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border-radius: 18px;
+  background: var(--route-white);
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  box-shadow: 0 2px 4px color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.ub-diagram-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ub-diagram-pill > span + span { flex-shrink: 0; max-width: 60%; }
+.ub-diagram-pill[data-backup="true"] { color: var(--route-teal); }
+.ub-diagram-wires[data-dual="true"] .ub-diagram-pill[data-backup="false"] { top: 0; }
+.ub-diagram-wires[data-dual="true"] .ub-diagram-pill[data-backup="true"] { top: 100%; }
+
+button.ub-diagram-pill::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+button.ub-diagram-pill:hover { border-color: currentColor; }
+.ub-diagram button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+@container ub-diagram (width < 560px) {
+  .ub-diagram-stage { height: 198px; }
+  .ub-diagram-end strong { font-size: 12px; }
+  .ub-diagram-wires { height: 46px; }
+  .ub-diagram-pill { padding: 4px 8px; gap: 5px; font-size: 11.5px; }
+}
+
+@container ub-diagram (width < 414px) {
+  .ub-diagram-end strong { font-size: 11px; }
+  .ub-diagram-pill > span:not(:only-child):first-child { display: none; }
+  .ub-diagram-pill > span + span { flex-shrink: 1; max-width: none; }
+}

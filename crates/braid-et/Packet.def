@@ -1,0 +1,15 @@
+; WinPcap API symbols referenced by pnet_datalink on Windows.
+LIBRARY Packet.dll
+EXPORTS
+    PacketAllocatePacket
+    PacketCloseAdapter
+    PacketFreePacket
+    PacketGetAdapterNames
+    PacketInitPacket
+    PacketOpenAdapter
+    PacketReceivePacket
+    PacketSendPacket
+    PacketSetBuff
+    PacketSetHwFilter
+    PacketSetMinToCopy
+    PacketSetReadTimeout

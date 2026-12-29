@@ -1,0 +1,253 @@
+{
+  "boringtun-easytier 0.6.1": [
+    {
+      "file": "upstream/boringtun-easytier-LICENSE.txt",
+      "sha256": "6dbef24708bad8c727bd80cca58ba8aa1637cdcb2cc6e9a31ea49235717e9391",
+      "source": "https://raw.githubusercontent.com/EasyTier/boringtun/431e8c49567c7c870e96d2d07770cff078e010cb/LICENSE.md"
+    }
+  ],
+  "bounded-integer 0.5.8": [
+    {
+      "file": "upstream/bounded-integer-ISC.txt",
+      "sha256": "9d4fbd15dc53c8f831dd5892b89d13f65d4e14e1e4636c58f493068afaafd52f",
+      "source": "https://raw.githubusercontent.com/Kestrer/bounded-integer/37347e6d2cb8613fee7ef17493661452e4b1a254/LICENCE"
+    }
+  ],
+  "cesu8 1.1.0": [
+    {
+      "file": "upstream/cesu8-lib-notice.txt",
+      "sha256": "869f33d1c6a0c94b3200413d8c9ebdfe50351d7f69b250962758400b0d295f3d",
+      "source": "https://static.crates.io/crates/cesu8/cesu8-1.1.0.crate#src/lib.rs:L1-L8"
+    },
+    {
+      "file": "upstream/cesu8-unicode-notice.txt",
+      "sha256": "26b6be649244dcf3ade7fc02879afa87529f8da2214ecc4d24f7ef0d591601fd",
+      "source": "https://static.crates.io/crates/cesu8/cesu8-1.1.0.crate#src/unicode.rs:L1-L8"
+    },
+    {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "encoding-index-japanese 1.20141219.5": [
+    {
+      "file": "upstream/encoding-index-notice.txt",
+      "sha256": "5ad1c94e426ee11e349c94335e5263bdae1cb9de1ac384fa97a0ad92e05aa2ee",
+      "source": "https://static.crates.io/crates/encoding-index-japanese/encoding-index-japanese-1.20141219.5.crate#lib.rs:L1-L4"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "encoding-index-korean 1.20141219.5": [
+    {
+      "file": "upstream/encoding-index-notice.txt",
+      "sha256": "5ad1c94e426ee11e349c94335e5263bdae1cb9de1ac384fa97a0ad92e05aa2ee",
+      "source": "https://static.crates.io/crates/encoding-index-korean/encoding-index-korean-1.20141219.5.crate#lib.rs:L1-L4"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "encoding-index-simpchinese 1.20141219.5": [
+    {
+      "file": "upstream/encoding-index-notice.txt",
+      "sha256": "5ad1c94e426ee11e349c94335e5263bdae1cb9de1ac384fa97a0ad92e05aa2ee",
+      "source": "https://static.crates.io/crates/encoding-index-simpchinese/encoding-index-simpchinese-1.20141219.5.crate#lib.rs:L1-L4"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "encoding-index-singlebyte 1.20141219.5": [
+    {
+      "file": "upstream/encoding-index-notice.txt",
+      "sha256": "5ad1c94e426ee11e349c94335e5263bdae1cb9de1ac384fa97a0ad92e05aa2ee",
+      "source": "https://static.crates.io/crates/encoding-index-singlebyte/encoding-index-singlebyte-1.20141219.5.crate#lib.rs:L1-L4"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "encoding-index-tradchinese 1.20141219.5": [
+    {
+      "file": "upstream/encoding-index-notice.txt",
+      "sha256": "5ad1c94e426ee11e349c94335e5263bdae1cb9de1ac384fa97a0ad92e05aa2ee",
+      "source": "https://static.crates.io/crates/encoding-index-tradchinese/encoding-index-tradchinese-1.20141219.5.crate#lib.rs:L1-L4"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "encoding_index_tests 0.1.4": [
+    {
+      "file": "upstream/encoding_index_tests-notice.txt",
+      "sha256": "c699738bdf5c963ea0ade4ac62006b41517f518407ac9f10e575c2a4e1901a2e",
+      "source": "https://raw.githubusercontent.com/lifthrasiir/rust-encoding/46ced9556ee23d84f9ed76604f8bcaee5cf27918/src/index/tests/index_tests.rs#L1-L3"
+    },
+    {
+      "file": "upstream/encoding_index_tests-LICENSE.txt",
+      "sha256": "f35cb7760b1baf8636c53bf8fb1ffa1e7346d683c4de7788fae78c7de2d26b84",
+      "source": "https://raw.githubusercontent.com/lifthrasiir/rust-encoding/46ced9556ee23d84f9ed76604f8bcaee5cf27918/LICENSE.txt"
+    },
+    {
+      "file": "upstream/CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.26.0/text/CC0-1.0.txt"
+    }
+  ],
+  "etherparse 0.19.1": [
+    {
+      "file": "upstream/etherparse-LICENSE-APACHE.txt",
+      "sha256": "affcd3a3acd2a70d6405c6a5088413da8f97b91f5074ae313fbaa2ec4b45b19f",
+      "source": "https://raw.githubusercontent.com/JulianSchmid/etherparse/0c6134ae3c1642cd32ee4332a03ac18fe48da170/LICENSE-APACHE"
+    },
+    {
+      "file": "upstream/etherparse-LICENSE-MIT.txt",
+      "sha256": "4be7e6a9b3e7293807bbebfd081941c2d87fa445733e1ad0a9fc6efbc4f3029a",
+      "source": "https://raw.githubusercontent.com/JulianSchmid/etherparse/0c6134ae3c1642cd32ee4332a03ac18fe48da170/LICENSE-MIT"
+    }
+  ],
+  "is 0.12.1": [
+    {
+      "file": "upstream/is-LICENSE-MIT.txt",
+      "sha256": "5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b",
+      "source": "https://raw.githubusercontent.com/algesten/str0m/6b996d994df0f333c943e77fba2cc35ee484cabe/LICENSE-MIT.txt"
+    }
+  ],
+  "kameo_actors 0.6.1": [
+    {
+      "file": "upstream/kameo_actors-LICENSE-APACHE.txt",
+      "sha256": "1d615acc7b189672939505e2407c81d41a4f4a56c2b1d5d8eaaae2cee68b4475",
+      "source": "https://raw.githubusercontent.com/tqwewe/kameo/9a35f4b9e73792d0e9057df6180d41df615d46dd/LICENSE-APACHE"
+    },
+    {
+      "file": "upstream/kameo_actors-LICENSE-MIT.txt",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "source": "https://raw.githubusercontent.com/tqwewe/kameo/9a35f4b9e73792d0e9057df6180d41df615d46dd/LICENSE-MIT"
+    }
+  ],
+  "precis-core 0.1.11": [
+    {
+      "file": "upstream/precis-core-notice.txt",
+      "sha256": "6cc8687050d4c0a99e478746c554f5af6d468f43586db48db183a0f699aa0ab7",
+      "source": "https://static.crates.io/crates/precis-core/precis-core-0.1.11.crate#README.md:L29-L33"
+    },
+    {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "precis-profiles 0.1.13": [
+    {
+      "file": "upstream/precis-profiles-notice.txt",
+      "sha256": "6cc8687050d4c0a99e478746c554f5af6d468f43586db48db183a0f699aa0ab7",
+      "source": "https://static.crates.io/crates/precis-profiles/precis-profiles-0.1.13.crate#README.md:L39-L43"
+    },
+    {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "prost-reflect 0.14.7": [
+    {
+      "file": "upstream/prost-reflect-LICENSE-APACHE.txt",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "source": "https://raw.githubusercontent.com/andrewhickman/prost-reflect/71c4c98d7565dfc30f76ebc7daaa139a443419e6/LICENSE-APACHE"
+    },
+    {
+      "file": "upstream/prost-reflect-LICENSE-MIT.txt",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "source": "https://raw.githubusercontent.com/andrewhickman/prost-reflect/71c4c98d7565dfc30f76ebc7daaa139a443419e6/LICENSE-MIT"
+    }
+  ],
+  "prost-wkt-types 0.6.1": [
+    {
+      "file": "upstream/prost-wkt-types-LICENSE.txt",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "source": "https://raw.githubusercontent.com/fdeantoni/prost-wkt/204e4430a6e4e1904730309893024000e5ee87f0/LICENSE"
+    }
+  ],
+  "protobuf-support 3.2.0": [
+    {
+      "file": "upstream/protobuf-support-LICENSE.txt",
+      "sha256": "97647e63047ef75a82ee2928b335df94f45c87e08777dc033393c73294f3a57a",
+      "source": "https://raw.githubusercontent.com/stepancheg/rust-protobuf/7155092f3df112159d55132081937e1fe5c30490/LICENSE.txt"
+    }
+  ],
+  "quoted-string-parser 0.1.0": [
+    {
+      "file": "upstream/quoted-string-parser-notice.txt",
+      "sha256": "60a67eb58007cad93595dd8b446f871b43f771c2387613158e174f32af7c3b5f",
+      "source": "https://static.crates.io/crates/quoted-string-parser/quoted-string-parser-0.1.0.crate#README.md:L62-L67"
+    },
+    {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "rust-i18n-support 3.1.5": [
+    {
+      "file": "upstream/rust-i18n-support-LICENSE.txt",
+      "sha256": "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5",
+      "source": "https://raw.githubusercontent.com/longbridge/rust-i18n/5624dcb1dd62c9b1a8eae5e9a10b957fd5932ff1/LICENSE"
+    }
+  ],
+  "str0m-proto 0.8.0": [
+    {
+      "file": "upstream/str0m-proto-LICENSE-MIT.txt",
+      "sha256": "5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b",
+      "source": "https://raw.githubusercontent.com/algesten/str0m/5f2183ce7c67117cd1960dfeb11bed11fc188b66/LICENSE-MIT.txt"
+    }
+  ],
+  "stun-rs 0.1.11": [
+    {
+      "file": "upstream/stun-rs-LICENSE.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "source": "https://raw.githubusercontent.com/sancane/rustun/ad8d26631df829c65d596d8689e2c27786524a99/LICENSE"
+    }
+  ],
+  "winapi-x86_64-pc-windows-gnu 0.4.0": [
+    {
+      "file": "upstream/winapi-lib.txt",
+      "sha256": "9b0a59b4c5af60f46f79d2adbe433e07189d076972b8d33e9abca077dc10ccf7",
+      "source": "https://static.crates.io/crates/winapi-x86_64-pc-windows-gnu/winapi-x86_64-pc-windows-gnu-0.4.0.crate#src/lib.rs:L1-L6"
+    },
+    {
+      "file": "upstream/winapi-build.txt",
+      "sha256": "72f9dd4f441e55dbd746f776e04290d076584f469e9d0c964b152bf909029ad3",
+      "source": "https://static.crates.io/crates/winapi-x86_64-pc-windows-gnu/winapi-x86_64-pc-windows-gnu-0.4.0.crate#build.rs:L1-L6"
+    },
+    {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "yasna 0.5.2": [
+    {
+      "file": "upstream/yasna-LICENSE-APACHE.txt",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "source": "https://raw.githubusercontent.com/qnighy/yasna.rs/b7e65f9a4c317494cce2d18ea02b3d6eaaea7985/LICENSE-APACHE"
+    },
+    {
+      "file": "upstream/yasna-LICENSE-MIT.txt",
+      "sha256": "2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16",
+      "source": "https://raw.githubusercontent.com/qnighy/yasna.rs/b7e65f9a4c317494cce2d18ea02b3d6eaaea7985/LICENSE-MIT"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+name: Braid
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_ENTITLEMENTS: Braid.entitlements
+targets:
+  Braid:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.braidmesh.app
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        CFBundleDisplayName: Braid
+    dependencies:
+      - target: Tunnel
+        embed: true
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Extension]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.braidmesh.app.Tunnel
+      SWIFT_OBJC_BRIDGING_HEADER: Extension/Core.h
+      LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../../target/aarch64-apple-ios/release"
+      OTHER_LDFLAGS: "$(inherited) -lbraid_mobile -lc++ -lz -framework Security -framework SystemConfiguration -framework Network -framework CoreFoundation -framework CoreServices"
+    info:
+      path: Extension/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Provider
