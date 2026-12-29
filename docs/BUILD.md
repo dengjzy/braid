@@ -15,8 +15,10 @@ can affect every channel.
 
 To create a complete single-binary desktop download with the system browser,
 use the [archive and size check](SIZE.md). This packages all six channels,
-the inline panel, launchers, notices and offline guides. The optional Rune
-client has a separate build and is excluded from the default archive.
+the inline panel, launchers, notices and offline guides. A clean Git build
+also exports the matching source archive beside the desktop download.
+Follow the [relinking guide](RELINKING.md) for replacement builds and
+external dependency sources. The optional Rune client builds separately.
 After UI changes run `pnpm --dir webui build` first. Verify the embedded
 page with `python3 tests/agent.py UB-UI --json`.
 
@@ -24,6 +26,7 @@ From this directory on x86-64 GNU/Linux, build the CLI with its linked engines
 or assemble a release directory for Linux or Windows x64.
 
 ```sh
+cargo fetch --locked
 cargo build --locked -p braid-cli --features embedded --bin braid
 bundle/build.sh
 bundle/build.sh --target x86_64-pc-windows-gnu
@@ -202,22 +205,26 @@ exit routes. Other VPNs and system proxy settings are left unchanged.
 
 ## Licensing
 
-Braid's own code uses [MIT](../LICENSE). For a desktop build with Direct and
-all three cloud providers, select `cloud`. The embedded profile also links
-EasyTier. See [channel profiles](CHANNEL_PROFILES.md) and the
-[redistribution checklist](../THIRD_PARTY_NOTICES.md) before publishing.
+Braid's own code uses [MIT](../LICENSE). The standard six-channel
+`embedded` profile statically links EasyTier under LGPLv3. Keep the
+[third-party notices](../THIRD_PARTY_NOTICES.md) and the matching source
+available. See [channel profiles](CHANNEL_PROFILES.md) for optional builds.
 
 For each target run the offline dependency check after fetching the locked
 dependencies. Keep the generated material with the corresponding archive.
 
 ```sh
-python3 -B bundle/dependencies.py --strict --profile cloud --target x86_64-unknown-linux-gnu \
+mkdir -p target
+python3 -B bundle/dependencies.py --strict --profile embedded --target x86_64-unknown-linux-gnu \
   --output target/CARGO-DEPENDENCIES.tsv --notices target/THIRD-PARTY-LICENSES.txt
 ```
 
-The strict check stops on incomplete runtime notices. Review native assets
-and package matching sources and relink instructions separately. The check
-covers Cargo normal dependencies for one target and feature set.
+The strict check stops on incomplete runtime notices for the selected
+target and feature set. For a separate source export run
+`python3 -B bundle/relink.py --output ../source-check` from the clean
+release checkout. Add `--verify` to rebuild the host executable with a
+modified EasyTier marker. Review native assets and test actual execution
+on each target before publishing.
 
 Before committing, stage the intended files and run
 `python3 -B tests/publication.py --pre-commit` with Python 3.11 or later.

@@ -21,6 +21,14 @@ for dir in "$@"; do
   mkdir "$folder"
   cp -a "$dir/." "$folder/"
   python3 -B "$root/bundle/release.py" check "$folder" "$os"
+  if ! grep -q '^Local preview only' "$folder/SOURCE.md"; then
+    rev=$(python3 -B "$root/bundle/release.py" revision)
+    grep -Fq "Braid-source-$rev.tar.gz" "$folder/SOURCE.md" || {
+      echo "Build and archive the same clean source revision." >&2
+      exit 1
+    }
+    python3 -B "$root/bundle/relink.py" --output "$out" >/dev/null
+  fi
   find "$folder" -exec touch -d @315532800 {} +
   cd "$folder"
   7z a -bd -tzip -mx=9 -mfb=258 -mpass=5 "$out/$name.zip" . >/dev/null

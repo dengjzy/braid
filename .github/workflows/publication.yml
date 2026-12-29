@@ -14,8 +14,9 @@ jobs:
       - run: python3 -B tests/publication.py --history
       - run: python3 -B tests/test_publication.py
       - run: python3 -B tests/test_webui_licenses.py
-      - run: python3 -B -m unittest bundle.test_desktop bundle.test_notices
+      - run: python3 -B -m unittest bundle.test_desktop bundle.test_notices bundle.test_relink
       - run: python3 -B tests/test_wan.py
+      - run: python3 -B bundle/relink.py --output "$RUNNER_TEMP/source"
 
   licenses:
     runs-on: ubuntu-latest
@@ -48,6 +49,18 @@ jobs:
               python3 -B bundle/dependencies.py --strict --profile "$profile" --target "$TARGET"
             done
           fi
+
+  relink:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo fetch --locked
+      - run: python3 -B bundle/relink.py --output "$RUNNER_TEMP/relink" --verify
 
   pages:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

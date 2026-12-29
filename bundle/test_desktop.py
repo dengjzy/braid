@@ -124,7 +124,14 @@ class DesktopTests(unittest.TestCase):
             self.assertIn(release.sha256(desktop.ROOT / "Cargo.lock"), source)
             self.assertIn("bundle/desktop.py", source)
             self.assertIn("vendor/easytier", source)
+            self.assertIn(f"Braid-source-{rev}.tar.gz", source)
             release.check_package(folder, "linux")
+            changes = folder / "EasyTier-CHANGES.md"
+            original = changes.read_bytes()
+            changes.write_text("not the reviewed notice")
+            with self.assertRaisesRegex(SystemExit, "Modified relinking"):
+                release.check_package(folder, "linux")
+            changes.write_bytes(original)
             companion.unlink()
             with self.assertRaisesRegex(SystemExit, "Missing"):
                 release.check_package(folder, "linux")

@@ -31,7 +31,7 @@ jobs:
           python3 -c 'import lzma, zlib'
 
       - name: Fetch locked dependencies
-        run: cargo fetch --locked --target aarch64-apple-darwin
+        run: cargo fetch --locked
 
       - name: Build and check the six-channel ZIP offline
         env:

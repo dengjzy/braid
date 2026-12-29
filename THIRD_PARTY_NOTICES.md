@@ -6,6 +6,15 @@ Earlier grants for previously distributed versions are unaffected. This choice
 covers Braid's original implementation. Dependencies, data and bundled binaries
 retain their own terms.
 
+**The six-channel Braid build uses EasyTier under the GNU Lesser General
+Public License, version 3.** You may modify its LGPL portions, relink Braid
+and reverse engineer the combined work to debug those modifications. See
+[LGPLv3](licenses/LGPL-3.0.txt) and [GPLv3](licenses/GPL-3.0.txt).
+Obtain the matching source with the binary. See `SOURCE.md` for the revision
+and [docs/RELINKING.md](docs/RELINKING.md) in the source tree for instructions.
+The desktop and Android packages include local copies named `RELINKING.md`
+and `EasyTier-CHANGES.md`.
+
 ## What is included
 
 Consult Cargo.lock and the target's CARGO-DEPENDENCIES.tsv for the versions
@@ -18,7 +27,7 @@ generated code, the UI, fonts, and native libraries separately.
 
 | Material | Origin and terms |
 | --- | --- |
-| EasyTier and its RPC build crate | EasyTier 2.6.4 at 8428a89, LGPLv3. Vendored under vendor/easytier with Braid integration and platform changes. The standalone CLI service manager is disabled for Braid. Windows packet driver binaries have been removed. |
+| EasyTier and its RPC build crate | [EasyTier 2.6.4](https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626), LGPLv3. Braid contributors modified the vendored library. See the [change notice dated 2026-12-30](vendor/easytier/BRAID-CHANGES.md) in the source tree. |
 | VNT and packet | [VNT at a82933a](https://github.com/vnt-dev/vnt/tree/a82933a), Apache-2.0. The vendored tree contains local integration changes. Keep upstream notices, license and change markings. |
 | Kameo | [0.21.1 upstream revision](https://github.com/tqwewe/kameo/tree/9a35f4b9e73792d0e9057df6180d41df615d46dd), MIT or Apache-2.0. Braid includes a local actor lifecycle fix. Both license texts are in vendor/kameo. |
 | netdev, nix | Local platform adaptations under MIT. See licenses/netdev-MIT.txt and licenses/nix-MIT.txt. |
@@ -31,30 +40,29 @@ generated code, the UI, fonts, and native libraries separately.
 
 ## Distribution steps by build
 
-The cloud profile includes Direct, Tailscale, NetBird and ZeroTier. It excludes
-EasyTier and WinDivert. The default embedded build adds EasyTier and VNT.
-The rust-only and easytier profiles also include EasyTier. The mobile library
-uses embedded. Selecting a profile affects the binary. A source archive
-that includes vendor still contains upstream material under its original terms.
+The default `embedded` desktop profile includes Direct, Tailscale, NetBird,
+ZeroTier, EasyTier and VNT. The mobile library also selects `embedded`.
+The `rust-only` and `easytier` profiles include EasyTier. The root workspace
+builds EasyTier without its CLI service manager, TUN and fake TCP features.
+These Braid builds exclude WinDivert, including on Windows. Reassess the
+dependencies if enabling those features or building a standalone workspace.
+The `cloud` profile omits EasyTier and VNT. Source archives containing
+`vendor/` retain upstream terms regardless of the binary profile.
 
 * For MPL-2.0 components provide the covered files, including changes, under
   MPL-2.0 and tell recipients where to obtain that source. Keep the matching
   upstream revisions available. See licenses/MPL-2.0.txt.
-* The embedded EasyTier library is statically linked. The applicable Windows
-  build can also link WinDivert components. Recipients may modify the LGPL
-  portions and reverse engineer to debug those modifications. Supply the
-  notices, licenses/GPL-3.0.txt and licenses/LGPL-3.0.txt with these builds.
-  Under LGPLv3 section 4(d)(0), provide the Minimal Corresponding Source and
-  Corresponding Application Code on terms allowing recombination or relinking.
-  Include required installation information where applicable.
-* For the exact release revision supply the source, vendored changes, locks,
-  patches, UI inputs, build scripts, toolchain versions and flags with the
-  release. Include the necessary dependency sources or equivalent materials.
-  Verify the recorded build command in a clean checkout, then repeat with a
-  compatible replacement of vendor/easytier. Check that the resulting binary
-  works with the modified library. Follow the same procedure for any other
-  statically linked LGPL library. A local preview without matching source
-  information is for testing only.
+* Braid statically links EasyTier. Supply both GNU license texts and the
+  notices with every such binary. Under LGPLv3 section 4(d)(0), provide
+  the Minimal Corresponding Source and Corresponding Application Code
+  on terms allowing recombination and relinking. Include any required
+  installation information. For downloads, follow GPLv3 section 6(d).
+* Publish `Braid-source-<full-commit>.tar.gz` and clear access instructions
+  for any necessary external sources alongside the binary at no extra
+  charge. The archive covers tracked inputs. Registry and Git dependency
+  sources are separate. Maintain their availability. Provide toolchain
+  versions and build flags. Verify that recipients can rebuild, install
+  and run with a compatible modified library on each target.
 * Retain copyright, attribution, disclaimer, modification and applicable
   NOTICE files. The Apache license text is in licenses/Apache-2.0.txt.
 

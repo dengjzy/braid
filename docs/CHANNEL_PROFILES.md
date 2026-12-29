@@ -16,17 +16,21 @@ Direct 无法保证跨 NAT 直连。额外通道需要配置对应网络。Windo
 
 ## 许可与发行选择
 
-Braid 自有代码采用 MIT。验证三家云通道时推荐使用 `cloud`，在 Linux 和 Windows 上均不链接 EasyTier 和 WinDivert。只需 Direct 时用 `minimal`。两个组合依然使用第三方库，包括文件级的 MPL 组件。发布时要保留声明并提供相应源文件。完整源码包仍包含 vendor 目录。
+首选发行版本为六通道 `embedded`。Braid 自有代码采用 MIT，静态链接的 EasyTier 保留 LGPLv3。根工作区只启用 EasyTier 的 `wireguard` 和 `websocket` 功能，Windows 也不引入 WinDivert。系统隧道使用独立的 Wintun 驱动。
 
-`embedded`、`easytier`、`rust-only` 包含静态链接的 LGPL 组件，保留这些功能需要随对应版本提供源码和重新链接条件。签名和发布前按[第三方许可说明](../THIRD_PARTY_NOTICES.md)逐项核对。
+`embedded`、`easytier`、`rust-only` 和移动库包含 EasyTier。按[重新链接指南](RELINKING.md)提供同一修订的源码、构建脚本、所需外部依赖及修改后重建和安装说明。每个目标都要验证替换后可以运行。签名和发布前按[第三方许可说明](../THIRD_PARTY_NOTICES.md)逐项核对。
+
+只需 Direct 和三家云通道时可用 `cloud`，只需 Direct 时可用 `minimal`。两者均不包含 EasyTier，仍需保留适用的第三方声明并提供 MPL 覆盖的源文件。完整源码包中的 `vendor/` 保留各上游许可。
 
 ## 构建
 
 在 x86_64 GNU/Linux 的仓库根目录运行。交叉编译 Windows 需要 MinGW-w64 POSIX 和对应 Rust target。EasyTier 需要 protoc。完整构建依赖见[开发者构建](BUILD.md)。
 
 ```sh
+cargo fetch --locked
+BRAID_CHANNELS=embedded bash bundle/build.sh
+BRAID_CHANNELS=embedded bash bundle/build.sh --target x86_64-pc-windows-gnu
 BRAID_CHANNELS=cloud bash bundle/build.sh
-BRAID_CHANNELS=cloud bash bundle/build.sh --target x86_64-pc-windows-gnu
 BRAID_CHANNELS=minimal bash bundle/build.sh
 BRAID_CHANNELS=vnt bash bundle/build.sh --target x86_64-pc-windows-gnu
 BRAID_CHANNELS=rust-only bash bundle/build.sh

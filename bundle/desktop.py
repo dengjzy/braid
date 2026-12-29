@@ -14,15 +14,15 @@ import zipfile
 import zlib
 
 if __package__:
-    from . import release
+    from . import release, relink
 else:
-    import release
+    import release, relink
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = "x86_64-unknown-linux-gnu"
 WINDOWS = "x86_64-pc-windows-gnu"
 MAC = "aarch64-apple-darwin"
-# v0.1.0 download bytes, compared in the same archive format.
+# Reference archive sizes in bytes, grouped by platform and format.
 TARGETS = {
     LINUX: ("linux", "x64", 10655212),
     WINDOWS: ("windows", "x64", 19381094),
@@ -144,8 +144,11 @@ def main():
     companion = out / release.NOTICE_FILE
     shutil.copyfile(folder / release.NOTICE_FILE, companion)
     archive = archive_package(folder, target)
+    artifacts = [archive, companion]
+    if rev != "local":
+        artifacts.append(relink.export(out, rev))
     (out / "SHA256SUMS").write_text("".join(
-        f"{release.sha256(path)}  {path.name}\n" for path in (archive, companion)))
+        f"{release.sha256(path)}  {path.name}\n" for path in artifacts))
     check_size(archive, baseline, args.budget_percent)
     # A UI rebuild may finish while the archive is being compressed.
     verify_panel(payload, (ROOT / "crates/braid-core/src/webui_page.html").read_bytes())

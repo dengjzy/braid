@@ -10,7 +10,7 @@ Give each device one private IP. Braid measures the paths between devices and ca
 
 Follow the [desktop build guide](docs/BUILD.md) to build all six channels from source for Linux, Windows or macOS. For Android and iOS, see the [mobile build guide](docs/MOBILE_RELEASES.md).
 
-[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+Braid's own code uses [MIT](LICENSE). The full build links EasyTier under LGPLv3. See [third-party notices](THIRD_PARTY_NOTICES.md) and [how to rebuild with a modified library](docs/RELINKING.md).
 
 ## Install with an AI agent
 

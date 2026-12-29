@@ -19,20 +19,23 @@ platform baseline. The default limit is 110% of that size, rounded down to whole
 
 ## Reproduce
 
-Use the [build prerequisites](BUILD.md) and Python 3.9+ with lzma support.
+Use the [build prerequisites](BUILD.md) and Python 3.11+ with lzma support.
 Cargo dependencies must already be cached for the target. After changing
 the WebUI, rebuild the checked-in page in `webui/` before packaging.
 Run from the repository root.
 
 ```sh
+# Prepare the locked inputs for the host and cross builds
+cargo fetch --locked
+
 # Linux x64 on Linux x64
-python3 bundle/desktop.py
+python3 -B bundle/desktop.py
 
 # Windows x64 from Linux x64 using MinGW-w64 POSIX
-python3 bundle/desktop.py --target x86_64-pc-windows-gnu --wintun /path/to/wintun
+python3 -B bundle/desktop.py --target x86_64-pc-windows-gnu --wintun /path/to/wintun
 
 # Apple Silicon on Apple Silicon with Xcode command line tools
-python3 bundle/desktop.py --target aarch64-apple-darwin
+python3 -B bundle/desktop.py --target aarch64-apple-darwin
 ```
 
 For Windows, supply the extracted Wintun 0.14.1 directory containing
@@ -48,7 +51,13 @@ branch filter and a single LZMA2 dictionary at preset 9. Allow about
 
 Each run creates a fresh `desktop-*` directory under `CARGO_TARGET_DIR`
 (default `target/ub-pack`). It contains the staged folder, archive, third-party notices and
-`SHA256SUMS`. The script checks that the executable embeds the current
+`SHA256SUMS`. A clean checkout also produces `Braid-source-<full-commit>.tar.gz`
+and records its checksum. Publish the source with the matching binary.
+The size limit applies to the desktop download alone. See the
+[relinking guide](RELINKING.md) for external dependency sources and target
+verification. Packages marked as local previews are for testing only.
+
+The script checks that the executable embeds the current
 `webui_page.html`, records the executable size and SHA-256 in
 `manifest.lock`, and prints the archive size and budget. It exits nonzero
 on a budget failure and keeps the output for diagnosis. Use
@@ -77,7 +86,7 @@ line tools, current stable Rust, `protoc` and Python 3 with lzma support.
 From the repository root, run
 
 ```sh
-cargo fetch --locked --target aarch64-apple-darwin
+cargo fetch --locked
 python3 -B -m unittest bundle.test_desktop
-CARGO_NET_OFFLINE=true python3 bundle/desktop.py --target aarch64-apple-darwin
+CARGO_NET_OFFLINE=true python3 -B bundle/desktop.py --target aarch64-apple-darwin
 ```

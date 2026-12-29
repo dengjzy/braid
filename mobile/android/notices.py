@@ -34,13 +34,14 @@ def stage(folder, target, library):
     inventory, texts = runtime_materials(target)
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copy(ROOT / name, folder)
+    for name, path in release.RELINK_FILES.items():
+        shutil.copy(ROOT / path, folder / name)
     for name, source in release.LICENSE_DIRS.items():
         shutil.copytree(ROOT / source, folder / name)
     (folder / "CARGO-DEPENDENCIES.tsv").write_text(inventory, encoding="utf-8")
     (folder / release.NOTICE_FILE).write_text(texts, encoding="utf-8")
     rev = release.revision()
-    source = ("Local preview only. Do not distribute." if rev == "local"
-              else f"https://github.com/dengjzy/braid/tree/{rev}")
+    source = release.source_note(rev)
     (folder / "SOURCE.md").write_text(
         f"# Android build\n\n{source}\n\nTarget {target}. Native SHA-256 {hashlib.sha256(data).hexdigest()}.\n"
         "See docs/MOBILE_RELEASES.md and THIRD_PARTY_NOTICES.md for source and relinking.\n",

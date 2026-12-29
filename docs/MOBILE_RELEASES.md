@@ -49,6 +49,10 @@ Rust 核心由桌面和手机共享，Android 使用 Java VpnService，iOS 使�
 
 ### Android 许可与签名
 
-从干净检出执行 `cargo fetch --locked --target aarch64-linux-android`，然后使用上面的 Rust 构建入口。它会映射本机路径。构建脚本拒绝仍带构建目录的原生库。APK 的 assets 包含项目许可、依赖清单、第三方材料和原生库摘要。分发前核对 `THIRD-PARTY-LICENSES.txt` 中需要人工确认的条目，并保留相应源码、工具链和重新链接说明。替换兼容的 `vendor/easytier` 后重复同一构建以验证。
+移动库使用 `braid-core/embedded`，其中的 EasyTier 按 LGPLv3 静态链接。从干净检出执行 `cargo fetch --locked` 准备构建机和目标平台的依赖。用 `python3 -B mobile/android/notices.py --check aarch64-linux-android` 严格检查 Android 运行时许可，再使用上面的 Rust 构建入口。脚本映射构建路径，拒绝仍带本机路径的原生库。APK 的 assets 包含许可、依赖清单、第三方材料和原生库摘要。
+
+正式签名要求在干净的 Git 工作区构建。脚本会在签名 APK 同目录生成 `Braid-source-<完整提交号>.tar.gz` 和 `SHA256SUMS`。需要单独导出时，在同一提交运行 `python3 -B bundle/relink.py --output ../mobile-source`。与 APK 一起提供源码、校验值、外部依赖获取说明、实际工具链和[重新链接指南](RELINKING.md)。ZXing Core 3.5.3 的下载位置和校验值见 `mobile/android/build.sh`。替换兼容的 `vendor/easytier` 后重复移动端构建。直接解压的源码可使用本地测试签名，在独立测试设备上验证安装和通信。签名不同可能无法原位升级，保留原安装包和私有配置以便恢复。不要分发签名私钥。
+
+iOS 预览需要另行核对许可材料、签名权限和设备安装条件。Android 许可检查不覆盖 iOS。
 
 默认产物 `Braid-preview.apk` 只用于测试。已有正式签名配置时，在受控构建环境中设置 `BRAID_ANDROID_KEYSTORE`（仓外绝对路径）、`BRAID_ANDROID_KEY_ALIAS`、`BRAID_ANDROID_STORE_PASS` 和 `BRAID_ANDROID_KEY_PASS`，签名产物为 `Braid-signed.apk`。通过发布环境注入秘密，不写入仓库或构建日志。签名与许可检查分别验收。

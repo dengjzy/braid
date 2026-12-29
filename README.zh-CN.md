@@ -10,7 +10,7 @@
 
 按[桌面构建指南](docs/BUILD.md)从源码构建 Windows、macOS 或 Linux 六通道完整版。Android 和 iOS 见[移动端构建指南](docs/MOBILE_RELEASES.md)。
 
-[MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
+Braid 自有代码采用 [MIT](LICENSE)。完整版链接了 LGPLv3 的 EasyTier。参阅[第三方许可](THIRD_PARTY_NOTICES.md)和[替换库后重新构建的步骤](docs/RELINKING.md)。
 
 ## 用 AI 助手一键安装与排查
 

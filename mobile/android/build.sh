@@ -31,6 +31,12 @@ javac -encoding UTF-8 --release 11 -cp "$jar:$qr" -d "$out/classes" src/*.java
 # Keep local previews distinct from release signing. Never store signing keys in the repo.
 if [[ -n "${BRAID_ANDROID_KEYSTORE:-}" ]]; then
   : "${BRAID_ANDROID_KEY_ALIAS:?}" "${BRAID_ANDROID_STORE_PASS:?}" "${BRAID_ANDROID_KEY_PASS:?}"
+  rev=$(python3 -B ../../bundle/release.py revision)
+  grep -Fq "Braid-source-$rev.tar.gz" "$out/assets/SOURCE.md" || {
+    echo "Use a clean, matching revision for release signing." >&2
+    exit 1
+  }
+  python3 -B ../../bundle/relink.py --output "$out" >/dev/null
   apk="$out/Braid-signed.apk"
   "$tools/apksigner" sign --ks "$BRAID_ANDROID_KEYSTORE" --ks-key-alias "$BRAID_ANDROID_KEY_ALIAS" \
     --ks-pass env:BRAID_ANDROID_STORE_PASS --key-pass env:BRAID_ANDROID_KEY_PASS \
@@ -40,4 +46,7 @@ else
   "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$apk" "$out/ready.apk"
 fi
 "$tools/apksigner" verify "$apk"
+if [[ -n "${BRAID_ANDROID_KEYSTORE:-}" ]]; then
+  (cd "$out" && sha256sum Braid-signed.apk "Braid-source-$rev.tar.gz" >SHA256SUMS)
+fi
 echo "$apk"

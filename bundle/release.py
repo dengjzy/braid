@@ -20,6 +20,8 @@ WINTUN = {
 }
 LICENSE_DIRS = {"licenses": "licenses", "web-licenses": "webui/licenses"}
 NOTICE_FILE = "THIRD-PARTY-LICENSES.txt"
+RELINK_FILES = {"RELINKING.md": "docs/RELINKING.md",
+                "EasyTier-CHANGES.md": "vendor/easytier/BRAID-CHANGES.md"}
 GUIDES = ("CLOUD", "MEMBERSHIP", "MEMBERSHIP_CLI", "DESKTOP", "API_V1", "DIAGNOSTICS")
 
 
@@ -64,11 +66,21 @@ def revision():
         return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL).strip()
 
     try:
+        if Path(os.fsdecode(git("rev-parse", "--show-toplevel"))).resolve() != ROOT:
+            return "local"
         if not git("status", "--porcelain", "--untracked-files=normal"):
             return git("rev-parse", "--verify", "HEAD").decode("ascii")
     except (OSError, subprocess.CalledProcessError):
         pass
     return "local"
+
+
+def source_note(rev):
+    if rev == "local":
+        return "Local preview only. No clean Git revision was available. Do not distribute."
+    return (f"[Matching source](https://github.com/dengjzy/braid/tree/{rev})\n\n"
+            f"Get `Braid-source-{rev}.tar.gz` alongside this package. "
+            "See RELINKING.md for dependencies, library replacement and installation.")
 
 
 def stage_materials(folder, target, profile, build, rev):
@@ -82,11 +94,11 @@ def stage_materials(folder, target, profile, build, rev):
         shutil.copy(ROOT / name, folder)
     for name, source in LICENSE_DIRS.items():
         shutil.copytree(ROOT / source, folder / name)
+    for name, path in RELINK_FILES.items():
+        shutil.copy(ROOT / path, folder / name)
+    source = source_note(rev)
     if rev == "local":
-        source = "Local preview only. No clean Git revision was available. Do not distribute."
         print(source, file=sys.stderr)
-    else:
-        source = f"[Matching source](https://github.com/dengjzy/braid/tree/{rev})"
     rustc = subprocess.check_output(["rustc", "--version"], text=True).strip()
     command = f"BRAID_CHANNELS={profile} bash bundle/build.sh --target {target}"
     if build == "desktop":
@@ -133,6 +145,7 @@ def check_package(folder, platform):
     expected = {executable, launcher, "CARGO-DEPENDENCIES.tsv", "使用说明.txt", "manifest.lock", "SOURCE.md",
                 "LICENSE", "THIRD_PARTY_NOTICES.md", NOTICE_FILE, "CHANNEL_PROFILES.md"}
     expected.update(guide + ".md" for guide in GUIDES)
+    expected.update(RELINK_FILES)
     for name, source in LICENSE_DIRS.items():
         directory = ROOT / source
         expected.update((Path(name) / p.relative_to(directory)).as_posix()
@@ -158,6 +171,8 @@ def check_package(folder, platform):
         data = path.read_bytes()
         if any(prefix in data for prefix in prefixes):
             raise SystemExit("Build-host path found in " + name)
+        if name in RELINK_FILES and data != (ROOT / RELINK_FILES[name]).read_bytes():
+            raise SystemExit("Modified relinking instructions or change notice.")
         if name == NOTICE_FILE:
             checksum = f"{NOTICE_FILE} SHA-256 `{hashlib.sha256(data).hexdigest()}`"
             if checksum not in (folder / "SOURCE.md").read_text(encoding="utf-8"):
