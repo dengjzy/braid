@@ -274,7 +274,8 @@ dbus = { version = "0.9.7", features = ["vendored"] }
 which = "7.0.3"
 
 [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", features = [
+# Braid uses its own TUN and does not enable EasyTier's fake TCP transport.
+windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", optional = true, features = [
     "static",
 ] }
 
@@ -385,7 +386,7 @@ kcp = ["dep:kcp-sys"]
 mimalloc = ["dep:mimalloc"]
 aes-gcm = ["dep:aes-gcm"]
 openssl-crypto = ["dep:openssl"]
-tun = ["dep:tun"]
+tun = ["dep:tun", "dep:windivert"]
 websocket = [
     "dep:tokio-websockets",
     "dep:http",
@@ -406,7 +407,7 @@ jemalloc-prof = [
 ]
 tracing = ["tokio/tracing", "dep:console-subscriber"]
 magic-dns = ["dep:hickory-client", "dep:hickory-server"]
-faketcp = ["dep:flume"]
+faketcp = ["dep:flume", "dep:windivert"]
 zstd = ["dep:zstd"]
 # For Network Extension on macOS
 macos-ne = []

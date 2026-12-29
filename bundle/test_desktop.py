@@ -199,11 +199,12 @@ class DependencyTests(unittest.TestCase):
                           "windivert v0.6.1|LGPL-3.0-or-later"]:
             with self.subTest(component=component), self.assertRaises(SystemExit):
                 dependencies.inventory([component], "embedded", desktop.WINDOWS)
-        driver = ["windivert v0.6.0|LGPL-3.0-or-later"]
-        self.assertIn("windivert", dependencies.inventory(driver, "embedded", desktop.WINDOWS))
-        for profile, target in [("cloud", desktop.WINDOWS), ("embedded", desktop.LINUX)]:
-            with self.assertRaisesRegex(SystemExit, "copyleft"):
-                dependencies.inventory(driver, profile, target)
+        for name in ("windivert v0.6.0", "windivert-sys v0.10.0"):
+            for target in (desktop.WINDOWS, desktop.LINUX):
+                with self.subTest(component=name, target=target), self.assertRaisesRegex(SystemExit, "WinDivert"):
+                    dependencies.inventory([name + "|LGPL-3.0-or-later"], "embedded", target)
+        with self.assertRaisesRegex(SystemExit, "copyleft"):
+            dependencies.inventory(["easytier v2.6.4 (unrelated)|LGPL-3.0-only"], "embedded", desktop.LINUX)
 
     def test_uses_locked_target_specific_runtime_graph(self):
         with mock.patch.object(subprocess, "check_output", return_value="braid-cli v0.1.0|MIT\n") as cargo:

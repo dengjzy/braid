@@ -17,7 +17,6 @@ OVERRIDES = {
     ("packet", "0.1.0"): ("vendor/vnt/packet", "Apache-2.0", "vendor/vnt/LICENSE"),
     ("webpki", "0.22.4"): (None, "ISC AND BSD-3-Clause", "LICENSE and third-party/chromium/LICENSE"),
 }
-WINDIVERT = {("windivert", "0.6.0"), ("windivert-sys", "0.10.0")}
 # Review new license identifiers manually. MPL source availability still applies.
 REVIEWED = set("""0BSD Apache-2.0 BSD-2-Clause BSD-3-Clause BSL-1.0 CC0-1.0
 CDLA-Permissive-2.0 ISC LLVM-exception MIT MIT-0 MPL-2.0 Unicode-3.0 Unlicense
@@ -41,10 +40,11 @@ def inventory(lines, profile, target):
                 raise SystemExit(f"Unreviewed source for {name} {version}")
         if not license_id:
             raise SystemExit(f"Missing license for {name} {version}")
-        if name == "easytier" or key in WINDIVERT or "GPL" in license_id.upper():
-            easytier = key == ("easytier", "2.6.4") and license_id == "LGPL-3.0-only"
-            driver = key in WINDIVERT and "windows" in target and license_id == "LGPL-3.0-or-later"
-            if profile not in EASYTIER or not (easytier or driver):
+        if name in {"windivert", "windivert-sys"}:
+            raise SystemExit(f"Unexpected WinDivert component {name} {version} for {profile}")
+        if name == "easytier" or "GPL" in license_id.upper():
+            if (profile not in EASYTIER or key != ("easytier", "2.6.4")
+                    or license_id != "LGPL-3.0-only" or source != str(ROOT / "vendor/easytier")):
                 raise SystemExit(f"Unexpected copyleft component {name} {version} for {profile}")
         elif not set(re.split(r"[ /()]+", license_id.strip("()"))) <= REVIEWED:
             raise SystemExit(f"Review license for {name} {version}")

@@ -11,5 +11,6 @@ pub mod proxy_cidrs_monitor;
 #[cfg(feature = "tun")]
 pub mod virtual_nic;
 
-#[cfg(any(windows, test))]
+// Only EasyTier's virtual NIC starts this relay. Keep its portable tests.
+#[cfg(any(all(windows, feature = "tun"), all(test, not(windows))))]
 pub(crate) mod windows_udp_broadcast;
