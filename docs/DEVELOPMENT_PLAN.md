@@ -1,6 +1,6 @@
 # Braid 开发计划
 
-[异地双机验收与 Braid Benchmark](BENCHMARK.md) · [验收用例](TESTING.md) · [产品边界](UNIBRAID.md) · [已有版本](../CHANGELOG.md)
+[异地双机验收与 Braid Benchmark](BENCHMARK.md) · [验收用例](TESTING.md) · [产品边界](UNIBRAID.md) · [变更记录](../CHANGELOG.md)
 
 **目标场景**　用户用固定的虚拟 IP 访问家里的 NAS 或服务器。底层直连中断时，有可用备路就自动接管。用户能看到连接是否保住、停了多久、走了哪条路。没有可用备路时，客户端明确报告不可达，并在网络恢复后重新探测。
 
@@ -8,7 +8,7 @@
 
 ## 交付顺序
 
-以一名主要开发者为假设，按小批次合并。下表为建议投入，采用有效开发日估算，实机排期、签名审批和长稳观察另计。每阶段以验收结果决定是否发布。阶段编号与软件版本无关。仓库开发版、已发布的 v0.1.0 和下列计划分开记录。
+以一名主要开发者为假设，按小批次合并。下表为建议投入，采用有效开发日估算，实机排期、签名审批和长稳观察另计。每阶段以验收结果决定是否发布。阶段编号与软件版本无关。已完成的工作见[变更记录](../CHANGELOG.md)。
 
 | 顺序 | 交付 | 前置 | 建议投入 | 完成标志 |
 | --- | --- | --- | --- | --- |
@@ -24,14 +24,14 @@
 
 ## 0　统一品牌与兼容边界
 
-**采用 Braid。** 仓库、官网、已发布的下载包、移动应用、命令和服务已经沿用这个名字。“One IP. Many paths.” 也和多条线路编织在一起的含义一致。原开发界面中的 UniBraid 指同一产品。对外只需要记住一个名称。可使用 Braid Desktop、Braid CLI、Braid Core、Braid SDK 和 Braid Benchmark 描述不同部分。
+**采用 Braid。** 仓库、官网、桌面程序、移动应用、命令和服务已经沿用这个名字。“One IP. Many paths.” 也和多条线路编织在一起的含义一致。原开发界面中的 UniBraid 指同一产品。对外只需要记住一个名称。可使用 Braid Desktop、Braid CLI、Braid Core、Braid SDK 和 Braid Benchmark 描述不同部分。
 
 - [x] 统一中英文 README、面板标题和导航、空状态、故障提示、托盘提示、Rune 客户端与演示、SDK 说明、桌面包使用说明。重新构建内嵌页面。
 - [x] 保留 `braid`、`braid.service`、`braid.yaml`、配置目录、移动应用标识、`/api/v1`、邀请格式、[成员协议常量](../crates/braid-core/src/membership.rs)。现有用户无需重新配对。
 - [x] 兼容现有开发入口 `unibraid-sdk`、`unibraid_sdk`、`unibraid`、`unibraid-demo`、`UNIBRAID_PANEL_PORT`、历史文档路径和 `UB-*` 测试编号。如果将来调整开发接口，先提供别名、迁移说明及兼容期。
 - [ ] 新打包后在 Windows、macOS、Linux 上核对实际窗口、托盘和帮助页。用临时旧版配置验收升级，核对身份、虚拟 IP、同伴和服务入口。按平台记录实机待验项。
 
-**验收入口**　`python3 -B tests/agent.py UB-UI --json` 检查标题所在界面与内嵌页面，`python3 -B tests/agent.py product --json` 检查成员、API 和 SDK。独立客户端使用 `cargo test --locked --manifest-path demos/unibraid-rune/Cargo.toml`。产品名称调整不改写已经发出的历史包。
+**验收入口**　`python3 -B tests/agent.py UB-UI --json` 检查标题所在界面与内嵌页面，`python3 -B tests/agent.py product --json` 检查成员、API 和 SDK。独立客户端使用 `cargo test --locked --manifest-path demos/unibraid-rune/Cargo.toml`。
 
 ## 0.1　开源和发布前检查
 

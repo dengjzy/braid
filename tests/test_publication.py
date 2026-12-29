@@ -12,6 +12,35 @@ NOREPLY = "12345+tester@users.noreply.github.com"
 OTHER = "tester@example.invalid"
 
 
+class PublicCopyTests(unittest.TestCase):
+    def test_obsolete_release_copy_and_links(self):
+        for name, line in [
+            ("README.md", "The v0.1.0 downloads have been withdrawn."),
+            ("README.zh-CN.md", "上方的 v0.1.0 下载包尚未包含这些改动。"),
+            ("docs/UPGRADING.md", "已发布的 v0.1.0 不支持更新。"),
+            ("docs/MEMBERSHIP.md", "稳定版 v0.1.0 不支持受管清单。"),
+            ("site/index.html", "<small>v0.1.0 / DEVELOPER PREVIEW</small>"),
+            ("site/START.md", "# Braid 0.1.0 · Quick start"),
+            ("SKILL.md", "The v0.1.0 release predates this command."),
+            ("CHANGELOG.md", "## 0.1.0 · First public preview"),
+            ("docs/BUILD.md", "https://github.com/dengjzy/braid/releases/download/v0.1.0/pkg.zip"),
+        ]:
+            with self.subTest(name=name):
+                self.assertTrue(list(publication.checks(name, line.encode())))
+
+    def test_keep_examples_and_dependency_versions(self):
+        for name, line in [
+            ("docs/UPGRADING.md", "--minimum-version 0.1.0"),
+            ("docs/CHANNEL_PROFILES.md", "dist/braid-0.1.0-linux-amd64/bin/braid"),
+            ("licenses/upstream/README.md", "encoding-utils 0.1.0"),
+            ("README.md", "Braid v0.1.1 downloads, v0.1.0-beta.2 SDK"),
+            ("site/index.html", "Braid 0.1.01 / preview"),
+            ("README.md", "ssh 10.0.1.0"),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(list(publication.checks(name, line.encode())), [])
+
+
 class PublicationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

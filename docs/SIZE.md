@@ -1,17 +1,17 @@
-# Braid desktop download size
+# Braid desktop archive size
 
 The default desktop bundle runs one Rust process. The launcher starts
 `braid desktop` and the system browser displays the WebUI served on loopback.
 Direct, Tailscale, NetBird, ZeroTier, EasyTier and VNT are all built in with
 `--features embedded`. The CLI and service can run independently of the browser.
-Rune is an optional client and ships separately.
+Rune is an optional client built separately.
 
 ## Budget
 
-Compare the full download against the matching v0.1.0 archive. The limit
-is the baseline times 110%, rounded down to whole bytes.
+The [desktop packager](../bundle/desktop.py) compares each archive with its
+platform baseline. The default limit is 110% of that size, rounded down to whole bytes.
 
-| Platform | Archive | v0.1.0 bytes | Limit in bytes |
+| Platform | Archive | Baseline in bytes | Limit in bytes |
 | --- | --- | ---: | ---: |
 | Linux x64 | tar.xz | 10,655,212 | 11,720,733 |
 | Windows x64 | ZIP | 19,381,094 | 21,319,203 |
@@ -47,7 +47,7 @@ branch filter and a single LZMA2 dictionary at preset 9. Allow about
 700 MiB of memory for compression. ZIP uses Deflate level 9.
 
 Each run creates a fresh `desktop-*` directory under `CARGO_TARGET_DIR`
-(default `target/ub-pack`). It contains the staged folder, download and
+(default `target/ub-pack`). It contains the staged folder, archive, third-party notices and
 `SHA256SUMS`. The script checks that the executable embeds the current
 `webui_page.html`, records the executable size and SHA-256 in
 `manifest.lock`, and prints the archive size and budget. It exits nonzero

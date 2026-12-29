@@ -8,9 +8,7 @@ Give each device one private IP. Braid measures the paths between devices and ca
 
 ## Build Braid
 
-The v0.1.0 downloads have been withdrawn. Use the [desktop build guide](docs/BUILD.md)
-or [mobile build guide](docs/MOBILE_RELEASES.md). Check [Releases](https://github.com/dengjzy/braid/releases)
-for new packages and their checksums.
+Follow the [desktop build guide](docs/BUILD.md) to build all six channels from source for Linux, Windows or macOS. For Android and iOS, see the [mobile build guide](docs/MOBILE_RELEASES.md).
 
 [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
@@ -37,7 +35,7 @@ Start with Direct. No provider account or relay is needed for this test. Generat
 | Understand a slow connection | `braid status` and `braid ping <peer>` |
 | Keep traffic moving after a link fails | Configure a second independent path and test failover |
 
-The desktop packages include all six engines. Optional channels may need credentials or network settings. Redundancy depends on having another working path. A private IP alone does not guarantee reachability.
+Optional channels may need credentials or network settings. Redundancy depends on having another working path. A private IP alone does not guarantee reachability.
 
 ## What’s in this repository?
 
@@ -49,11 +47,11 @@ The embedded build runs all six channels in a single desktop process. This tree 
 
 ### Development builds
 
-Braid shares one engine across the [desktop panel](docs/DESKTOP.md), headless service and [membership CLI](docs/MEMBERSHIP_CLI.md). Applications can opt into the [read-only v1 API and Rust SDK](docs/API_V1.md). Personal networks remain the default. Switching to managed membership pauses traffic until the other devices verify and import the signed roster. Read the [migration guide](docs/MEMBERSHIP.md) first. The [default download](docs/SIZE.md) includes all six channels. Rune is optional.
+Braid shares one engine across the [desktop panel](docs/DESKTOP.md), headless service and [membership CLI](docs/MEMBERSHIP_CLI.md). Applications can opt into the [read-only v1 API and Rust SDK](docs/API_V1.md). Personal networks remain the default. Switching to managed membership pauses traffic until the other devices verify and import the signed roster. Read the [migration guide](docs/MEMBERSHIP.md) first. The [default desktop build](docs/SIZE.md) uses the system browser. Rune is optional.
 
 Choose a dedicated IPv4 subnet, for example `braid init --cidr 172.29.73.0/24 --ip 172.29.73.10`. Give each peer a unique address in that subnet before [pairing](docs/CLI_LAB.md). **Network → Channels** links to the [official enrollment pages](docs/CLOUD.md).
 
-Use **Settings → Logs & diagnostics** or run `braid doctor --live` against the local node. `braid logs --level warn` shows recent problems. `braid diagnose --export report.json` saves a redacted report locally. Online release checks require an explicitly configured signed index and trusted publisher key. Installation requires confirmation. The v0.1.0 downloads above predate these changes.
+Use **Settings → Logs & diagnostics** or run `braid doctor --live` against the local node. `braid logs --level warn` shows recent problems. `braid diagnose --export report.json` saves a redacted report locally. Online release checks require an explicitly configured signed index and trusted publisher key. Installation requires confirmation.
 
 ## LAN pairing · Development preview
 

@@ -8,7 +8,7 @@
 
 ## 构建 Braid
 
-v0.1.0 安装包已下架。请按[桌面构建指南](docs/BUILD.md)或[移动端构建指南](docs/MOBILE_RELEASES.md)从源码构建。新版安装包和校验值将在 [Releases](https://github.com/dengjzy/braid/releases) 提供。
+按[桌面构建指南](docs/BUILD.md)从源码构建 Windows、macOS 或 Linux 六通道完整版。Android 和 iOS 见[移动端构建指南](docs/MOBILE_RELEASES.md)。
 
 [MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
@@ -35,7 +35,7 @@ v0.1.0 安装包已下架。请按[桌面构建指南](docs/BUILD.md)或[移动�
 | 查明连接慢在哪里 | 用 `braid status` 查看路径，`braid ping <设备名>` 测量延迟 |
 | 一条线路中断后继续通信 | 先配置两条独立可用的路径，再测试故障切换 |
 
-桌面包已内置六个通道，可选通道可能需要凭据或网络配置。只有一条可用路径时，无法提供线路冗余。分配到内网地址也不代表已经连通。
+可选通道可能需要凭据或网络配置。只有一条可用路径时，无法提供线路冗余。分配到内网地址也不代表已经连通。
 
 ## 当前版本
 
@@ -47,11 +47,11 @@ v0.1.0 安装包已下架。请按[桌面构建指南](docs/BUILD.md)或[移动�
 
 ### 开发分支
 
-Braid 使用同一套网络引擎。普通电脑可用[桌面面板](docs/DESKTOP.md)，服务器通过 `braid up --no-ui --config braid.yaml` 和[成员命令](docs/MEMBERSHIP_CLI.md)管理，应用可按需接入[只读 API v1 和 Rust SDK](docs/API_V1.md)。受管网络在「设置 → 节点管理」中创建或加入。请先阅读[迁移对现有连接的影响](docs/MEMBERSHIP.md)。[默认轻量包](docs/SIZE.md)包含六个通道，Rune 客户端可选。
+Braid 使用同一套网络引擎。普通电脑可用[桌面面板](docs/DESKTOP.md)，服务器通过 `braid up --no-ui --config braid.yaml` 和[成员命令](docs/MEMBERSHIP_CLI.md)管理，应用可按需接入[只读 API v1 和 Rust SDK](docs/API_V1.md)。受管网络在「设置 → 节点管理」中创建或加入。请先阅读[迁移对现有连接的影响](docs/MEMBERSHIP.md)。[默认桌面构建](docs/SIZE.md)通过系统浏览器显示面板，也可单独构建 Rune 客户端。
 
 虚拟地址可自定义。新节点可用 `braid init --cidr 172.29.73.0/24 --ip 172.29.73.10`，另一台选同网段不同地址。[两台电脑示例](docs/CLI_LAB.md)介绍选网段和配对。「网络 → 通道」可查看[三家服务的官方接入指引](docs/CLOUD.md)。
 
-打开「设置 → 日志与诊断」，或运行 `braid doctor --live` 检查本机节点。`braid logs --level warn` 查看近期问题，`braid diagnose --export report.json` 在本机保存脱敏报告。在线检查需显式配置签名索引和可信发布公钥，安装前需确认。上方的 v0.1.0 下载包尚未包含这些改动。
+打开「设置 → 日志与诊断」，或运行 `braid doctor --live` 检查本机节点。`braid logs --level warn` 查看近期问题，`braid diagnose --export report.json` 在本机保存脱敏报告。在线检查需显式配置签名索引和可信发布公钥，安装前需确认。
 
 ## 局域网配对 · 开发预览
 

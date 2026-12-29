@@ -21,6 +21,12 @@ SENSITIVE = re.compile(
     rb"|braid[1-5]:ey[A-Za-z0-9_-]{40,}|tskey-(?:auth|net|client|api)-[A-Za-z0-9-]{24,}"
     rb"|github_pat_[A-Za-z0-9_]{45,}|gh[pousr]_[A-Za-z0-9]{32,}"
 )
+# Match old Braid release prose without banning versioned CLI examples or dependencies.
+RETIRED_RELEASE = re.compile(
+    r"(?<![\w.])(?:Braid\s+|(?:已发布的|稳定版)\s*|^#{1,6}\s+)v?0\.1\.0(?![\w-]|\.\d)"
+    r"|(?<![\w.])v0\.1\.0\s*(?:downloads?\b|release\b|archive\b|/\s*developer preview|下载|安装包|已下架|发布)",
+    re.IGNORECASE | re.MULTILINE,
+)
 NOREPLY = re.compile(rb"(?:[^@<>\s]+@users\.noreply\.github\.com|noreply@github\.com)", re.I)
 TRAILER = re.compile(rb"^(?:co-authored-by|signed-off-by|reviewed-by|acked-by|tested-by):", re.I)
 
@@ -59,8 +65,11 @@ def checks(name, data):
                 yield "unexpected project license"
         except (ValueError, AttributeError):
             yield "invalid project manifest"
-    if name.endswith((".md", ".html")) and b"releases/download/v0.1.0/" in data:
-        yield "withdrawn download URL"
+    if name.endswith((".md", ".html")):
+        if b"releases/download/v0.1.0/" in data:
+            yield "withdrawn download URL"
+        if not name.startswith(("vendor/", "licenses/")) and RETIRED_RELEASE.search(data.decode(errors="replace")):
+            yield "obsolete Braid release reference"
 
 
 def objects(ids):

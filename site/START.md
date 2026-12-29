@@ -1,4 +1,4 @@
-# Braid 0.1.0 · 快速上手 / Quick start
+# Braid · 快速上手 / Quick start
 
 已有对应平台的 Braid 程序就可以直接使用。每台设备使用自己的身份，不要复制另一台设备的配置或私钥。目前可按[桌面构建指南](https://github.com/dengjzy/braid/blob/main/docs/BUILD.md)从源码构建。使用桌面包时，Windows 解压打开 Start.cmd，Mac 解压打开 Start.command，Linux 解压运行 `bash start.sh`。选 1 使用系统隧道，选 2 仅配对和管理。
 

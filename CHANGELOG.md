@@ -4,7 +4,7 @@
 
 - Use Braid consistently in desktop windows, the tray, setup instructions and SDK documentation. Preserve the existing package, command, configuration and protocol identifiers.
 - Add the [single-host TCP continuity benchmark](docs/BENCHMARK.md). Run `python3 -B tests/agent.py bench --json` to compare recovery over a local relay with and without added link delay.
-- Use the embedded Braid panel for desktop downloads with all six transports. Keep Rune optional, add a Windows notification icon and support the installed YAD tray helper on Linux. Check archive size against the matching v0.1.0 download.
+- Use the embedded Braid panel for desktop builds with all six transports. Keep Rune optional, add a Windows notification icon and support the installed YAD tray helper on Linux. Check archive sizes against [per-platform budgets](docs/SIZE.md).
 - Keep personal pairing as the default. Add explicit migration, signed managed rosters, owner and administrator roles, revocation, session confirmation, and network-wide return to personal mode. Each device must verify and import the initial roster before sending managed traffic.
 - Add `braid membership` for headless administration. Offer an independent opt-in loopback API at `/api/v1` and a standalone Rust SDK for read-only network state.
 - Add `python3 tests/agent.py product --json` for managed traffic, local administration, the read API, and the independent client.
@@ -41,19 +41,14 @@
 - Reuse an always-on channel on cold start when no peer preference or measured path takes precedence.
 - Separate device identity checks from provider registration and per-path reachability during upgrades.
 - Define the desktop update trust model, recovery transaction and rolling upgrade acceptance tests.
-- Publish Android ARM64 for phones. Keep x86_64 emulator builds for internal testing.
+- Build Android ARM64 for phones. Keep x86_64 emulator builds for internal testing.
 - Show one network process and one Braid package in Settings, including when reading a populated update cache.
 - Run desktop channels exclusively as in-process libraries. Remove standalone drivers, process supervision, loopback packet forwarding and individual driver installation.
-- Consolidate desktop architecture, channel lifecycle and upgrade guidance around the shipped product. Retire superseded design notes.
+- Consolidate desktop architecture, channel lifecycle and upgrade guidance around the current implementation. Retire superseded design notes.
 
-## 0.1.0 · First public preview
+## Development milestones
 
-- Lead the website and both READMEs with platform downloads, startup modes and checksums. Include Wintun in the Windows archive. Mac builds use an ad-hoc signature and Android packages use the existing test certificate.
-
-- Package the R27 pairing and path changes for desktop and Android. Android version code 28.
-
-- Lead with pairing for existing builds. Move the Linux build exercise to docs/CLI_LAB.md and point the website and assistant prompt at the R27 guide.
-## 0.1.0-r27.1 · Development preview
+### R27 pairing and network changes
 
 - Verify IPv6-only invitation and data exchange under a disposable Linux namespace. Both directions returned 3/3 via ULA. Public IPv6 remains unverified.
 - Publish measured R27 results alongside the simulation and update the pairing guide. Desktop to emulator 43/44 selected-path replies, cellular Rust core 37/45. See docs/R27.md for test scope.
@@ -68,12 +63,6 @@
 - Desktop discovers a relay when generating an invitation. A remembered offline option skips directory and STUN. Typecheck, production build and 102 UI tests passed.
 - One signed braid5 invitation now accepts local TCP and DERP with one approval. Android accepts both braid4 and braid5. Core library suite passed.
 - Share relay connections by origin and bind incoming traffic to individual peers. Existing single-route profiles remain readable. Core and mobile library tests passed (90 + 1).
-- Cargo workspace and Android use the same preview version. Android version code is 27. Wire versions and the iOS build number are independent.
-- Record each feature, its compatibility impact and its verification with the corresponding commit. Run `git log --oneline v0.1.0-r26.0..HEAD` for the exact sequence.
-
-## 0.1.0-r26.0 · Baseline
-
-- Tagged the original R26 main commit without changing the published tree. Includes single-process desktop channels, Android LAN and relay invitations, and handover support.
 
 ### R28 pressure baseline
 - Run `cargo test --locked -p braid-core --lib r28_baseline -- --ignored --nocapture`. For 1,200-byte frames, 100 Mbps at a 200 ms one-way difference and 500 Mbps at 40 ms each advance 2,083 sequence positions. The 2,048-slot window rejected 100/100 delayed frames in both cases.

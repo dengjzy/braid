@@ -2,9 +2,8 @@
 name: braid
 description: >-
   Install, configure, pair, verify, and diagnose Braid (single-process multi-path
-  overlay network) on Linux, macOS, Windows, or Android. Covers release download
-  with SHA-256 verification, source fallback, service setup, device pairing, and
-  live log/runtime inspection.
+  overlay network) on Linux, macOS, Windows, or Android. Covers source builds,
+  package verification, service setup, device pairing, and live diagnostics.
 ---
 
 # Braid — AI Agent Setup & Diagnostics Guide
@@ -12,7 +11,6 @@ description: >-
 Use this guide when a user asks you to install, configure, upgrade, pair, or troubleshoot **Braid** on this machine.
 
 - **Repository**: `https://github.com/dengjzy/braid`
-- **Releases**: `https://github.com/dengjzy/braid/releases`
 - **Docs**: `https://github.com/dengjzy/braid/tree/main/docs`
 
 ---
@@ -55,55 +53,36 @@ If Braid is already installed and running, ask whether the user wants to **upgra
 
 ---
 
-## Step 2: Download & Verify Braid (or Build from Source)
+## Step 2: Build Braid from source
 
-### 2A. Official release binary (when available)
+Use the [desktop build guide](https://github.com/dengjzy/braid/blob/main/docs/BUILD.md) for platform prerequisites, Windows cross-compilation and Wintun. For Android, follow the [mobile build guide](https://github.com/dengjzy/braid/blob/main/docs/MOBILE_RELEASES.md).
 
-The v0.1.0 downloads were withdrawn. If there is no current release with a matching package and `SHA256SUMS`, use the source build in 2B.
+On Linux or macOS with Rust, a C toolchain, GNU patch and `protoc`, build all six channels in a fresh checkout.
 
-| Platform | Asset pattern | Notes |
-| --- | --- | --- |
-| Linux x86_64 | `Braid-<ver>-linux-x64.tar.xz` | Requires glibc 2.39+ |
-| macOS Apple Silicon | `Braid-<ver>-macos-arm64.zip` | Ad-hoc signed (not notarized) |
-| Windows x64 | `Braid-<ver>-windows-x64.zip` | Includes `wintun.dll` |
-| Android ARM64 | `Braid-<ver>-android-arm64.apk` | Install on phone (test signature) |
-
-Example on Linux x86_64:
-```bash
-(
-set -eu
-TAG=$(curl -fsSL https://api.github.com/repos/dengjzy/braid/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-if [ -z "$TAG" ] || [ "$TAG" = v0.1.0 ]; then echo "Use the source build in 2B." >&2; exit 1; fi
-VER=${TAG#v}
-BASE="https://github.com/dengjzy/braid/releases/download/${TAG}"
-ASSET="Braid-${VER}-linux-x64.tar.xz"
-
-mkdir -p "$HOME/.local/share/braid-download" && cd "$HOME/.local/share/braid-download"
-curl -fLO "${BASE}/${ASSET}"
-curl -fLO "${BASE}/SHA256SUMS"
-grep " ${ASSET}\$" SHA256SUMS | sha256sum -c -
-tar -xf "${ASSET}"
-)
-```
-
-**Always verify the SHA-256 checksum** (`sha256sum -c` on Linux, `shasum -a 256 -c` on macOS, `Get-FileHash -Algorithm SHA256` on Windows) before executing the binary.
-
-### 2B. Build from Source (Fallback for Older glibc, Linux ARM64, or Latest `main`)
-
-Requires Rust toolchain (`cargo`), `protoc`, and C compiler:
 ```bash
 git clone https://github.com/dengjzy/braid.git
 cd braid
 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
   cargo build --release --locked -p braid-cli --features embedded --bin braid
-# Output binary: target/release/braid
+./target/release/braid --help
 ```
+
+Use the newly built executable wherever the following steps say `braid`. For a desktop archive with launchers, follow the [packaging guide](https://github.com/dengjzy/braid/blob/main/docs/SIZE.md).
+
+### Verify a prebuilt package before use
+
+Only use packages currently listed on the [project's releases page](https://github.com/dengjzy/braid/releases) with a matching platform, source revision and `SHA256SUMS`. Never use an unlisted package, a cached copy from an earlier release or a guessed download URL. If the package or checksum is unavailable, build from source.
+
+Before extracting or executing anything, compare the exact filename and SHA-256 digest with the corresponding entry in that release's checksum file. Use `sha256sum FILE` on Linux, `shasum -a 256 FILE` on macOS or `Get-FileHash -Algorithm SHA256 FILE` on Windows. Stop on a missing or mismatched entry.
 
 ---
 
 ## Step 3: Initialize & Start Braid
 
-### Option A: Interactive Desktop Launch (Fastest for Trying Out)
+### Option A: Interactive Desktop Launch
+
+Run `./target/release/braid desktop` from the source checkout. If using a verified desktop archive, extract it into its own directory and use its launcher.
+
 - **Linux**: `bash start.sh` (from extracted archive)
 - **macOS**: open `Start.command`
 - **Windows**: open `Start.cmd`
@@ -161,7 +140,7 @@ Changing a device's virtual IP requires updating the matching public key's addre
 
 ### 1. Redacted diagnostics on development builds
 
-Check `braid --help` for these commands. The v0.1.0 release predates them. Start with a live report when the node is running.
+Check `braid --help` for these commands. Start with a live report when the node is running.
 
 ```bash
 braid doctor --live --json
