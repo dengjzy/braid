@@ -5,6 +5,7 @@ mod fragments;
 #[cfg(all(test, target_os = "linux"))]
 mod lab;
 mod policy;
+mod port;
 #[cfg(test)]
 mod tests;
 use anyhow::{ensure, Context, Result};
@@ -209,8 +210,8 @@ struct Node {
 }
 
 // The desktop driver can be dropped and reopened in a few seconds. Remember
-// one OS-assigned port for that identity only. No listener survives sleep and
-// no fixed port or new persistent state is required.
+// the last socket for this identity in memory. On process start we can also
+// try a previously successful port, without reusing any network authorization.
 #[derive(Default)]
 struct PortHint(std::sync::Mutex<Option<(Id, u16)>>);
 
@@ -241,10 +242,12 @@ impl PortHint {
 }
 
 impl Node {
+    #[cfg(test)]
     async fn connect(me: Local) -> Result<Self> {
         let roots = roots(&me)?;
         Self::connect_via(me, roots).await
     }
+    #[cfg(test)]
     async fn connect_via(me: Local, roots: Vec<Root>) -> Result<Self> {
         static PORT: PortHint = PortHint(std::sync::Mutex::new(None));
         Self::connect_with_hint(me, roots, &PORT).await
@@ -253,6 +256,7 @@ impl Node {
         let udp = hint.bind(me.id).await?;
         let mut buf = [0; fragments::MAX_PACKET + 1];
         let mut packets = fragments::Packets::default();
+        let mut receive = transport::UdpReceive::default();
         for _ in 0..3 {
             let mut pending = Vec::<[u8; 8]>::new();
             for r in &roots {
@@ -261,9 +265,10 @@ impl Node {
                 pending.push(p[..8].try_into()?);
             }
             let end = Instant::now() + Duration::from_secs(3);
-            while let Ok(Ok((len, src))) =
-                tokio::time::timeout_at(end, udp.recv_from(&mut buf)).await
+            while let Ok(result) =
+                tokio::time::timeout_at(end, receive.recv_from(&udp, &mut buf)).await
             {
+                let (len, src) = result?;
                 if let Some(i) = roots.iter().position(|r| r.addr == src) {
                     let Some(mut p) = packets.accept(me.id, src, &buf[..len]) else {
                         continue;
@@ -296,30 +301,44 @@ impl Node {
         hint.forget(me.id, udp.local_addr()?.port());
         anyhow::bail!("no authenticated planet reply")
     }
-    // Probe one standby inside an existing retry window. Never wait separately
-    // for it: an earlier controller reply or rejection can still arrive.
-    async fn retry_root(&mut self, id: Id, more_retries: bool) -> Result<()> {
-        if let Some((root, check)) = self
-            .standby
-            .iter_mut()
-            .find(|(_, c)| matches!(c, RootCheck::Verified))
-        {
-            std::mem::swap(&mut self.root, root);
-            *check = RootCheck::Previous;
-        }
-        if more_retries {
-            if let Some((root, check)) = self
-                .standby
-                .iter_mut()
-                .find(|(_, c)| matches!(c, RootCheck::Ready))
+    // Resolve through authenticated standbys while the primary request is
+    // outstanding. Only a matching WHOIS for this controller can qualify a
+    // standby for configuration. Never block the primary waiting for one.
+    async fn prepare_standbys(&mut self, controller: Id, retry: bool) {
+        for (root, check) in &mut self.standby {
+            if matches!(check, RootCheck::Ready) || (retry && matches!(check, RootCheck::Lookup(_)))
             {
-                let query = self.me.packet(root.id, 4, &id, &root.key);
+                let query = self.me.packet(root.id, 4, &controller, &root.key);
                 if self.udp.send_to(&query, root.addr).await.is_ok() {
-                    *check = RootCheck::Lookup(query[..8].try_into()?);
+                    *check = RootCheck::Lookup(query[..8].try_into().unwrap());
+                }
+            } else if retry && matches!(check, RootCheck::Hello(_)) {
+                let hello = self.me.hello(root.id, &root.key, Some(root.addr));
+                if self.udp.send_to(&hello, root.addr).await.is_ok() {
+                    *check = RootCheck::Hello(hello[..8].try_into().unwrap());
                 }
             }
         }
-        Ok(())
+    }
+
+    fn rotate_root(&mut self) {
+        // Try unused verified roots first, then cycle through known routes
+        // instead of pinning the last one for all remaining attempts.
+        let next = self
+            .standby
+            .iter()
+            .position(|(_, state)| matches!(state, RootCheck::Verified))
+            .or_else(|| {
+                self.standby
+                    .iter()
+                    .position(|(_, state)| matches!(state, RootCheck::Previous))
+            });
+        if let Some(index) = next {
+            let (root, state) = &mut self.standby[index];
+            std::mem::swap(&mut self.root, root);
+            *state = RootCheck::Previous;
+            self.standby.rotate_left(index + 1);
+        }
     }
 
     // A delayed, authenticated reply may have taken a previously selected
@@ -334,8 +353,8 @@ impl Node {
         }
     }
 
-    // Root handshakes only introduce us to the relay. On a configuration
-    // retry, advertise our identity and supported protocol to the controller
+    // Root handshakes only introduce us to the relay. Before requesting
+    // configuration advertise our identity and protocol to the controller
     // itself. Its physical endpoint is unknown. No HELLO response grants access.
     async fn introduce_controller(&self, id: Id, key: &Key) -> Result<()> {
         let hello = self.me.hello(id, key, None);
@@ -353,39 +372,46 @@ impl Node {
     ) -> Result<Vec<u8>> {
         let mut buf = [0; fragments::MAX_PACKET + 1];
         let mut packets = fragments::Packets::default();
+        let mut receive = transport::UdpReceive::default();
         // After a quick wake, a root can still prefer our previous UDP port
         // for ~19s (ZeroTierOne 1.16.2 Path::alive). Keep this socket alive
         // across that interval and re-confirm the return path before retrying.
-        let waits: &[u64] = if verb == 11 {
-            &[3, 3, 6, 9, 3, 3]
-        } else {
-            &[3, 3, 3]
+        let waits: &[u64] = match verb {
+            11 => &[1, 2, 4, 6, 7, 2, 2, 3],
+            4 => &[1, 3, 5],
+            _ => &[3, 3, 3],
         };
         let mut pending = Vec::<[u8; 8]>::with_capacity(waits.len());
-        for &wait in waits {
-            if verb == 11 && !pending.is_empty() {
-                let hello = self
-                    .me
-                    .hello(self.root.id, &self.root.key, Some(self.root.addr));
-                self.udp.send_to(&hello, self.root.addr).await?;
+        for (attempt, &wait) in waits.iter().enumerate() {
+            if verb == 11 {
+                if attempt != 0 {
+                    self.rotate_root();
+                    let hello = self
+                        .me
+                        .hello(self.root.id, &self.root.key, Some(self.root.addr));
+                    self.udp.send_to(&hello, self.root.addr).await?;
+                }
                 self.introduce_controller(id, key).await?;
             }
             let req = self.me.packet(id, verb, data, key);
             pending.push(req[..8].try_into()?);
             self.udp.send_to(&req, self.root.addr).await?;
+            // Prefer the first authenticated root for the initial WHOIS.
+            // If it stays silent, another pinned root may supply the identity.
+            let preparing = match verb {
+                4 if attempt > 0 => Some(data.try_into()?),
+                11 if public.is_some() => Some(id),
+                _ => None,
+            };
+            if let Some(controller) = preparing {
+                self.prepare_standbys(controller, matches!(attempt, 2 | 5))
+                    .await;
+            }
             let end = Instant::now() + Duration::from_secs(wait);
-            loop {
-                let (len, src) =
-                    match tokio::time::timeout_at(end, self.udp.recv_from(&mut buf)).await {
-                        Ok(Ok(packet)) => packet,
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            if verb == 11 && public.is_some() && pending.len() < waits.len() {
-                                self.retry_root(id, pending.len() + 1 < waits.len()).await?;
-                            }
-                            break;
-                        }
-                    };
+            while let Ok(result) =
+                tokio::time::timeout_at(end, receive.recv_from(&self.udp, &mut buf)).await
+            {
+                let (len, src) = result?;
                 let Some(mut p) = packets.accept(self.me.id, src, &buf[..len]) else {
                     continue;
                 };
@@ -401,7 +427,24 @@ impl Node {
                                 // A failed optional probe must not abort the active request.
                                 let _ = self.udp.send_to(&reply, other.addr).await;
                             } else {
+                                if verb == 4
+                                    && p.len() >= 37
+                                    && p[27..29] == [3, 4]
+                                    && matches!(check, RootCheck::Lookup(nonce) if p[29..37] == *nonce)
+                                    && controller_public(&p[37..], data.try_into()?).is_ok()
+                                {
+                                    // This is the first successful WHOIS. The silent
+                                    // root must now independently confirm the key.
+                                    std::mem::swap(&mut self.root, other);
+                                    *check = RootCheck::Ready;
+                                    return Ok(p.split_off(37));
+                                }
                                 check.observe(&p, id, public);
+                                if matches!(check, RootCheck::Ready) {
+                                    if let Some(controller) = preparing {
+                                        self.prepare_standbys(controller, false).await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -411,11 +454,11 @@ impl Node {
                 if decode(&mut p, sender_key).is_err() {
                     continue;
                 }
-                // The root's challenge can arrive after OK(HELLO), while
-                // waiting on WHOIS or a different sender (the controller).
-                if root {
+                // Both the root and the controller can ask for a return-path
+                // check. Only send controller replies back via known relays.
+                if root || (verb == 11 && self.relays().any(|r| r.addr == src)) {
                     if let Some(reply) = self.me.path_reply(&p, sender_key) {
-                        self.udp.send_to(&reply, self.root.addr).await?;
+                        self.udp.send_to(&reply, src).await?;
                         continue;
                     }
                 }
@@ -444,7 +487,11 @@ impl Node {
                 }
             }
         }
-        anyhow::bail!("request {verb} timed out after {} attempts", pending.len())
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("request {verb} timed out after {} attempts", pending.len()),
+        )
+        .into())
     }
     async fn lookup(&mut self, id: Id) -> Result<[u8; 64]> {
         let result = self

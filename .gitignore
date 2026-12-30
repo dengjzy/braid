@@ -24,6 +24,8 @@ __pycache__/
 **/target/
 braid.yaml
 identity.secret
+udp.port
+.udp.port.*.tmp
 *.relay.json
 braid-diagnostics*.json
 *.jsonl

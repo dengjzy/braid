@@ -13,6 +13,12 @@ OTHER = "tester@example.invalid"
 
 
 class PublicCopyTests(unittest.TestCase):
+    def test_zerotier_port_state_stays_local(self):
+        for name in ("state/zerotier/udp.port", "state/zerotier/.udp.port.abcdef.tmp"):
+            with self.subTest(name=name):
+                self.assertEqual(publication.path_issue(name), "local configuration or capture")
+        self.assertIsNone(publication.path_issue("crates/braid-zt/src/port.rs"))
+
     def test_obsolete_release_copy_and_links(self):
         for name, line in [
             ("README.md", "The v0.1.0 downloads have been withdrawn."),

@@ -30,7 +30,8 @@ async fn connect(dir: &Path, identity: &Path) -> Result<Node> {
     Node::connect_via(me, vec![root]).await
 }
 
-async fn reopen(mut node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> {
+async fn reopen(mut node: Node, net: u64, case: &str, dir: &Path) -> Result<(Node, Policy)> {
+    let busy = case == "busy-port";
     let before = node.config(net).await?.ip;
     let Node { me, udp, root, .. } = node;
     let addr = udp.local_addr()?;
@@ -41,7 +42,15 @@ async fn reopen(mut node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> 
         None
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let mut next = Node::connect_via(me, vec![root]).await?;
+    let mut next = if case == "cold-port" {
+        // Discard process-local state and load only the previously bound port.
+        port::save(dir, addr.port());
+        let saved = port::read(dir).context("missing saved port")?;
+        let hint = PortHint(std::sync::Mutex::new(Some((me.id, saved))));
+        Node::connect_with_hint(me, vec![root], &hint).await?
+    } else {
+        Node::connect_via(me, vec![root]).await?
+    };
     ensure!(
         (next.udp.local_addr()? != addr) == busy,
         "incorrect wake port"
@@ -162,8 +171,8 @@ async fn official_udp() -> Result<()> {
     let case = std::env::var("BRAID_ZT_CASE")?;
     let net = u64::from_str_radix(&read_to_string(dir.join("network"))?, 16)?;
     let mut node = connect(&dir, &dir).await?;
-    let (mut node, cfg) = if matches!(case.as_str(), "wake" | "busy-port") {
-        reopen(node, net, case == "busy-port").await?
+    let (mut node, cfg) = if matches!(case.as_str(), "wake" | "busy-port" | "cold-port") {
+        reopen(node, net, &case, &dir).await?
     } else {
         let cfg = node.config(net).await?;
         (node, cfg)

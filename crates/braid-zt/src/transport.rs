@@ -41,13 +41,34 @@ pub async fn open(params: &StartParams) -> Result<Engine> {
         "invalid ZeroTier configuration"
     );
     let path = std::path::PathBuf::from(&params.state_dir);
-    let me = tokio::task::spawn_blocking(move || Local::load(&path)).await??;
-    let mut node = Node::connect(me).await?;
+    static PORT: std::sync::OnceLock<PortHint> = std::sync::OnceLock::new();
+    let (me, saved) =
+        tokio::task::spawn_blocking(move || Local::load(&path).map(|me| (me, port::read(&path))))
+            .await??;
+    let hint =
+        PORT.get_or_init(|| PortHint(std::sync::Mutex::new(saved.map(|port| (me.id, port)))));
+    let roots = roots(&me)?;
+    let mut node = Node::connect_with_hint(me, roots, hint).await?;
     if let Some(v) = params.driver_config.get("relay_only") {
         node.relay_only = v.as_bool().context("relay_only must be a boolean")?;
     }
-    let cfg = node.config(net).await?;
-    Engine::start(node, cfg, params.listen_port).await
+    let bound = node.udp.local_addr()?.port();
+    let cfg = node.config(net).await.inspect_err(|error| {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        {
+            // Keep the socket for the whole retry window. If it never
+            // worked, let the next generation try a fresh NAT mapping.
+            hint.forget(node.me.id, bound);
+        }
+    })?;
+    let engine = Engine::start(node, cfg, params.listen_port).await?;
+    if saved != Some(bound) {
+        let path = std::path::PathBuf::from(&params.state_dir);
+        let _ = tokio::task::spawn_blocking(move || port::save(&path, bound)).await;
+    }
+    Ok(engine)
 }
 impl Engine {
     pub const DETAIL: &'static str = "ZeroTier Rust IPv4/UDP";
@@ -665,7 +686,7 @@ impl Renewal {
 // A stale peer endpoint must not close the shared socket. Keep the retry
 // deadline across select! cancellations so sends and timers stay responsive.
 #[derive(Default)]
-struct UdpReceive {
+pub(super) struct UdpReceive {
     retry: Option<(Instant, Duration)>,
 }
 
@@ -696,7 +717,7 @@ impl UdpReceive {
         }
     }
 
-    async fn recv_from(
+    pub(super) async fn recv_from(
         &mut self,
         udp: &UdpSocket,
         buf: &mut [u8],

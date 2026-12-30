@@ -57,6 +57,48 @@ async fn silent_planet_clears_the_unreachable_port_hint() -> Result<()> {
     Ok(())
 }
 
+// Both challenges come from the same UDP relay. The destination and key
+// of the answer must belong to the actual sender, not the relay address.
+async fn reverse_challenge(
+    socket: &UdpSocket,
+    client: SocketAddr,
+    id: Id,
+    sender: &Local,
+    key: &Key,
+    challenge: u8,
+    relayed: bool,
+) -> Result<()> {
+    let probe = || {
+        let mut packet = if challenge == 8 {
+            sender.packet(id, 8, b"echo", key)
+        } else {
+            sender.hello(id, key, Some(client))
+        };
+        if relayed {
+            packet[18] |= 1;
+        }
+        packet
+    };
+    // Distinct nonces make an answer to the invalid challenge detectable.
+    let mut invalid = probe();
+    invalid[19] ^= 1;
+    let valid = probe();
+    socket.send_to(&invalid, client).await?;
+    socket.send_to(&valid, client).await?;
+    let mut buf = [0; 1500];
+    let (len, src) = socket.recv_from(&mut buf).await?;
+    let mut answer = buf[..len].to_vec();
+    decode(&mut answer, key)?;
+    ensure!(src == client && answer[8..13] == sender.id && answer[13..18] == id);
+    ensure!(answer[27..29] == [3, challenge] && answer[29..37] == valid[..8]);
+    if challenge == 1 {
+        ensure!(answer[37..45] == valid[33..41] && answer[45..50] == VERSION);
+    } else {
+        ensure!(&answer[37..] == b"echo");
+    }
+    Ok(())
+}
+
 /// Model a root that does not forward the controller's reply until the
 /// reverse path is confirmed. Only loopback UDP and disposable keys are used.
 #[tokio::test]
@@ -95,26 +137,23 @@ async fn startup_answers_reverse_challenges_while_awaiting_other_replies() -> Re
                 (&root, &root_key)
             };
             decode(&mut req, key)?;
+            // No response to the introduction is needed before requesting
+            // configuration. The two-root tests check it on every attempt.
+            if expected == 11 && req[27] == 1 {
+                ensure!(req[8..13] == controller.id && req[112] == 0);
+                let (len, src) = socket.recv_from(&mut buf).await?;
+                ensure!(src == from);
+                req = buf[..len].to_vec();
+                decode(&mut req, key)?;
+            }
             ensure!(req[27] == expected);
             let id = req[13..18].try_into()?;
-            let probe = if challenge == 8 {
-                root.packet(id, 8, b"echo", &root_key)
-            } else {
-                root.hello(id, &root_key, Some(from))
-            };
-            let mut invalid = probe.clone();
-            invalid[19] ^= 1;
-            socket.send_to(&invalid, from).await?;
-            socket.send_to(&probe, from).await?;
-            let (len, src) = socket.recv_from(&mut buf).await?;
-            let mut answer = buf[..len].to_vec();
-            decode(&mut answer, &root_key)?;
-            ensure!(src == from && answer[8..13] == root.id);
-            ensure!(answer[27..29] == [3, challenge] && answer[29..37] == probe[..8]);
-            if challenge == 1 {
-                ensure!(answer[37..45] == probe[33..41] && answer[45..50] == VERSION);
-            } else {
-                ensure!(&answer[37..] == b"echo");
+            reverse_challenge(&socket, from, id, &root, &root_key, challenge, false).await?;
+            if expected == 11 {
+                for verb in [1, 8] {
+                    reverse_challenge(&socket, from, id, &controller, &ctrl_key, verb, true)
+                        .await?;
+                }
             }
             let mut data = vec![expected];
             data.extend(&req[..8]);
@@ -151,6 +190,12 @@ enum ConfigReply {
     LateRejection,
     MismatchedController,
     NeedsHello,
+    SilentLookup,
+}
+
+#[tokio::test]
+async fn startup_uses_authenticated_standby_when_primary_whois_is_silent() -> Result<()> {
+    two_roots(ConfigReply::SilentLookup).await
 }
 
 #[tokio::test]
@@ -208,6 +253,9 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
         ensure!(node.root.id == primary.id);
         let public = node.lookup(controller.id).await?;
         ensure!(public == controller.public);
+        if matches!(reply, ConfigReply::SilentLookup) {
+            ensure!(node.root.id == backup.id);
+        }
         let response = node
             .request(controller.id, &ctrl_key, 11, b"network", Some(&public))
             .await;
@@ -219,7 +267,7 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
         } else {
             ensure!(response? == b"controller reply");
         }
-        if matches!(reply, ConfigReply::Backup) {
+        if matches!(reply, ConfigReply::Backup | ConfigReply::SilentLookup) {
             ensure!(node.root.id == backup.id);
         } else if matches!(
             reply,
@@ -234,11 +282,16 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
         let mut second = [0; 1500];
         let mut client_addr = None;
         let mut whois = [false; 2];
-        let mut slow_hello = None;
+        let mut slow_hello = None::<Vec<u8>>;
         let mut attempts = Vec::<[u8; 8]>::new();
         let challenge = backup.packet(client_id, 8, b"echo", &key2);
         let mut answered = false;
-        let mut introduced = false;
+        let mut introduced = [false; 2];
+        // Exercise both an already ready standby and one whose HELLO reply
+        // arrives while the first configuration request is outstanding.
+        let late_hello = matches!(reply, ConfigReply::Backup);
+        let silent_lookup = matches!(reply, ConfigReply::SilentLookup);
+        let mismatch = matches!(reply, ConfigReply::MismatchedController);
         loop {
             let (i, (len, from)) = tokio::select! {
                 result = fast.recv_from(&mut first) => (0, result?),
@@ -247,10 +300,15 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
             ensure!(*client_addr.get_or_insert(from) == from);
             let (sock, root, key) = [(&fast, &primary, &key1), (&slow, &backup, &key2)][i];
             let mut packet = [first.as_slice(), second.as_slice()][i][..len].to_vec();
+            ensure!(packet[13..18] == client_id);
             if packet[8..13] == controller.id {
                 decode(&mut packet, &ctrl_key)?;
+                ensure!(
+                    whois[i] && !(i == 1 && mismatch),
+                    "unverified controller route"
+                );
                 if packet[27] == 1 {
-                    ensure!(!attempts.is_empty() && whois[i]);
+                    ensure!(!introduced[i], "duplicate controller HELLO");
                     ensure!(packet[28..33] == VERSION && packet[41..46] == client_id);
                     // A relay is not the controller's physical endpoint.
                     ensure!(packet[112] == 0);
@@ -258,36 +316,41 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
                     ack.extend(&packet[..8]);
                     sock.send_to(&controller.packet(client_id, 3, &ack, &ctrl_key), from)
                         .await?;
-                    introduced = true;
+                    introduced[i] = true;
                     continue;
                 }
                 ensure!(packet[27] == 11 && &packet[28..] == b"network");
-                ensure!(whois[i]);
+                ensure!(
+                    std::mem::take(&mut introduced[i]),
+                    "missing controller HELLO before config"
+                );
                 attempts.push(packet[..8].try_into()?);
-                if matches!(reply, ConfigReply::NeedsHello) {
-                    let mut data = vec![11];
-                    data.extend(&packet[..8]);
-                    data.extend(b"controller reply");
-                    let mut response = controller.packet(client_id, 3, &data, &ctrl_key);
-                    if attempts.len() == 1 {
+                if attempts.len() == 1 && !silent_lookup {
+                    ensure!(i == 0, "first config must use the primary");
+                    if let Some(hello) = slow_hello.take() {
+                        slow.send_to(&hello, from).await?;
+                    }
+                    if matches!(reply, ConfigReply::NeedsHello) {
+                        let mut data = vec![11];
+                        data.extend(&packet[..8]);
+                        data.extend(b"controller reply");
+                        let mut response = controller.packet(client_id, 3, &data, &ctrl_key);
                         response[19] ^= 1;
                         sock.send_to(&response, from).await?;
-                        continue;
                     }
-                    ensure!(introduced, "no controller HELLO before retry");
-                    sock.send_to(&response, from).await?;
-                    return Ok(());
-                }
-                if attempts.len() < 3 {
-                    ensure!(i == 0);
                     continue;
                 }
                 ensure!(whois[1], "standby was never checked");
-                let mismatch = matches!(reply, ConfigReply::MismatchedController);
                 ensure!((i == 0) == mismatch, "wrong root after WHOIS");
+                if matches!(reply, ConfigReply::LateSuccess) {
+                    // Even after switching, answer a delayed controller
+                    // challenge via the root that delivered it.
+                    reverse_challenge(&fast, from, client_id, &controller, &ctrl_key, 8, true)
+                        .await?;
+                }
                 let (via, nonce) = match reply {
-                    ConfigReply::Backup => (sock, attempts[2]),
-                    _ => (&fast, attempts[0]),
+                    ConfigReply::LateSuccess | ConfigReply::LateRejection => (&fast, attempts[0]),
+                    _ => (sock, *attempts.last().unwrap()),
                 };
                 let mut data = vec![11];
                 data.extend(nonce);
@@ -311,7 +374,7 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
                     answered = true;
                     continue;
                 }
-                1 if i == 1 && !whois[0] => {
+                1 if i == 1 && (!whois[0] || (late_hello && attempts.is_empty())) => {
                     slow_hello = Some(root.packet(client_id, 3, &data, key));
                     continue;
                 }
@@ -319,18 +382,39 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
                 4 => {
                     ensure!(packet[28..] == controller.id);
                     if i == 1 {
-                        ensure!(answered && !attempts.is_empty());
-                    } else {
+                        ensure!(answered, "standby reverse challenge was not answered");
+                    } else if !whois[0] {
                         slow.send_to(&challenge, from).await?;
                     }
                     whois[i] = true;
-                    if let Some(reply) = slow_hello.take() {
-                        slow.send_to(&reply, from).await?;
+                    if !late_hello {
+                        if let Some(hello) = slow_hello.take() {
+                            slow.send_to(&hello, from).await?;
+                        }
+                    }
+                    if i == 0 && silent_lookup {
+                        continue;
                     }
                     data.extend(controller.id);
                     data.push(0);
                     data.extend(controller.public);
-                    if i == 1 && matches!(reply, ConfigReply::MismatchedController) {
+                    if i == 1 && silent_lookup {
+                        // The first reply may refer to a different controller.
+                        // Keep waiting for this lookup's matching identity.
+                        let mut unrelated = data.clone();
+                        unrelated[9] ^= 1;
+                        unrelated.push(0);
+                        sock.send_to(&root.packet(client_id, 3, &unrelated, key), from)
+                            .await?;
+                    }
+                    if i == 1 && mismatch {
+                        // Neither a stale reply with the right identity nor
+                        // the current reply with the wrong one may switch roots.
+                        let mut stale = data.clone();
+                        stale[1] ^= 1;
+                        stale.push(0);
+                        sock.send_to(&root.packet(client_id, 3, &stale, key), from)
+                            .await?;
                         *data.last_mut().unwrap() ^= 1;
                     }
                     data.push(0);
@@ -341,7 +425,9 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
                 .await?;
         }
     };
-    timeout(Duration::from_secs(12), async {
+    // Permit scheduling jitter around the first retry, but not another
+    // three-second wait before even asking the standby for its WHOIS.
+    timeout(Duration::from_millis(2800), async {
         tokio::try_join!(run, serve)
     })
     .await

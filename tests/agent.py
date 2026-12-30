@@ -44,7 +44,7 @@ API_CHECKS = [
 # Optional offline reference implementation. The regular suites never require
 # or start an official ZeroTier service.
 ZT_CASES = {
-    "UB-ZT-INTEROP": ["wake", "native-first", "busy-port", "relay-native-first", "rust-pair"],
+    "UB-ZT-INTEROP": ["wake", "cold-port", "native-first", "busy-port", "relay-native-first", "rust-pair"],
     "UB-ZT-ROOT": ["root-only", "standby-only"],
     "UB-ZT-P2P": ["idle-p2p"],
     "UB-ZT-REFRESH": ["renew"],
@@ -61,6 +61,12 @@ PROVIDERS = {
         "policy::tests::short_or_unsigned_config_is_rejected",
         "tests::startup_answers_reverse_challenges_while_awaiting_other_replies",
         "tests::startup_retries_config_via_another_authenticated_root",
+        "tests::startup_uses_authenticated_standby_when_primary_whois_is_silent",
+        "tests::standby_must_confirm_the_original_controller_identity",
+        "tests::root_switch_accepts_a_delayed_controller_reply",
+        "tests::root_switch_honors_a_delayed_controller_rejection",
+        "port::tests::hint_only_contains_the_last_nonprivileged_port",
+        "port::tests::invalid_or_unavailable_hints_are_ignored",
         "tests::retry_reintroduces_client_to_controller_after_unusable_reply",
         "tests::wake_reuses_a_free_port_and_falls_back_if_occupied",
         "tests::silent_planet_clears_the_unreachable_port_hint",

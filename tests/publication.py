@@ -13,7 +13,7 @@ import webui_licenses
 ROOT = Path(__file__).resolve().parents[1]
 GIT = ["git", "--no-replace-objects"]
 MIT_SHA256 = "5a55ffa933143ae7abf68aee7a62e1fa0b6c575a0f19ad19929a4ea2557d1dce"
-PRIVATE_NAMES = {"braid.yaml", "identity.secret", ".env"}
+PRIVATE_NAMES = {"braid.yaml", "identity.secret", "udp.port", ".env"}
 PRIVATE_SUFFIXES = (".relay.json", ".key", ".p12", ".pfx", ".jks", ".keystore",
                     ".pcap", ".pcapng", ".keylog", ".pem", ".dmp", ".mobileprovision", ".jsonl")
 SENSITIVE = re.compile(
@@ -43,6 +43,7 @@ def private_identity(line):
 def path_issue(name):
     path = PurePosixPath(name.lower())
     if (path.name in PRIVATE_NAMES or path.name.endswith(PRIVATE_SUFFIXES)
+            or path.match(".udp.port.*.tmp")
             or path.match("braid-diagnostics*.json") or "secrets" in path.parts
             or path.parts[0] == "private"
             or (path.name.startswith(".env.") and path.name != ".env.example")):
