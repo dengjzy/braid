@@ -79,14 +79,14 @@ impl Local {
         armor(&mut p, key, verb != 1);
         p
     }
-    fn hello(&self, to: Id, key: &Key, addr: SocketAddr) -> Vec<u8> {
+    fn hello(&self, to: Id, key: &Key, addr: Option<SocketAddr>) -> Vec<u8> {
         let mut b = VERSION.to_vec();
         b.extend(now().to_be_bytes());
         b.extend(self.id);
         b.push(0);
         b.extend(self.public);
         b.push(0);
-        if let SocketAddr::V4(a) = addr {
+        if let Some(SocketAddr::V4(a)) = addr {
             b.push(4);
             b.extend(a.ip().octets());
             b.extend(a.port().to_be_bytes());
@@ -256,7 +256,7 @@ impl Node {
         for _ in 0..3 {
             let mut pending = Vec::<[u8; 8]>::new();
             for r in &roots {
-                let p = me.hello(r.id, &r.key, r.addr);
+                let p = me.hello(r.id, &r.key, Some(r.addr));
                 udp.send_to(&p, r.addr).await?;
                 pending.push(p[..8].try_into()?);
             }
@@ -334,6 +334,15 @@ impl Node {
         }
     }
 
+    // Root handshakes only introduce us to the relay. On a configuration
+    // retry, advertise our identity and supported protocol to the controller
+    // itself. Its physical endpoint is unknown. No HELLO response grants access.
+    async fn introduce_controller(&self, id: Id, key: &Key) -> Result<()> {
+        let hello = self.me.hello(id, key, None);
+        self.udp.send_to(&hello, self.root.addr).await?;
+        Ok(())
+    }
+
     async fn request(
         &mut self,
         id: Id,
@@ -355,8 +364,11 @@ impl Node {
         let mut pending = Vec::<[u8; 8]>::with_capacity(waits.len());
         for &wait in waits {
             if verb == 11 && !pending.is_empty() {
-                let hello = self.me.hello(self.root.id, &self.root.key, self.root.addr);
+                let hello = self
+                    .me
+                    .hello(self.root.id, &self.root.key, Some(self.root.addr));
                 self.udp.send_to(&hello, self.root.addr).await?;
+                self.introduce_controller(id, key).await?;
             }
             let req = self.me.packet(id, verb, data, key);
             pending.push(req[..8].try_into()?);
@@ -452,7 +464,6 @@ impl Node {
             .request(id, &key, 11, &data, Some(&public))
             .await
             .context("ZeroTier network configuration")?;
-        self.standby.clear();
         Policy::load(&raw, net, self.me.id, public, key)
     }
 }
@@ -487,13 +498,48 @@ fn gather(cfg: &Policy, ip: Ipv4Addr) -> Vec<u8> {
     g
 }
 impl Node {
+    // The root used to reach the controller may not know a particular
+    // peer. Only include other pinned roots after their authenticated HELLO.
+    fn relays(&self) -> impl Iterator<Item = &Root> {
+        std::iter::once(&self.root).chain(
+            self.standby
+                .iter()
+                .filter_map(|(r, state)| (!matches!(state, RootCheck::Hello(_))).then_some(r)),
+        )
+    }
+
+    async fn refresh_roots(&mut self) -> Result<()> {
+        let primary = &self.root;
+        self.udp
+            .send_to(
+                &self.me.hello(primary.id, &primary.key, Some(primary.addr)),
+                primary.addr,
+            )
+            .await?;
+        for (root, state) in &mut self.standby {
+            let hello = self.me.hello(root.id, &root.key, Some(root.addr));
+            if let RootCheck::Hello(nonce) = state {
+                nonce.copy_from_slice(&hello[..8]);
+            }
+            let _ = self.udp.send_to(&hello, root.addr).await;
+        }
+        Ok(())
+    }
+
     async fn announce(&self, cfg: &Policy) -> Result<()> {
         let g = group(cfg.net, cfg.ip);
-        for (id, key) in [(self.root.id, &self.root.key), (cfg.ctrl, &cfg.key)] {
-            self.udp
-                .send_to(&self.me.packet(id, 9, &g, key), self.root.addr)
-                .await?;
+        for r in self.relays() {
+            let sent = self
+                .udp
+                .send_to(&self.me.packet(r.id, 9, &g, &r.key), r.addr)
+                .await;
+            if r.id == self.root.id {
+                sent?;
+            }
         }
+        self.udp
+            .send_to(&self.me.packet(cfg.ctrl, 9, &g, &cfg.key), self.root.addr)
+            .await?;
         Ok(())
     }
 }

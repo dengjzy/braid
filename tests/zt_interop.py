@@ -195,7 +195,8 @@ def lab(outside, binary, scenario):
         identity(rust)
         shutil.copyfile(root / "identity.public", rust / "moon.public")
         (rust / "network").write_text(nid)
-        if scenario in ("rust-pair", "root-only"):
+        root_only = scenario in ("root-only", "standby-only")
+        if scenario == "rust-pair" or root_only:
             (rust / "second").mkdir()
             identity(rust / "second")
         elif scenario != "expire":
@@ -216,7 +217,7 @@ def lab(outside, binary, scenario):
                    BRAID_ZT_LAB=str(rust), BRAID_ZT_CASE=scenario)
         test = spawn(stack, *rust_ns, binary, "--ignored", "--show-output", "--exact", "lab::official_udp",
                      env=env, quiet=False)
-        if scenario in ("expire", "root-only"):
+        if scenario == "expire" or root_only:
             wait_for(lambda: (rust / "configured").exists() or test.poll() is not None,
                      50, "initial Rust configuration")
             require((rust / "configured").exists(), "no signed configuration")
@@ -224,11 +225,11 @@ def lab(outside, binary, scenario):
             require(controller_process.poll() is None, "controller exited early")
             controller_process.terminate()
             controller_process.wait(timeout=5)
-            if scenario == "root-only":
+            if root_only:
                 require(root_process.poll() is None, "root exited before discovery")
                 (rust / "controller-stopped").touch()
         require(test.wait(timeout=295) == 0, "ZeroTier test failed")
-        if scenario == "root-only":
+        if root_only:
             require(root_process.poll() is None, "root exited during discovery")
         if scenario.endswith("native-first"):
             require(peer.wait(timeout=3) == 0 and (rust / "done").exists(), "incomplete echoes")

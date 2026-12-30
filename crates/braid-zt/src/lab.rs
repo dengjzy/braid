@@ -113,10 +113,23 @@ async fn official_udp() -> Result<()> {
         let cfg = node.config(net).await?;
         (node, cfg)
     };
-    let relay = matches!(
-        case.as_str(),
-        "busy-port" | "relay-native-first" | "root-only"
-    );
+    let root_only = matches!(case.as_str(), "root-only" | "standby-only");
+    // Keep the actual signed configuration and the authenticated test root.
+    // Only the first client has a silent primary when discovery starts.
+    let _silent = if case == "standby-only" {
+        let sink = UdpSocket::bind("127.0.0.1:0").await?;
+        let silent = Root {
+            id: [0; 5],
+            addr: sink.local_addr()?,
+            key: Zeroizing::new([0; 32]),
+        };
+        let live = std::mem::replace(&mut node.root, silent);
+        node.standby.push((live, RootCheck::Previous));
+        Some(sink)
+    } else {
+        None
+    };
+    let relay = root_only || matches!(case.as_str(), "busy-port" | "relay-native-first");
     node.relay_only = relay;
     let started = Instant::now();
     let mut engine = Engine::start(node, cfg, 7734).await?;
@@ -136,8 +149,8 @@ async fn official_udp() -> Result<()> {
         );
         return Ok(());
     }
-    if matches!(case.as_str(), "rust-pair" | "root-only") {
-        rust_pair(&dir, net, &engine, case == "root-only").await?;
+    if case == "rust-pair" || root_only {
+        rust_pair(&dir, net, &engine, root_only).await?;
         return engine.shutdown().await;
     }
     let ip: Ipv4Addr = read_to_string(dir.join("target"))?.parse()?;

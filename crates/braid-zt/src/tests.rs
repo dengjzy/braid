@@ -100,7 +100,7 @@ async fn startup_answers_reverse_challenges_while_awaiting_other_replies() -> Re
             let probe = if challenge == 8 {
                 root.packet(id, 8, b"echo", &root_key)
             } else {
-                root.hello(id, &root_key, from)
+                root.hello(id, &root_key, Some(from))
             };
             let mut invalid = probe.clone();
             invalid[19] ^= 1;
@@ -150,6 +150,12 @@ enum ConfigReply {
     LateSuccess,
     LateRejection,
     MismatchedController,
+    NeedsHello,
+}
+
+#[tokio::test]
+async fn retry_reintroduces_client_to_controller_after_unusable_reply() -> Result<()> {
+    two_roots(ConfigReply::NeedsHello).await
 }
 
 #[tokio::test]
@@ -232,6 +238,7 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
         let mut attempts = Vec::<[u8; 8]>::new();
         let challenge = backup.packet(client_id, 8, b"echo", &key2);
         let mut answered = false;
+        let mut introduced = false;
         loop {
             let (i, (len, from)) = tokio::select! {
                 result = fast.recv_from(&mut first) => (0, result?),
@@ -242,9 +249,35 @@ async fn two_roots(reply: ConfigReply) -> Result<()> {
             let mut packet = [first.as_slice(), second.as_slice()][i][..len].to_vec();
             if packet[8..13] == controller.id {
                 decode(&mut packet, &ctrl_key)?;
+                if packet[27] == 1 {
+                    ensure!(!attempts.is_empty() && whois[i]);
+                    ensure!(packet[28..33] == VERSION && packet[41..46] == client_id);
+                    // A relay is not the controller's physical endpoint.
+                    ensure!(packet[112] == 0);
+                    let mut ack = vec![1];
+                    ack.extend(&packet[..8]);
+                    sock.send_to(&controller.packet(client_id, 3, &ack, &ctrl_key), from)
+                        .await?;
+                    introduced = true;
+                    continue;
+                }
                 ensure!(packet[27] == 11 && &packet[28..] == b"network");
                 ensure!(whois[i]);
                 attempts.push(packet[..8].try_into()?);
+                if matches!(reply, ConfigReply::NeedsHello) {
+                    let mut data = vec![11];
+                    data.extend(&packet[..8]);
+                    data.extend(b"controller reply");
+                    let mut response = controller.packet(client_id, 3, &data, &ctrl_key);
+                    if attempts.len() == 1 {
+                        response[19] ^= 1;
+                        sock.send_to(&response, from).await?;
+                        continue;
+                    }
+                    ensure!(introduced, "no controller HELLO before retry");
+                    sock.send_to(&response, from).await?;
+                    return Ok(());
+                }
                 if attempts.len() < 3 {
                     ensure!(i == 0);
                     continue;

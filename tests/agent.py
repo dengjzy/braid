@@ -45,7 +45,7 @@ API_CHECKS = [
 # or start an official ZeroTier service.
 ZT_CASES = {
     "UB-ZT-INTEROP": ["wake", "native-first", "busy-port", "relay-native-first", "rust-pair"],
-    "UB-ZT-ROOT": ["root-only"],
+    "UB-ZT-ROOT": ["root-only", "standby-only"],
     "UB-ZT-REFRESH": ["renew"],
     "UB-ZT-EXPIRY": ["expire"],
 }
@@ -60,6 +60,7 @@ PROVIDERS = {
         "policy::tests::short_or_unsigned_config_is_rejected",
         "tests::startup_answers_reverse_challenges_while_awaiting_other_replies",
         "tests::startup_retries_config_via_another_authenticated_root",
+        "tests::retry_reintroduces_client_to_controller_after_unusable_reply",
         "tests::wake_reuses_a_free_port_and_falls_back_if_occupied",
         "tests::silent_planet_clears_the_unreachable_port_hint",
         "transport::tests::quick_replies_do_not_trigger_repeated_gathers",

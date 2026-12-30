@@ -111,6 +111,9 @@ impl Drop for Engine {
     }
 }
 struct Route {
+    // Start with a pinned root that answered WHOIS. Prefer the one
+    // that actually delivered the peer's verified ownership proof.
+    relay: SocketAddr,
     key: Key,
     ip: Option<Ipv4Addr>,
     last: Instant,
@@ -157,7 +160,7 @@ impl Route {
     fn destination(&self, n: &Node) -> SocketAddr {
         self.direct
             .filter(|_| !n.relay_only && self.active())
-            .map_or(n.root.addr, |(a, _)| a)
+            .map_or(self.relay, |(a, _)| a)
     }
     async fn challenge_path(&mut self, n: &Node, id: Id, addr: SocketAddr) -> Result<()> {
         if n.relay_only
@@ -216,21 +219,18 @@ impl Mesh {
         if !self.begin_query(ip, peer, now) {
             return Ok(());
         }
-        // Announcements go to both the controller and the root. They can
-        // have different views of the same ARP group. Track replies separately
-        // so an empty response cannot consume the other outstanding query.
-        let root = (n.root.id, &n.root.key);
-        let (verb, data, targets) = if let Some(id) = peer {
-            (4, id.to_vec(), [Some(root), None])
-        } else {
-            let fallback = (c.ctrl != n.root.id).then_some(root);
-            (
-                13,
-                gather(c, ip.unwrap()),
-                [Some((c.ctrl, &c.key)), fallback],
-            )
+        // Each root can know a different subset of peers. Query them
+        // independently, preserving the existing global and per-IP limits.
+        let (verb, data) = match peer {
+            Some(id) => (4, id.to_vec()),
+            None => (13, gather(c, ip.unwrap())),
         };
-        for (dst, key) in targets.into_iter().flatten() {
+        let controller =
+            (peer.is_none() && c.ctrl != n.root.id).then_some((c.ctrl, &c.key, n.root.addr));
+        for (dst, key, addr) in controller
+            .into_iter()
+            .chain(n.relays().map(|r| (r.id, &r.key, r.addr)))
+        {
             if self.requests.len() >= MAX_QUERIES {
                 break;
             }
@@ -245,39 +245,44 @@ impl Mesh {
                     peer,
                 },
             );
-            n.udp.send_to(&p, n.root.addr).await?;
+            if let Err(e) = n.udp.send_to(&p, addr).await {
+                self.requests.remove(&p[..8]);
+                if addr == n.root.addr {
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
     }
-    async fn credentials(n: &Node, c: &Policy, id: Id, key: &Key) -> Result<()> {
+    async fn credentials(n: &Node, c: &Policy, id: Id, r: &Route) -> Result<()> {
         n.udp
-            .send_to(&n.me.packet(id, 10, &c.credentials(), key), n.root.addr)
+            .send_to(&n.me.packet(id, 10, &c.credentials(), &r.key), r.relay)
             .await?;
         Ok(())
     }
-    async fn discover(n: &Node, c: &Policy, id: Id, key: &Key, ip: Option<Ipv4Addr>) -> Result<()> {
-        Self::credentials(n, c, id, key).await?;
+    async fn discover(n: &Node, c: &Policy, id: Id, r: &Route, ip: Option<Ipv4Addr>) -> Result<()> {
+        Self::credentials(n, c, id, r).await?;
         // Ethernet stacks send their ownership proof when sending a frame,
         // not necessarily in response to our credentials. Never send queued
         // UDP payloads until Policy::owner has independently verified the IP.
         if let Some(ip) = ip {
             let query = arp::query(c.net, n.me.id, c.ip, ip);
             n.udp
-                .send_to(&n.me.packet(id, 14, &query, key), n.root.addr)
+                .send_to(&n.me.packet(id, 14, &query, &r.key), r.relay)
                 .await?;
         }
         Ok(())
     }
-    async fn advertise(n: &Node, id: Id, key: &Key) -> Result<()> {
+    async fn advertise(n: &Node, id: Id, r: &Route) -> Result<()> {
         if !n.relay_only {
             let probe = UdpSocket::bind("0.0.0.0:0").await?;
-            probe.connect(n.root.addr).await?;
+            probe.connect(r.relay).await?;
             if let SocketAddr::V4(a) = probe.local_addr()? {
                 let mut paths = vec![0, 1, 0, 0, 0, 4, 6];
                 paths.extend(a.ip().octets());
                 paths.extend(n.udp.local_addr()?.port().to_be_bytes());
                 n.udp
-                    .send_to(&n.me.packet(id, 16, &paths, key), n.root.addr)
+                    .send_to(&n.me.packet(id, 16, &paths, &r.key), r.relay)
                     .await?;
             }
         }
@@ -296,7 +301,7 @@ impl Mesh {
         };
         let addr = r.destination(n);
         #[cfg(test)]
-        eprintln!("transmit data via root={}", addr == n.root.addr);
+        eprintln!("transmit data via root={}", addr == r.relay);
         let p = braid_zt_wire::frame(
             n.me.id,
             *id,
@@ -320,15 +325,18 @@ impl Mesh {
         ensure!(p.len() >= 28 && p[8..13] == n.me.id, "wrong packet");
         let id: Id = p[13..18].try_into()?;
         ensure!(id != n.me.id, "self");
-        let relayed = src == n.root.addr || p[18] & 7 != 0;
+        let via_root = n.relays().any(|r| r.addr == src);
+        let relayed = via_root || p[18] & 7 != 0;
         // Answering a direct peer HELLO confirms a path the native peer
         // will then prefer for data. In relay-only mode never confirm it.
         if n.relay_only && !relayed && id != n.root.id && id != c.ctrl {
             return Ok(());
         }
         let iv: [u8; 8] = p[..8].try_into()?;
-        let key = if id == n.root.id {
-            &n.root.key
+        let root = n.relays().find(|r| r.id == id);
+        let key = if let Some(r) = root {
+            ensure!(src == r.addr, "wrong root endpoint");
+            &r.key
         } else if id == c.ctrl {
             &c.key
         } else if let Some(route) = self.routes.get(&id) {
@@ -338,7 +346,7 @@ impl Mesh {
             eprintln!(
                 "unrecognized peer len {} srcroot {} hops {}",
                 p.len(),
-                src == n.root.addr,
+                via_root,
                 p[18] & 7
             );
             if self.next_lookup <= Instant::now()
@@ -362,7 +370,7 @@ impl Mesh {
             "received {} bytes verb {} via root={}",
             data.len(),
             p[27],
-            src == n.root.addr
+            via_root
         );
         if p[27] == 3 && data.len() >= 9 {
             let nonce: [u8; 8] = data[1..9].try_into()?;
@@ -372,23 +380,31 @@ impl Mesh {
                 let d = &data[9..];
                 if let Some(peer) = q.peer {
                     ensure!(d.len() >= 71 && d[..5] == peer && d[5] == 0, "invalid peer");
-                    if self.routes.len() >= 128 || self.routes.contains_key(&peer) {
+                    let relay = root.context("WHOIS requires a known root")?.addr;
+                    if let Some(r) = self.routes.get(&peer) {
+                        // Another root can know the identity without having
+                        // a working path. Probe with the existing key only.
+                        if r.ip.is_none() && r.relay != relay {
+                            let proof = n.me.packet(peer, 10, &c.credentials(), &r.key);
+                            n.udp.send_to(&proof, relay).await?;
+                        }
                         return Ok(());
                     }
-                    let k = n.me.agree(&d[6..70])?;
-                    self.routes.insert(
-                        peer,
-                        Route {
-                            key: k.clone(),
-                            ip: None,
-                            last: Instant::now(),
-                            reply_at: None,
-                            arp_at: None,
-                            direct: None,
-                            challenge: None,
-                        },
-                    );
-                    Self::discover(n, c, peer, &k, q.ip).await?;
+                    if self.routes.len() >= 128 {
+                        return Ok(());
+                    }
+                    let route = Route {
+                        relay,
+                        key: n.me.agree(&d[6..70])?,
+                        ip: None,
+                        last: Instant::now(),
+                        reply_at: None,
+                        arp_at: None,
+                        direct: None,
+                        challenge: None,
+                    };
+                    Self::discover(n, c, peer, &route, q.ip).await?;
+                    self.routes.insert(peer, route);
                 } else if let Some(ip) = q.ip {
                     if !self.pending.contains_key(&ip) {
                         return Ok(());
@@ -396,11 +412,11 @@ impl Mesh {
                     ensure!(d.len() >= 24 && d[..18] == group(c.net, ip), "bad gather");
                     for entry in d[24..].chunks_exact(5).take(4) {
                         let peer: Id = entry.try_into()?;
-                        if peer == n.me.id || peer == c.ctrl || peer == n.root.id {
+                        if peer == n.me.id || peer == c.ctrl || n.relays().any(|r| peer == r.id) {
                             continue;
                         }
                         if let Some(r) = self.routes.get(&peer) {
-                            Self::discover(n, c, peer, &r.key, Some(ip)).await?
+                            Self::discover(n, c, peer, r, Some(ip)).await?
                         } else {
                             self.request(n, c, Some(ip), Some(peer)).await?;
                         }
@@ -409,7 +425,7 @@ impl Mesh {
                 return Ok(());
             }
         }
-        if !n.relay_only && id == n.root.id && p[27] == 5 && data.len() >= 13 && data[8] == 4 {
+        if !n.relay_only && root.is_some() && p[27] == 5 && data.len() >= 13 && data[8] == 4 {
             let target: Id = data[1..6].try_into()?;
             let addr = SocketAddr::from((
                 [data[9], data[10], data[11], data[12]],
@@ -456,14 +472,17 @@ impl Mesh {
         if p[27] == 10 {
             let ip = c.owner(id, data)?;
             ensure!(ip != c.ip, "conflicting peer address");
+            if via_root && r.ip.is_none() {
+                r.relay = src;
+            }
             // Retry asymmetrical discovery without endlessly echoing certificates.
             if r.ip != Some(ip)
                 || r.reply_at
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             {
                 r.reply_at = Some(Instant::now());
-                Self::credentials(n, c, id, &r.key).await?;
-                Self::advertise(n, id, &r.key).await?;
+                Self::credentials(n, c, id, r).await?;
+                Self::advertise(n, id, r).await?;
             }
             r.ip = Some(ip);
             r.last = Instant::now();
@@ -562,7 +581,7 @@ impl Renewal {
 }
 
 async fn run(
-    n: Node,
+    mut n: Node,
     mut c: Policy,
     local: SocketAddrV4,
     mut out: mpsc::Receiver<Out>,
@@ -607,6 +626,21 @@ async fn run(
                 let Some(packet) = packets.accept(n.me.id, src, &buf[..len]) else {
                     continue;
                 };
+                // A slower root may finish its handshake after the first
+                // signed configuration. It cannot supply peer routes yet.
+                if let Some((root, state)) = n.standby.iter_mut().find(|(r, s)| {
+                    matches!(s, RootCheck::Hello(_)) && r.addr == src && packet[13..18] == r.id
+                }) {
+                    let mut response = packet;
+                    if decode(&mut response, &root.key).is_ok() {
+                        if let Some(reply) = n.me.path_reply(&response, &root.key) {
+                            let _ = n.udp.send_to(&reply, src).await;
+                        } else {
+                            state.observe(&response, c.ctrl, None);
+                        }
+                    }
+                    continue;
+                }
                 if packet[13..18] == c.ctrl {
                     let mut control = packet.clone();
                     if decode(&mut control, &c.key).is_ok() {
@@ -675,25 +709,23 @@ async fn run(
                             && (age % 30 == 0
                                 || (age % 6 == 0 && r.last.elapsed() < Duration::from_secs(24)))
                         {
-                            Mesh::advertise(&n, *id, &r.key).await?;
+                            Mesh::advertise(&n, *id, r).await?;
                         }
                         if (r.ip.is_none() && r.last.elapsed() < Duration::from_secs(18))
                             || (r.ip.is_some() && age % 60 == 0)
                         {
-                            Mesh::credentials(&n, &c, *id, &r.key).await?;
+                            Mesh::credentials(&n, &c, *id, r).await?;
                         }
                     }
                 }
                 if age % 15 == 0 {
-                    n.udp
-                        .send_to(
-                            &n.me.hello(n.root.id, &n.root.key, n.root.addr),
-                            n.root.addr,
-                        )
-                        .await?;
+                    n.refresh_roots().await?;
                     n.announce(&c).await?;
                 }
                 if renewal.due(Instant::now(), age)? {
+                    if !renewal.pending.is_empty() {
+                        n.introduce_controller(c.ctrl, &c.key).await?;
+                    }
                     let message = n.me.packet(c.ctrl, 11, &metadata(c.net), &c.key);
                     #[cfg(test)]
                     eprintln!("requesting config");
