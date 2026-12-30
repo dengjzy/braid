@@ -119,8 +119,74 @@ struct Route {
     last: Instant,
     reply_at: Option<Instant>,
     arp_at: Option<Instant>,
-    direct: Option<(SocketAddr, Instant)>,
-    challenge: Option<(SocketAddr, [u8; 8], Instant)>,
+    direct: DirectPath,
+    rendezvous: Option<(SocketAddr, Instant)>,
+}
+
+// The router can leave a secondary channel idle for 20s. Verify the existing
+// UDP mapping before its 5s deadline rather than extending a dead path.
+const DIRECT_TTL: Duration = Duration::from_secs(5);
+const KEEPALIVE: Duration = Duration::from_secs(2);
+const RETRY_UNTIL: Duration = Duration::from_secs(20);
+const CHALLENGE_TTL: Duration = Duration::from_secs(8);
+const MAX_CHALLENGES: usize = 4;
+
+#[derive(Default)]
+struct DirectPath {
+    verified: Option<(SocketAddr, Instant)>,
+    // A private address advertisement can race the root's public endpoint.
+    // Match each reply against the address AND nonce that were challenged.
+    pending: VecDeque<(SocketAddr, [u8; 8], Instant)>,
+}
+
+impl DirectPath {
+    fn active(&self, now: Instant) -> Option<SocketAddr> {
+        self.verified
+            .filter(|(_, last)| now.duration_since(*last) < DIRECT_TTL)
+            .map(|(addr, _)| addr)
+    }
+
+    fn maintenance_target(&self, now: Instant) -> Option<SocketAddr> {
+        let (addr, last) = self.verified?;
+        let age = now.duration_since(last);
+        if !(KEEPALIVE..RETRY_UNTIL).contains(&age) {
+            return None;
+        }
+        // While falling back to the relay, retry the last proven endpoint
+        // at most every three seconds. A send never refreshes the deadline.
+        if age >= DIRECT_TTL
+            && self
+                .pending
+                .iter()
+                .any(|&(a, _, t)| a == addr && now.duration_since(t) < Duration::from_secs(3))
+        {
+            return None;
+        }
+        Some(addr)
+    }
+
+    fn allow_probe(&self, addr: SocketAddr, now: Instant) -> bool {
+        !self
+            .pending
+            .iter()
+            .any(|&(a, _, t)| a == addr && now.duration_since(t) < Duration::from_millis(500))
+    }
+
+    fn track(&mut self, addr: SocketAddr, nonce: [u8; 8], now: Instant) {
+        if self.pending.len() == MAX_CHALLENGES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((addr, nonce, now));
+    }
+
+    fn confirm(&mut self, addr: SocketAddr, nonce: &[u8], now: Instant) {
+        if self.pending.iter().any(|&(a, iv, sent)| {
+            a == addr && iv == nonce && now.duration_since(sent) < CHALLENGE_TTL
+        }) {
+            self.verified = Some((addr, now));
+            self.pending.clear();
+        }
+    }
 }
 struct Query {
     time: Instant,
@@ -153,29 +219,30 @@ struct Mesh {
     next_lookup: Instant,
 }
 impl Route {
-    fn active(&self) -> bool {
-        self.direct
-            .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5))
-    }
     fn destination(&self, n: &Node) -> SocketAddr {
         self.direct
-            .filter(|_| !n.relay_only && self.active())
-            .map_or(self.relay, |(a, _)| a)
+            .active(Instant::now())
+            .filter(|_| !n.relay_only)
+            .unwrap_or(self.relay)
     }
     async fn challenge_path(&mut self, n: &Node, id: Id, addr: SocketAddr) -> Result<()> {
+        if self.direct.active(Instant::now()).is_some() {
+            return Ok(());
+        }
+        self.probe(n, id, addr).await
+    }
+    async fn probe(&mut self, n: &Node, id: Id, addr: SocketAddr) -> Result<()> {
+        let now = Instant::now();
         if n.relay_only
             || self.ip.is_none()
             || !valid_target(addr)
-            || self.active()
-            || self
-                .challenge
-                .is_some_and(|(a, _, t)| a == addr && t.elapsed() < Duration::from_millis(500))
+            || !self.direct.allow_probe(addr, now)
         {
             return Ok(());
         }
         let probe = n.me.packet(id, 8, &[], &self.key);
-        self.challenge = Some((addr, probe[..8].try_into()?, Instant::now()));
         n.udp.send_to(&probe, addr).await?;
+        self.direct.track(addr, probe[..8].try_into()?, now);
         Ok(())
     }
 }
@@ -400,8 +467,8 @@ impl Mesh {
                         last: Instant::now(),
                         reply_at: None,
                         arp_at: None,
-                        direct: None,
-                        challenge: None,
+                        direct: DirectPath::default(),
+                        rendezvous: None,
                     };
                     Self::discover(n, c, peer, &route, q.ip).await?;
                     self.routes.insert(peer, route);
@@ -432,7 +499,13 @@ impl Mesh {
                 u16::from_be_bytes([data[6], data[7]]),
             ));
             if let Some(r) = self.routes.get_mut(&target) {
-                r.challenge_path(n, target, addr).await?;
+                if r.ip.is_none() && valid_target(addr) {
+                    // Keep one authenticated hint until ownership is known.
+                    // Do not contact the endpoint before verifying the peer.
+                    r.rendezvous = Some((addr, Instant::now()));
+                } else {
+                    r.challenge_path(n, target, addr).await?;
+                }
             }
             return Ok(());
         }
@@ -448,15 +521,14 @@ impl Mesh {
         let Some(r) = self.routes.get_mut(&id) else {
             return Ok(());
         };
-        if p[27] == 3
+        if !relayed
+            && !n.relay_only
+            && r.ip.is_some()
+            && p[27] == 3
             && data.len() >= 9
             && data[0] == 8
-            && r.challenge.is_some_and(|(addr, nonce, t)| {
-                addr == src && data[1..9] == nonce && t.elapsed() < Duration::from_secs(8)
-            })
         {
-            r.direct = Some((src, Instant::now()));
-            r.challenge = None;
+            r.direct.confirm(src, &data[1..9], Instant::now());
         }
         if !n.relay_only
             && p[27] == 16
@@ -486,6 +558,13 @@ impl Mesh {
             }
             r.ip = Some(ip);
             r.last = Instant::now();
+            if let Some((addr, _)) = r
+                .rendezvous
+                .take()
+                .filter(|(_, t)| t.elapsed() < CHALLENGE_TTL)
+            {
+                let _ = r.challenge_path(n, id, addr).await;
+            }
             if let Some(pending) = self.pending.remove(&ip) {
                 for (dst, bytes) in pending.packets {
                     self.transmit(n, c, local, dst, &bytes).await?;
@@ -524,11 +603,13 @@ impl Mesh {
             if let Some((from, msg)) = braid_udp4::decode(&data[10..], local) {
                 ensure!(r.ip == Some(*from.ip()), "unverified source");
                 let flags = if relayed { FLAG_RELAY_PATH } else { 0 };
-                if flags == 0 && r.direct.is_some_and(|(addr, _)| addr == src) {
-                    r.direct = Some((src, Instant::now()));
-                }
                 if flags == 0 {
-                    r.challenge_path(n, id, src).await?;
+                    let now = Instant::now();
+                    if r.direct.active(now) == Some(src) {
+                        r.direct.verified = Some((src, now));
+                    } else {
+                        let _ = r.challenge_path(n, id, src).await;
+                    }
                 }
                 let _ = input.try_send((from, msg.to_vec(), flags));
             }
@@ -580,6 +661,58 @@ impl Renewal {
     }
 }
 
+// Windows can report an earlier UDP port-unreachable on the next receive.
+// A stale peer endpoint must not close the shared socket. Keep the retry
+// deadline across select! cancellations so sends and timers stay responsive.
+#[derive(Default)]
+struct UdpReceive {
+    retry: Option<(Instant, Duration)>,
+}
+
+impl UdpReceive {
+    fn observe(
+        &mut self,
+        result: io::Result<(usize, SocketAddr)>,
+        now: Instant,
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        match result {
+            Ok(packet) => {
+                self.retry = None;
+                Ok(Some(packet))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let delay = self.retry.map_or(Duration::from_millis(2), |(_, delay)| {
+                    (delay * 2).min(Duration::from_millis(64))
+                });
+                self.retry = Some((now + delay, delay));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn recv_from(
+        &mut self,
+        udp: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            if let Some((deadline, _)) = self.retry {
+                tokio::time::sleep_until(deadline).await;
+            }
+            let result = udp.recv_from(buf).await;
+            if let Some(packet) = self.observe(result, Instant::now())? {
+                return Ok(packet);
+            }
+        }
+    }
+}
+
 async fn run(
     mut n: Node,
     mut c: Policy,
@@ -588,6 +721,7 @@ async fn run(
     input: mpsc::Sender<In>,
 ) -> Result<()> {
     let mut m = Mesh::new();
+    let mut receive = UdpReceive::default();
     let mut buf = [0; fragments::MAX_PACKET + 1];
     let mut packets = fragments::Packets::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -602,7 +736,7 @@ async fn run(
         }
         let event = tokio::select! {
             msg=out.recv()=>Event::Send(msg),
-            result=n.udp.recv_from(&mut buf)=>Event::Receive(result),
+            result=receive.recv_from(&n.udp, &mut buf)=>Event::Receive(result),
             _=tick.tick()=>Event::Tick,
         };
         match event {
@@ -697,6 +831,15 @@ async fn run(
                     .retain(|_, p| p.started.elapsed() < Duration::from_secs(20));
                 m.routes
                     .retain(|_, r| r.last.elapsed() < Duration::from_secs(120));
+                if !n.relay_only {
+                    let now = Instant::now();
+                    for (id, r) in &mut m.routes {
+                        if let Some(addr) = r.direct.maintenance_target(now) {
+                            // An optional direct probe must never take down the relay.
+                            let _ = r.probe(&n, *id, addr).await;
+                        }
+                    }
+                }
                 for ip in m.pending.keys().copied().collect::<Vec<_>>() {
                     m.request(&n, &c, Some(ip), None).await?;
                 }
@@ -705,7 +848,7 @@ async fn run(
                         // Candidate packets may arrive before proof of membership.
                         if !n.relay_only
                             && r.ip.is_some()
-                            && !r.active()
+                            && r.direct.active(Instant::now()).is_none()
                             && (age % 30 == 0
                                 || (age % 6 == 0 && r.last.elapsed() < Duration::from_secs(24)))
                         {
@@ -740,6 +883,87 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_peer_errors_back_off_until_a_packet_arrives() -> io::Result<()> {
+        use io::ErrorKind::{ConnectionRefused, ConnectionReset};
+
+        let mut receive = UdpReceive::default();
+        let mut now = Instant::now();
+        for (i, ms) in [2, 4, 8, 16, 32, 64, 64, 64].into_iter().enumerate() {
+            let kind = [ConnectionReset, ConnectionRefused][i % 2];
+            assert_eq!(receive.observe(Err(kind.into()), now)?, None);
+            let delay = Duration::from_millis(ms);
+            now += delay;
+            assert_eq!(receive.retry, Some((now, delay)));
+        }
+
+        let packet = (512, SocketAddr::from(([192, 0, 2, 7], 9993)));
+        assert_eq!(receive.observe(Ok(packet), now)?, Some(packet));
+        assert_eq!(receive.retry, None);
+        assert_eq!(receive.observe(Err(ConnectionRefused.into()), now)?, None);
+        let delay = Duration::from_millis(2);
+        assert_eq!(receive.retry, Some((now + delay, delay)));
+        Ok(())
+    }
+
+    #[test]
+    fn udp_socket_failure_still_propagates_after_a_peer_error() {
+        let now = Instant::now();
+        let mut receive = UdpReceive::default();
+        let reset = io::ErrorKind::ConnectionReset;
+        assert_eq!(receive.observe(Err(reset.into()), now).unwrap(), None);
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotConnected] {
+            let err = receive.observe(Err(kind.into()), now).unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+    }
+
+    #[test]
+    fn direct_expiry_is_not_extended_by_unanswered_maintenance() {
+        let now = Instant::now();
+        let endpoint = SocketAddr::from(([192, 0, 2, 7], 9993));
+        let mut path = DirectPath::default();
+        path.track(endpoint, [1; 8], now);
+        path.confirm(endpoint, &[1; 8], now);
+        assert_eq!(path.active(now), Some(endpoint));
+        assert_eq!(path.maintenance_target(now + Duration::from_secs(1)), None);
+        for s in 2..5 {
+            let tick = now + Duration::from_secs(s);
+            assert_eq!(path.maintenance_target(tick), Some(endpoint));
+            path.track(endpoint, [s as u8; 8], tick);
+        }
+        assert_eq!(path.active(now + DIRECT_TTL), None);
+        assert_eq!(path.maintenance_target(now + DIRECT_TTL), None);
+        let retry = now + Duration::from_secs(7);
+        assert_eq!(path.maintenance_target(retry), Some(endpoint));
+        assert_eq!(path.maintenance_target(now + RETRY_UNTIL), None);
+        path.confirm(endpoint, &[4; 8], now + RETRY_UNTIL);
+        assert_eq!(path.active(now + RETRY_UNTIL), None);
+    }
+
+    #[test]
+    fn public_and_lan_challenges_are_independent_and_bounded() {
+        let now = Instant::now();
+        let wan = SocketAddr::from(([192, 0, 2, 7], 9993));
+        let lan = SocketAddr::from(([10, 0, 0, 7], 9993));
+        let mut path = DirectPath::default();
+        path.track(wan, [1; 8], now);
+        assert!(!path.allow_probe(wan, now));
+        assert!(path.allow_probe(lan, now));
+        path.track(lan, [2; 8], now);
+        path.confirm(lan, &[1; 8], now);
+        path.confirm(wan, &[3; 8], now);
+        assert_eq!(path.active(now), None);
+        path.confirm(wan, &[1; 8], now);
+        path.confirm(lan, &[2; 8], now);
+        assert_eq!(path.active(now), Some(wan));
+        assert!(path.pending.is_empty());
+        for i in 0..20 {
+            path.track(lan, [i; 8], now);
+        }
+        assert_eq!(path.pending.len(), MAX_CHALLENGES);
+    }
 
     #[tokio::test]
     async fn shutdown_only_reports_safe_controller_failures() {

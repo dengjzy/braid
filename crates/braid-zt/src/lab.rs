@@ -51,12 +51,67 @@ async fn reopen(mut node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> 
     Ok((next, cfg))
 }
 
-async fn rust_pair(dir: &Path, net: u64, first: &Engine, root_only: bool) -> Result<()> {
+async fn direct_round(first: &Engine, other: &Engine) -> Result<bool> {
+    // Queue both first packets before receiving either one. A response to a
+    // new application request must not warm up the reverse direction.
+    let forward = payload(512);
+    let reverse = payload(512);
+    first.send_to(&forward, other.local_addr()).await?;
+    other.send_to(&reverse, first.local_addr()).await?;
+    let mut direct = true;
+    for (src, dst, expected) in [(first, other, forward), (other, first, reverse)] {
+        let mut buf = [0; 1500];
+        let (len, from, flags) = dst.recv_from(&mut buf).await?;
+        ensure!(
+            from == src.local_addr() && buf[..len] == expected,
+            "wrong P2P payload"
+        );
+        direct &= flags & FLAG_RELAY_PATH == 0;
+    }
+    Ok(direct)
+}
+
+async fn idle_p2p(dir: &Path, first: &Engine, other: &Engine) -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        while !direct_round(first, other).await? {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("no bidirectional direct path before idle")??;
+    fs::write(dir.join("direct-ready"), b"ok")?;
+    timeout(Duration::from_secs(10), async {
+        while !dir.join("root-stopped").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("lab root did not stop")?;
+    // Match the core router's idle probe interval. No new root rendezvous
+    // may mask the loss of an already verified direct endpoint.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    ensure!(first.is_online() && other.is_online(), "early channel exit");
+    ensure!(
+        timeout(Duration::from_secs(5), direct_round(first, other))
+            .await
+            .context("missing first P2P packet after idle")??,
+        "first packet after idle used relay"
+    );
+    Ok(())
+}
+
+async fn rust_pair(dir: &Path, net: u64, first: &Engine, case: &str) -> Result<()> {
+    let root_only = matches!(case, "root-only" | "standby-only");
     let mut node = connect(dir, &dir.join("second")).await?;
     let cfg = node.config(net).await?;
     node.relay_only = root_only;
     let mut other = Engine::start(node, cfg, 7734).await?;
     ensure!(first.local_addr() != other.local_addr());
+    if case == "idle-p2p" {
+        idle_p2p(dir, first, &other).await?;
+        return other.shutdown().await;
+    }
     if root_only {
         // Neither peer has sent a payload or looked up the other. Keep both
         // signed configurations, but remove the controller before discovery.
@@ -149,8 +204,8 @@ async fn official_udp() -> Result<()> {
         );
         return Ok(());
     }
-    if case == "rust-pair" || root_only {
-        rust_pair(&dir, net, &engine, root_only).await?;
+    if matches!(case.as_str(), "rust-pair" | "idle-p2p") || root_only {
+        rust_pair(&dir, net, &engine, &case).await?;
         return engine.shutdown().await;
     }
     let ip: Ipv4Addr = read_to_string(dir.join("target"))?.parse()?;

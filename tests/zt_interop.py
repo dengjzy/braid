@@ -196,7 +196,7 @@ def lab(outside, binary, scenario):
         shutil.copyfile(root / "identity.public", rust / "moon.public")
         (rust / "network").write_text(nid)
         root_only = scenario in ("root-only", "standby-only")
-        if scenario == "rust-pair" or root_only:
+        if scenario in ("rust-pair", "idle-p2p") or root_only:
             (rust / "second").mkdir()
             identity(rust / "second")
         elif scenario != "expire":
@@ -217,6 +217,14 @@ def lab(outside, binary, scenario):
                    BRAID_ZT_LAB=str(rust), BRAID_ZT_CASE=scenario)
         test = spawn(stack, *rust_ns, binary, "--ignored", "--show-output", "--exact", "lab::official_udp",
                      env=env, quiet=False)
+        if scenario == "idle-p2p":
+            wait_for(lambda: (rust / "direct-ready").exists() or test.poll() is not None,
+                     130, "direct path warmup")
+            require((rust / "direct-ready").exists(), "no bidirectional direct path")
+            require(root_process.poll() is None, "root exited before warmup")
+            root_process.terminate()
+            root_process.wait(timeout=5)
+            (rust / "root-stopped").touch()
         if scenario == "expire" or root_only:
             wait_for(lambda: (rust / "configured").exists() or test.poll() is not None,
                      50, "initial Rust configuration")

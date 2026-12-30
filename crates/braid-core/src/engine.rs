@@ -2214,10 +2214,17 @@ impl EngineActor {
     }
 
     fn path_flags(&mut self, peer: &str, link: &str, path: Path, flags: u8, now: Instant) {
-        if path.driver != DriverKind::Direct {
-            // Relay flags are positive hints. A missing flag leaves the control
-            // plane's path classification in place.
-            let class = crate::scoring::classify_path(path.driver, PathKind::Unknown, flags, None);
+        if path.driver == DriverKind::Direct {
+            return;
+        }
+        let class = crate::scoring::classify_path(path.driver, PathKind::Unknown, flags, None);
+        if path.driver == DriverKind::Zerotier {
+            // ZeroTier classifies every received datagram and supplies no
+            // endpoint snapshots. A verified direct packet clears the relay penalty.
+            self.router
+                .set_link_path(peer, link, class.relay, class.tcp, now);
+        } else {
+            // Other libraries may omit hints for a known control-plane relay.
             self.router
                 .set_link_hints(peer, link, class.relay, class.tcp, now);
         }
@@ -3901,6 +3908,47 @@ mod tests {
         };
         actor.config.peers.insert("peer".into(), config);
         (actor, peer)
+    }
+
+    #[tokio::test]
+    async fn zerotier_relay_tracks_authenticated_packets_without_clearing_other_hints() {
+        let (mut actor, peer) = crowded_peer(1);
+        actor.configure_peers();
+        let now = Instant::now();
+        let mut remote = establish_remote_initiated_session(&mut actor, &peer, now);
+        let payload = ProbePayload {
+            probe_seq: 1,
+            sent_time_us: 1,
+        }
+        .encode();
+        for driver in [DriverKind::Netbird, DriverKind::Zerotier] {
+            let path = Path::new(driver, actor.config.peers["peer"].underlay[&driver][0]);
+            let link = path.id();
+            let relay = |actor: &EngineActor| {
+                actor
+                    .router
+                    .links("peer")
+                    .into_iter()
+                    .find(|l| l.id == link)
+                    .unwrap()
+                    .relay
+            };
+            let first = remote.encrypt(FrameType::ProbeReq, 0, &payload).unwrap();
+            actor.inbound(path, FLAG_RELAY_PATH, &first, now).await;
+            assert!(relay(&actor));
+
+            let direct = remote.encrypt(FrameType::ProbeReq, 0, &payload).unwrap();
+            let mut invalid = direct.clone();
+            *invalid.last_mut().unwrap() ^= 1;
+            actor.inbound(path, 0, &invalid, now).await;
+            assert!(relay(&actor));
+            actor.inbound(path, 0, &direct, now).await;
+            assert_eq!(relay(&actor), driver != DriverKind::Zerotier, "{driver}");
+
+            let fallback = remote.encrypt(FrameType::ProbeReq, 0, &payload).unwrap();
+            actor.inbound(path, FLAG_RELAY_PATH, &fallback, now).await;
+            assert!(relay(&actor));
+        }
     }
 
     #[test]

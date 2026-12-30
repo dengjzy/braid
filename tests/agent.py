@@ -46,6 +46,7 @@ API_CHECKS = [
 ZT_CASES = {
     "UB-ZT-INTEROP": ["wake", "native-first", "busy-port", "relay-native-first", "rust-pair"],
     "UB-ZT-ROOT": ["root-only", "standby-only"],
+    "UB-ZT-P2P": ["idle-p2p"],
     "UB-ZT-REFRESH": ["renew"],
     "UB-ZT-EXPIRY": ["expire"],
 }
@@ -63,6 +64,10 @@ PROVIDERS = {
         "tests::retry_reintroduces_client_to_controller_after_unusable_reply",
         "tests::wake_reuses_a_free_port_and_falls_back_if_occupied",
         "tests::silent_planet_clears_the_unreachable_port_hint",
+        "transport::tests::direct_expiry_is_not_extended_by_unanswered_maintenance",
+        "transport::tests::public_and_lan_challenges_are_independent_and_bounded",
+        "transport::tests::udp_peer_errors_back_off_until_a_packet_arrives",
+        "transport::tests::udp_socket_failure_still_propagates_after_a_peer_error",
         "transport::tests::quick_replies_do_not_trigger_repeated_gathers",
         "transport::tests::delayed_refresh_is_valid_only_in_the_current_cycle",
         "transport::tests::shutdown_only_reports_safe_controller_failures",
@@ -264,6 +269,7 @@ def execute(case, work, env, result):
             "engine::tests::crowded_peer_preserves_each_enabled_channel_at_the_path_limit",
             "engine::tests::authenticated_probe_can_replace_a_redundant_down_address_at_capacity",
             "engine::tests::restarted_peer_gets_one_sync_on_its_new_path_after_cooldown",
+            "engine::tests::zerotier_relay_tracks_authenticated_packets_without_clearing_other_hints",
             "engine::channel::io::tests::confirmed_shutdown_preserves_retry_reason_without_quarantine",
             "peer_sync_keeps_known_ips_and_can_reintroduce_a_locally_removed_peer",
             "disabling_peer_sync_prevents_reintroduction_from_a_stale_hub",
