@@ -1073,6 +1073,80 @@ mod tests {
     }
 
     #[test]
+    fn synced_underlay_preserves_the_first_address_of_each_driver() {
+        use DriverKind::{Easytier, Netbird, Tailscale, Zerotier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("braid.yaml");
+        fs::write(&path, OVERLAY).unwrap();
+        let signer = Identity::generate();
+        let peer_key = Identity::generate().public_key();
+        let record = |underlay| {
+            SignedPeer::sign(
+                &signer,
+                "nas".into(),
+                "10.173.0.10".parse().unwrap(),
+                peer_key,
+                vec![],
+                underlay,
+                None,
+                &[],
+                0,
+            )
+            .unwrap()
+        };
+        let addr = |i| SocketAddr::from(([192, 0, 2, i], 7734));
+        let crowded = BTreeMap::from([
+            (Tailscale, (1..=6).map(addr).collect()),
+            (Netbird, vec![addr(7)]),
+            (Easytier, vec![addr(8)]),
+            (Zerotier, vec![addr(9)]),
+        ]);
+        let mut expected = crowded.clone();
+        expected.get_mut(&Tailscale).unwrap().pop();
+        let announce = record(crowded.clone());
+        let saved = || {
+            BraidConfig::load(&path).unwrap().peers["nas"]
+                .underlay
+                .clone()
+        };
+
+        // A new peer and an oversized local address book need the same cap.
+        assert!(BraidConfig::upsert_synced_peer(&path, &announce).unwrap());
+        assert_eq!(saved(), expected);
+        let edit = |underlay| {
+            BraidConfig::apply_peer_edit(
+                &path,
+                "nas",
+                &PeerEdit {
+                    underlay: Some(underlay),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        edit(crowded.clone());
+        assert!(BraidConfig::upsert_synced_peer(&path, &record(BTreeMap::new())).unwrap());
+        assert_eq!(saved(), expected);
+
+        // A newly announced channel may replace a redundant address, but
+        // later alternatives must not displace the saved first addresses.
+        let mut full = crowded;
+        full.remove(&Zerotier);
+        edit(full);
+        let update = record(BTreeMap::from([
+            (Netbird, vec![addr(10)]),
+            (
+                Zerotier,
+                vec!["192.0.2.9:0".parse().unwrap(), addr(9), addr(11)],
+            ),
+        ]));
+        assert!(BraidConfig::upsert_synced_peer(&path, &update).unwrap());
+        assert_eq!(saved(), expected);
+        assert!(!BraidConfig::upsert_synced_peer(&path, &update).unwrap());
+    }
+
+    #[test]
     fn membership_persistence_respects_local_metadata_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("braid.yaml");
@@ -2226,22 +2300,32 @@ impl BraidConfig {
                 && !v4.is_broadcast()
                 && !overlay.contains(&v4)
         }
-        fn trim_underlay(
-            underlay: &mut BTreeMap<DriverKind, Vec<SocketAddr>>,
-            max: usize,
-        ) -> bool {
-            let mut changed = false;
-            let mut remaining = max;
-            for addresses in underlay.values_mut() {
-                if addresses.len() > remaining {
-                    addresses.truncate(remaining);
-                    changed = true;
-                }
-                remaining = remaining.saturating_sub(addresses.len());
+        type Underlay = BTreeMap<DriverKind, Vec<SocketAddr>>;
+        fn merge_underlay(saved: &Underlay, incoming: &Underlay, overlay: Ipv4Net) -> Underlay {
+            fn endpoints(map: &Underlay) -> impl Iterator<Item = (DriverKind, SocketAddr)> + '_ {
+                map.iter()
+                    .flat_map(|(&driver, addrs)| addrs.iter().map(move |&addr| (driver, addr)))
             }
-            let before = underlay.len();
-            underlay.retain(|_, addresses| !addresses.is_empty());
-            changed || underlay.len() != before
+
+            // Reserve one address per driver before spending the remaining
+            // slots on alternatives. Saved endpoints win within each pass.
+            let mut merged = Underlay::new();
+            let mut remaining = MAX_SYNCED_UNDERLAY;
+            for first_only in [true, false] {
+                let announced = endpoints(incoming).filter(|(_, addr)| allowed(addr, overlay));
+                for (driver, addr) in endpoints(saved).chain(announced) {
+                    if remaining == 0 {
+                        return merged;
+                    }
+                    let list = merged.entry(driver).or_default();
+                    if (first_only && !list.is_empty()) || list.contains(&addr) {
+                        continue;
+                    }
+                    list.push(addr);
+                    remaining -= 1;
+                }
+            }
+            merged
         }
         let _guard = config_edit_lock();
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -2299,40 +2383,14 @@ impl BraidConfig {
                     entry.insert("static_direct".into(), serde_yaml::Value::Sequence(seq));
                 }
             }
-            {
-                let mut merged = existing_cfg.underlay.clone();
-                let mut underlay_changed = trim_underlay(&mut merged, MAX_SYNCED_UNDERLAY);
-                for (&driver, addrs) in &record.underlay {
-                    for addr in addrs {
-                        if merged.values().map(Vec::len).sum::<usize>() >= MAX_SYNCED_UNDERLAY {
-                            break;
-                        }
-                        if !allowed(addr, current.overlay.cidr) {
-                            continue;
-                        }
-                        let list = merged.entry(driver).or_default();
-                        if !list.contains(addr) {
-                            list.push(*addr);
-                            underlay_changed = true;
-                        }
-                    }
-                }
-                if underlay_changed {
-                    changed = true;
-                    let mut map = serde_yaml::Mapping::new();
-                    for (driver, addrs) in merged {
-                        map.insert(
-                            serde_yaml::Value::from(driver.to_string()),
-                            serde_yaml::Value::Sequence(
-                                addrs
-                                    .iter()
-                                    .map(|a| serde_yaml::Value::from(a.to_string()))
-                                    .collect(),
-                            ),
-                        );
-                    }
-                    entry.insert("underlay".into(), serde_yaml::Value::Mapping(map));
-                }
+            let merged = merge_underlay(
+                &existing_cfg.underlay,
+                &record.underlay,
+                current.overlay.cidr,
+            );
+            if merged != existing_cfg.underlay {
+                entry.insert("underlay".into(), serde_yaml::to_value(merged)?);
+                changed = true;
             }
             if current.mesh.sync_metadata && record.updated_ms > existing_cfg.meta_updated_ms {
                 let note = record.note_option();
@@ -2377,37 +2435,9 @@ impl BraidConfig {
                     );
                 }
             }
-            if !record.underlay.is_empty() {
-                let mut map = serde_yaml::Mapping::new();
-                let mut total = 0;
-                for (driver, addrs) in &record.underlay {
-                    if total >= MAX_SYNCED_UNDERLAY {
-                        break;
-                    }
-                    let mut list = Vec::new();
-                    for addr in addrs {
-                        if total + list.len() >= MAX_SYNCED_UNDERLAY {
-                            break;
-                        }
-                        if allowed(addr, current.overlay.cidr) && !list.contains(addr) {
-                            list.push(*addr);
-                        }
-                    }
-                    if !list.is_empty() {
-                        total += list.len();
-                        map.insert(
-                            serde_yaml::Value::from(driver.to_string()),
-                            serde_yaml::Value::Sequence(
-                                list.iter()
-                                    .map(|a| serde_yaml::Value::from(a.to_string()))
-                                    .collect(),
-                            ),
-                        );
-                    }
-                }
-                if !map.is_empty() {
-                    entry.insert("underlay".into(), serde_yaml::Value::Mapping(map));
-                }
+            let underlay = merge_underlay(&Underlay::new(), &record.underlay, current.overlay.cidr);
+            if !underlay.is_empty() {
+                entry.insert("underlay".into(), serde_yaml::to_value(underlay)?);
             }
             if current.mesh.sync_metadata && record.updated_ms > 0 {
                 let note = record.note_option();

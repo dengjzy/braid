@@ -266,6 +266,7 @@ def execute(case, work, env, result):
         return rust_result(out, [
             *MEMBERSHIP_CHECKS, *API_CHECKS,
             "webui::embedded_panel_matches_build_input",
+            "config::tests::synced_underlay_preserves_the_first_address_of_each_driver",
             "engine::tests::crowded_peer_preserves_each_enabled_channel_at_the_path_limit",
             "engine::tests::authenticated_probe_can_replace_a_redundant_down_address_at_capacity",
             "engine::tests::restarted_peer_gets_one_sync_on_its_new_path_after_cooldown",
