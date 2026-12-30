@@ -31,7 +31,7 @@
 通常无需配置额外的公网端口映射。内嵌 Rust 通道有两层 UDP 地址。
 
 - 网络内的地址由 ZeroTier 分配，`drivers.zerotier.listen_port` 是 Braid 在这个地址上收包的端口，范围为 1–65535。默认 7733，已有配置如 7734 可以继续用。多个通道使用不同的虚拟地址，可以填写相同端口号。若有成员间访问策略，请允许相应的网络内 UDP 流量。
-- 外层套接字最初由系统分配临时端口。休眠会释放套接字。同一进程内再次唤醒同一身份时，优先尝试上次分配的端口，若已被占用则重新分配。底层网络需要允许 UDP 出站和相应回包，严格的网络策略可能影响直连。[官方客户端的端口说明](https://docs.zerotier.com/routertips/)中提到的 9993 不用填到这里。见实现中的[外层绑定](../crates/braid-zt/src/lib.rs)和[网络内地址](../crates/braid-zt/src/transport.rs)。
+- 外层套接字最初由系统分配临时端口。休眠会释放套接字。同一进程内再次唤醒同一身份时，优先尝试上次分配的端口，若已被占用则重新分配。连续三轮没有收到根节点的有效握手回复后，下一次启动会让系统重新选择端口。底层网络需要允许 UDP 出站和相应回包，严格的网络策略可能影响直连。[官方客户端的端口说明](https://docs.zerotier.com/routertips/)中提到的 9993 不用填到这里。见实现中的[外层绑定](../crates/braid-zt/src/lib.rs)和[网络内地址](../crates/braid-zt/src/transport.rs)。
 
 ### 验证具体通道
 
@@ -102,9 +102,9 @@ Linux x86-64 版集成 Rust 通道。使用独立身份，直连 Planet、验证
 
 ### 分辨启动超时和数据不通
 
-1. 若设备另装了官方客户端，可用 `zerotier-cli info`、`listnetworks`、`listpeers` 检查同一网络。[官方状态说明](https://docs.zerotier.com/cli/)中的 `ONLINE` 反映根节点可达性。再核对网络为 `OK`、有受管 IPv4、实际流量走对应网卡。两套客户端各自使用独立身份。
-2. `request 4 timed out` 表示等待根节点返回控制器身份超时。`request 11 timed out` 表示等待网络配置超时，不能据此判定成员未获授权。通道启动期间会回答根节点已认证的反向握手。快速换端口时，旧路径可能暂时有效，详见 [ZeroTier One 的路径选择](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/node/Peer.cpp#L114-L155)。配置阶段在同一个套接字上最多发送六次请求，等待总计约 27 秒。
-3. 两端均运行后再测 `braid ping`，单看 ZeroTier 的结果，排除已跳过的休眠路径。官方以太网客户端需要通过 [ARP 多播组](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/node/Switch.cpp#L354-L366)解析地址，验证时要覆盖两端分别先发起的情形。同一待解析地址的查询间隔至少 3 秒。在仅中继模式下，通道也会忽略对端的直连握手，避免对端选用无法收包的路径。
+1. 先在两台机器上执行 `braid components --json`。清单中缺少 `zerotier` 时，检查正在运行的进程实际加载的配置、构建包含的通道和 `drivers.zerotier`。只设置 `peers.<节点名>.underlay.zerotier` 不会启用本机通道。若设备另装了官方客户端，可用 `zerotier-cli info`、`listnetworks`、`listpeers` 检查同一网络。[官方状态说明](https://docs.zerotier.com/cli/)中的 `ONLINE` 反映根节点可达性。再核对网络为 `OK`、有受管 IPv4、实际流量走对应网卡。两套客户端各自使用独立身份。
+2. `request 4 timed out` 表示等待根节点返回控制器身份超时。`request 11 timed out` 表示等待网络配置超时，不能据此判定成员未获授权。通道启动期间会回答根节点已认证的反向握手。快速换端口时，旧路径可能暂时有效，详见 [ZeroTier One 的路径选择](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/node/Peer.cpp#L114-L155)。配置阶段在同一个套接字上最多发送六次请求，等待总计约 27 秒。请求超时时，Braid 会在现有等待时间内检查其他已完成认证的根节点，确认它们返回相同的控制器公钥后再尝试切换。控制器明确拒绝时停止尝试。
+3. 若双方均已取得受管 IPv4，但 `braid status` 里没有对应的 ZeroTier 路径，检查对端地址。没有其他可用路径交换地址时，可以在已有配对记录的 `underlay.zerotier` 中填写对端内嵌通道的受管 IPv4 和监听端口。系统版客户端通常会分配到另一个地址。两端均运行后再测 `braid ping`，单看 ZeroTier 的结果，排除已跳过的休眠路径。官方以太网客户端需要通过 [ARP 多播组](https://github.com/zerotier/ZeroTierOne/blob/1.16.2/node/Switch.cpp#L354-L366)解析地址，验证时要覆盖两端分别先发起的情形。Braid 在同一轮向控制器和当前根节点分别查询地址。每个回复都需要匹配请求来源和序号，收到候选节点后仍须验证成员身份和地址归属。同一待解析地址的查询间隔至少 3 秒。在仅中继模式下，通道也会忽略对端的直连握手，避免对端选用无法收包的路径。
 4. 若通道启动后又重试，记录代次、间隔和最近一次错误。Rust 通道自上次接受签名配置约 90 秒后开始申请续期，每 10 秒重试，接受本轮内先前请求的延迟响应。150 秒内仍未取得有效续期就会关闭该通道并报告 `ZeroTier controller refresh timed out`。控制器明确拒绝、配置校验失败、受管地址变化各有单独的错误信息。单凭重试间隔无法确认原因。
 5. 在隔离环境运行[官方客户端互通、配置续期和到期测试](TESTING.md#zerotier-官方实现对照)，无需访问 Central。分享结果时只提供版本、状态、时间和计数。
 

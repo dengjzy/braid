@@ -30,7 +30,7 @@ async fn connect(dir: &Path, identity: &Path) -> Result<Node> {
     Node::connect_via(me, vec![root]).await
 }
 
-async fn reopen(node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> {
+async fn reopen(mut node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> {
     let before = node.config(net).await?.ip;
     let Node { me, udp, root, .. } = node;
     let addr = udp.local_addr()?;
@@ -41,7 +41,7 @@ async fn reopen(node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> {
         None
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let next = Node::connect_via(me, vec![root]).await?;
+    let mut next = Node::connect_via(me, vec![root]).await?;
     ensure!(
         (next.udp.local_addr()? != addr) == busy,
         "incorrect wake port"
@@ -51,18 +51,37 @@ async fn reopen(node: Node, net: u64, busy: bool) -> Result<(Node, Policy)> {
     Ok((next, cfg))
 }
 
-async fn rust_pair(dir: &Path, net: u64, first: &Engine) -> Result<()> {
-    let node = connect(dir, &dir.join("second")).await?;
+async fn rust_pair(dir: &Path, net: u64, first: &Engine, root_only: bool) -> Result<()> {
+    let mut node = connect(dir, &dir.join("second")).await?;
     let cfg = node.config(net).await?;
+    node.relay_only = root_only;
     let mut other = Engine::start(node, cfg, 7734).await?;
     ensure!(first.local_addr() != other.local_addr());
+    if root_only {
+        // Neither peer has sent a payload or looked up the other. Keep both
+        // signed configurations, but remove the controller before discovery.
+        fs::write(dir.join("configured"), b"ok")?;
+        timeout(Duration::from_secs(10), async {
+            while !dir.join("controller-stopped").exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("lab controller did not stop")?;
+        ensure!(first.is_online() && other.is_online(), "early channel exit");
+    }
     for size in SIZES {
         for (src, dst) in [(first, &other), (&other, first)] {
             let bytes = payload(size);
             src.send_to(&bytes, dst.local_addr()).await?;
             let mut buf = [0; 1500];
-            let (len, from, _) =
-                timeout(Duration::from_secs(18), dst.recv_from(&mut buf)).await??;
+            let (len, from, flags) = timeout(Duration::from_secs(18), dst.recv_from(&mut buf))
+                .await
+                .context("missing Rust peer UDP payload")??;
+            ensure!(
+                !root_only || flags == FLAG_RELAY_PATH,
+                "expected root relay"
+            );
             ensure!(
                 from == src.local_addr() && buf[..len] == bytes,
                 "wrong Rust peer data"
@@ -87,14 +106,17 @@ async fn official_udp() -> Result<()> {
     let dir = std::path::PathBuf::from(std::env::var("BRAID_ZT_LAB")?);
     let case = std::env::var("BRAID_ZT_CASE")?;
     let net = u64::from_str_radix(&read_to_string(dir.join("network"))?, 16)?;
-    let node = connect(&dir, &dir).await?;
+    let mut node = connect(&dir, &dir).await?;
     let (mut node, cfg) = if matches!(case.as_str(), "wake" | "busy-port") {
         reopen(node, net, case == "busy-port").await?
     } else {
         let cfg = node.config(net).await?;
         (node, cfg)
     };
-    let relay = matches!(case.as_str(), "busy-port" | "relay-native-first");
+    let relay = matches!(
+        case.as_str(),
+        "busy-port" | "relay-native-first" | "root-only"
+    );
     node.relay_only = relay;
     let started = Instant::now();
     let mut engine = Engine::start(node, cfg, 7734).await?;
@@ -114,8 +136,8 @@ async fn official_udp() -> Result<()> {
         );
         return Ok(());
     }
-    if case == "rust-pair" {
-        rust_pair(&dir, net, &engine).await?;
+    if matches!(case.as_str(), "rust-pair" | "root-only") {
+        rust_pair(&dir, net, &engine, case == "root-only").await?;
         return engine.shutdown().await;
     }
     let ip: Ipv4Addr = read_to_string(dir.join("target"))?.parse()?;

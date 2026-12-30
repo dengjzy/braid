@@ -93,18 +93,20 @@ cargo test --locked --offline -p braid-core --features embedded --test mesh_sync
 
 ### ZeroTier 官方实现对照
 
-在 Linux 测试机预装 `zerotier-one`、`zerotier-cli` 和 `zerotier-idtool`，参考版本为 1.16.2。需要允许嵌套网络命名空间、网桥、veth 和 TAP。以下三项单独运行，默认的 `full` 不依赖官方程序。
+在 Linux 测试机预装 `zerotier-one`、`zerotier-cli` 和 `zerotier-idtool`，参考版本为 1.16.2。需要允许嵌套网络命名空间、网桥、veth 和 TAP。以下四项单独运行，默认的 `full` 不依赖官方程序。
 
 ```sh
 python3 -B tests/agent.py UB-ZT-INTEROP --json
+python3 -B tests/agent.py UB-ZT-ROOT --json
 python3 -B tests/agent.py UB-ZT-REFRESH --json
 python3 -B tests/agent.py UB-ZT-EXPIRY --json
 python3 -B tests/agent.py zt --json
 ```
 
-最后一条依次运行前三项。[测试脚本](../tests/zt_interop.py)在只有环回接口的空命名空间里创建本地根节点、控制器和一条无外部上行的网桥。各进程使用临时目录和独立身份，不读取系统服务的状态。控制器对这条隔离网络自动授权。脚本结束时回收进程、身份和网络。不能将测试配置用于真实租户。
+最后一条依次运行前四项。[测试脚本](../tests/zt_interop.py)在只有环回接口的空命名空间里创建本地根节点、控制器和一条无外部上行的网桥。各进程使用临时目录和独立身份，不读取系统服务的状态。控制器对这条隔离网络自动授权。脚本结束时回收进程、身份和网络。不能将测试配置用于真实租户。
 
 - **UB-ZT-INTEROP** 每个场景都从空状态开始。Rust 通道快速重开时，验证复用原 UDP 端口。占用旧端口时，验证改用新端口、重新获得同一受管 IPv4 并经中继通信。官方客户端分别在常规模式和中继模式下先发起请求，确保无需 Rust 端提前发业务数据即可完成地址解析。四项均在预热后逐字节核对 32、512、1380 字节的 UDP 载荷，并要求本地拒绝发送 1381 字节的载荷。第五项验证两个 Rust 通道使用不同身份双向各 3 次。
+- **UB-ZT-ROOT** 两个 Rust 通道在取得签名配置、尚未互相发送数据时，停止隔离控制器并保持根节点运行。验证双方能通过根节点发现对端，双向收发 32、512、1380 字节的 UDP 载荷，并检查中继标记。配置过期后仍须停止通道。
 - **UB-ZT-REFRESH** 仅在临时控制器上将测试路径的 UDP 载荷上限设为 640 字节，要求实际观察到启动配置和续期回复发生分片。检查 Rust 完成整包认证和签名配置验证。保持同一个通道实例，预热和三次回显后每 10 秒再收发一次，共 25 次。覆盖超过 210 秒的通信，跨越配置不续期时的 150 秒上限。此项需约四分钟。
 - **UB-ZT-EXPIRY** Rust 通道拿到签名配置后，只停止隔离环境中创建的控制器，保留根节点在线。检查通道在 150 至 165 秒内停止，并返回明确的续期超时原因。此项需约三分钟。
 

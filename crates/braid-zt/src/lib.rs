@@ -123,6 +123,43 @@ struct Root {
     addr: SocketAddr,
     key: Key,
 }
+
+// A root that answered HELLO is not necessarily able to reach the controller.
+// Only use a standby after its own WHOIS confirms the same controller identity.
+enum RootCheck {
+    Hello([u8; 8]),
+    Ready,
+    Lookup([u8; 8]),
+    Verified,
+    Previous,
+}
+
+fn controller_public(result: &[u8], id: Id) -> Result<[u8; 64]> {
+    ensure!(
+        result.len() >= 71 && result[..5] == id && result[5] == 0,
+        "invalid identity"
+    );
+    Ok(result[6..70].try_into()?)
+}
+
+impl RootCheck {
+    fn observe(&mut self, p: &[u8], id: Id, public: Option<&[u8; 64]>) {
+        if p.len() < 37 || p[27] != 3 {
+            return;
+        }
+        match self {
+            Self::Hello(nonce) if p[28] == 1 && p[29..37] == *nonce => *self = Self::Ready,
+            Self::Lookup(nonce) if p[28] == 4 && p[29..37] == *nonce => {
+                if public.is_some_and(|pk| controller_public(&p[37..], id).is_ok_and(|v| v == *pk))
+                {
+                    *self = Self::Verified;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn roots(me: &Local) -> Result<Vec<Root>> {
     let mut result = Vec::new();
     let mut p = &PLANET[178..];
@@ -167,6 +204,7 @@ struct Node {
     me: Local,
     udp: UdpSocket,
     root: Root,
+    standby: Vec<(Root, RootCheck)>,
     relay_only: bool,
 }
 
@@ -190,6 +228,16 @@ impl PortHint {
         }
         Ok(socket)
     }
+
+    // Only forget our own failed binding. A newer connection may already
+    // have stored a different port while this one waited for the planet.
+    fn forget(&self, id: Id, port: u16) {
+        if let Ok(mut hint) = self.0.lock() {
+            if *hint == Some((id, port)) {
+                *hint = None;
+            }
+        }
+    }
 }
 
 impl Node {
@@ -199,15 +247,18 @@ impl Node {
     }
     async fn connect_via(me: Local, roots: Vec<Root>) -> Result<Self> {
         static PORT: PortHint = PortHint(std::sync::Mutex::new(None));
-        let udp = PORT.bind(me.id).await?;
+        Self::connect_with_hint(me, roots, &PORT).await
+    }
+    async fn connect_with_hint(me: Local, mut roots: Vec<Root>, hint: &PortHint) -> Result<Self> {
+        let udp = hint.bind(me.id).await?;
         let mut buf = [0; fragments::MAX_PACKET + 1];
         let mut packets = fragments::Packets::default();
         for _ in 0..3 {
-            let mut pending = Vec::new();
+            let mut pending = Vec::<[u8; 8]>::new();
             for r in &roots {
                 let p = me.hello(r.id, &r.key, r.addr);
                 udp.send_to(&p, r.addr).await?;
-                pending.push(p);
+                pending.push(p[..8].try_into()?);
             }
             let end = Instant::now() + Duration::from_secs(3);
             while let Ok(Ok((len, src))) =
@@ -224,21 +275,73 @@ impl Node {
                     if let Some(reply) = me.path_reply(&p, &root.key) {
                         udp.send_to(&reply, root.addr).await?;
                     } else if p.get(27..29) == Some(&[3, 1])
-                        && p.get(29..37) == Some(&pending[i][..8])
+                        && p.get(29..37) == Some(&pending[i][..])
                     {
+                        let root = roots.remove(i);
+                        pending.remove(i);
                         return Ok(Self {
                             me,
                             udp,
                             relay_only: false,
-                            root: roots.into_iter().nth(i).unwrap(),
+                            root,
+                            standby: roots
+                                .into_iter()
+                                .zip(pending.into_iter().map(RootCheck::Hello))
+                                .collect(),
                         });
                     }
                 }
             }
         }
+        hint.forget(me.id, udp.local_addr()?.port());
         anyhow::bail!("no authenticated planet reply")
     }
-    async fn request(&self, id: Id, key: &Key, verb: u8, data: &[u8]) -> Result<Vec<u8>> {
+    // Probe one standby inside an existing retry window. Never wait separately
+    // for it: an earlier controller reply or rejection can still arrive.
+    async fn retry_root(&mut self, id: Id, more_retries: bool) -> Result<()> {
+        if let Some((root, check)) = self
+            .standby
+            .iter_mut()
+            .find(|(_, c)| matches!(c, RootCheck::Verified))
+        {
+            std::mem::swap(&mut self.root, root);
+            *check = RootCheck::Previous;
+        }
+        if more_retries {
+            if let Some((root, check)) = self
+                .standby
+                .iter_mut()
+                .find(|(_, c)| matches!(c, RootCheck::Ready))
+            {
+                let query = self.me.packet(root.id, 4, &id, &root.key);
+                if self.udp.send_to(&query, root.addr).await.is_ok() {
+                    *check = RootCheck::Lookup(query[..8].try_into()?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A delayed, authenticated reply may have taken a previously selected
+    // relay. Keep that working route for the announcement and renewal.
+    fn prefer_reply_path(&mut self, src: SocketAddr) {
+        if let Some((root, _)) = self
+            .standby
+            .iter_mut()
+            .find(|(r, c)| r.addr == src && matches!(c, RootCheck::Previous))
+        {
+            std::mem::swap(&mut self.root, root);
+        }
+    }
+
+    async fn request(
+        &mut self,
+        id: Id,
+        key: &Key,
+        verb: u8,
+        data: &[u8],
+        public: Option<&[u8; 64]>,
+    ) -> Result<Vec<u8>> {
         let mut buf = [0; fragments::MAX_PACKET + 1];
         let mut packets = fragments::Packets::default();
         // After a quick wake, a root can still prefer our previous UDP port
@@ -259,14 +362,37 @@ impl Node {
             pending.push(req[..8].try_into()?);
             self.udp.send_to(&req, self.root.addr).await?;
             let end = Instant::now() + Duration::from_secs(wait);
-            while let Ok(Ok((len, src))) =
-                tokio::time::timeout_at(end, self.udp.recv_from(&mut buf)).await
-            {
+            loop {
+                let (len, src) =
+                    match tokio::time::timeout_at(end, self.udp.recv_from(&mut buf)).await {
+                        Ok(Ok(packet)) => packet,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            if verb == 11 && public.is_some() && pending.len() < waits.len() {
+                                self.retry_root(id, pending.len() + 1 < waits.len()).await?;
+                            }
+                            break;
+                        }
+                    };
                 let Some(mut p) = packets.accept(self.me.id, src, &buf[..len]) else {
                     continue;
                 };
                 let root = p[13..18] == self.root.id && src == self.root.addr;
                 if !root && p[13..18] != id {
+                    if let Some((other, check)) = self
+                        .standby
+                        .iter_mut()
+                        .find(|(r, _)| src == r.addr && p[13..18] == r.id)
+                    {
+                        if decode(&mut p, &other.key).is_ok() {
+                            if let Some(reply) = self.me.path_reply(&p, &other.key) {
+                                // A failed optional probe must not abort the active request.
+                                let _ = self.udp.send_to(&reply, other.addr).await;
+                            } else {
+                                check.observe(&p, id, public);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let sender_key = if root { &self.root.key } else { key };
@@ -289,6 +415,7 @@ impl Node {
                     eprintln!("reassembled controller packet during startup");
                 }
                 if verb == 11 && p[27] == 12 {
+                    self.prefer_reply_path(src);
                     return Ok(p.split_off(28));
                 }
                 if p.len() >= 37 && p[28] == verb && pending.iter().any(|nonce| p[29..37] == *nonce)
@@ -297,6 +424,9 @@ impl Node {
                         anyhow::bail!("request rejected {:?}", p.get(37));
                     }
                     if p[27] == 3 {
+                        if verb == 11 {
+                            self.prefer_reply_path(src);
+                        }
                         return Ok(p.split_off(37));
                     }
                 }
@@ -304,15 +434,13 @@ impl Node {
         }
         anyhow::bail!("request {verb} timed out after {} attempts", pending.len())
     }
-    async fn lookup(&self, id: Id) -> Result<[u8; 64]> {
-        let result = self.request(self.root.id, &self.root.key, 4, &id).await?;
-        ensure!(
-            result.len() >= 71 && result[..5] == id && result[5] == 0,
-            "invalid identity"
-        );
-        Ok(result[6..70].try_into()?)
+    async fn lookup(&mut self, id: Id) -> Result<[u8; 64]> {
+        let result = self
+            .request(self.root.id, &self.root.key.clone(), 4, &id, None)
+            .await?;
+        controller_public(&result, id)
     }
-    async fn config(&self, net: u64) -> Result<Policy> {
+    async fn config(&mut self, net: u64) -> Result<Policy> {
         let id = net.to_be_bytes()[..5].try_into()?;
         let public = self
             .lookup(id)
@@ -321,9 +449,10 @@ impl Node {
         let key = self.me.agree(&public)?;
         let data = metadata(net);
         let raw = self
-            .request(id, &key, 11, &data)
+            .request(id, &key, 11, &data, Some(&public))
             .await
             .context("ZeroTier network configuration")?;
+        self.standby.clear();
         Policy::load(&raw, net, self.me.id, public, key)
     }
 }
@@ -333,7 +462,7 @@ impl Node {
 async fn live() -> Result<()> {
     let dir = std::env::var("ZT_TEST_DIR")?;
     let me = Local::load(Path::new(&dir))?;
-    let node = Node::connect(me).await?;
+    let mut node = Node::connect(me).await?;
     eprintln!("planet authenticated");
     let data = node
         .config(u64::from_str_radix(&std::env::var("ZT_TEST_NET")?, 16)?)
@@ -374,7 +503,7 @@ async fn pair() -> Result<((Node, Policy), (Node, Policy))> {
     let net = u64::from_str_radix(&std::env::var("ZT_TEST_NET")?, 16)?;
     let mut nodes = Vec::new();
     for path in [Path::new(&dir).to_path_buf(), Path::new(&dir).join("b")] {
-        let node = Node::connect(Local::load(&path)?).await?;
+        let mut node = Node::connect(Local::load(&path)?).await?;
         let cfg = node.config(net).await?;
         node.announce(&cfg).await?;
         nodes.push((node, cfg));
@@ -389,11 +518,11 @@ async fn pair() -> Result<((Node, Policy), (Node, Policy))> {
 #[tokio::test]
 #[ignore]
 async fn live_gather() -> Result<()> {
-    let ((a, p), (b, q)) = pair().await?;
+    let ((mut a, p), (b, q)) = pair().await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let g = gather(&p, q.ip);
     for (id, key) in [(p.ctrl, &p.key)] {
-        let result = timeout(Duration::from_secs(4), a.request(id, key, 13, &g)).await;
+        let result = timeout(Duration::from_secs(4), a.request(id, key, 13, &g, None)).await;
         let data = result??;
         ensure!(
             data.len() >= 29 && data[24..].chunks_exact(5).any(|v| v == b.me.id),

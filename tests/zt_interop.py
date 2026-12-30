@@ -188,14 +188,14 @@ def lab(outside, binary, scenario):
         native_ns = machine(stack, "nativev", 3)
         rust_ns = machine(stack, "rustv", 4)
         moon = local_moon(base, root)
-        daemon(stack, root, root_ns, moon)
+        _, _, root_process = daemon(stack, root, root_ns, moon)
         controller, _, controller_process = daemon(stack, control, [], moon,
                                                   split_config=scenario == "renew")
         nid = network(control, controller)
         identity(rust)
         shutil.copyfile(root / "identity.public", rust / "moon.public")
         (rust / "network").write_text(nid)
-        if scenario == "rust-pair":
+        if scenario in ("rust-pair", "root-only"):
             (rust / "second").mkdir()
             identity(rust / "second")
         elif scenario != "expire":
@@ -216,14 +216,20 @@ def lab(outside, binary, scenario):
                    BRAID_ZT_LAB=str(rust), BRAID_ZT_CASE=scenario)
         test = spawn(stack, *rust_ns, binary, "--ignored", "--show-output", "--exact", "lab::official_udp",
                      env=env, quiet=False)
-        if scenario == "expire":
+        if scenario in ("expire", "root-only"):
             wait_for(lambda: (rust / "configured").exists() or test.poll() is not None,
                      50, "initial Rust configuration")
             require((rust / "configured").exists(), "no signed configuration")
             # Stop only this lab's controller. Keep the root and client alive.
+            require(controller_process.poll() is None, "controller exited early")
             controller_process.terminate()
             controller_process.wait(timeout=5)
+            if scenario == "root-only":
+                require(root_process.poll() is None, "root exited before discovery")
+                (rust / "controller-stopped").touch()
         require(test.wait(timeout=295) == 0, "ZeroTier test failed")
+        if scenario == "root-only":
+            require(root_process.poll() is None, "root exited during discovery")
         if scenario.endswith("native-first"):
             require(peer.wait(timeout=3) == 0 and (rust / "done").exists(), "incomplete echoes")
     print("verified", scenario)

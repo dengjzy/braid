@@ -127,6 +127,7 @@ struct Query {
     peer: Option<Id>,
 }
 const QUERY_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_QUERIES: usize = 128;
 struct Pending {
     started: Instant,
     next_gather: Instant,
@@ -186,7 +187,7 @@ impl Mesh {
         }
     }
     fn begin_query(&mut self, ip: Option<Ipv4Addr>, peer: Option<Id>, now: Instant) -> bool {
-        if self.requests.len() >= 128
+        if self.requests.len() >= MAX_QUERIES
             || self.requests.values().any(|r| r.ip == ip && r.peer == peer)
         {
             return false;
@@ -215,23 +216,37 @@ impl Mesh {
         if !self.begin_query(ip, peer, now) {
             return Ok(());
         }
-        let (dst, verb, key, data) = if let Some(id) = peer {
-            (n.root.id, 4, &n.root.key, id.to_vec())
+        // Announcements go to both the controller and the root. They can
+        // have different views of the same ARP group. Track replies separately
+        // so an empty response cannot consume the other outstanding query.
+        let root = (n.root.id, &n.root.key);
+        let (verb, data, targets) = if let Some(id) = peer {
+            (4, id.to_vec(), [Some(root), None])
         } else {
-            (c.ctrl, 13, &c.key, gather(c, ip.unwrap()))
+            let fallback = (c.ctrl != n.root.id).then_some(root);
+            (
+                13,
+                gather(c, ip.unwrap()),
+                [Some((c.ctrl, &c.key)), fallback],
+            )
         };
-        let p = n.me.packet(dst, verb, &data, key);
-        self.requests.insert(
-            p[..8].try_into()?,
-            Query {
-                time: now,
-                dst,
-                verb,
-                ip,
-                peer,
-            },
-        );
-        n.udp.send_to(&p, n.root.addr).await?;
+        for (dst, key) in targets.into_iter().flatten() {
+            if self.requests.len() >= MAX_QUERIES {
+                break;
+            }
+            let p = n.me.packet(dst, verb, &data, key);
+            self.requests.insert(
+                p[..8].try_into()?,
+                Query {
+                    time: now,
+                    dst,
+                    verb,
+                    ip,
+                    peer,
+                },
+            );
+            n.udp.send_to(&p, n.root.addr).await?;
+        }
         Ok(())
     }
     async fn credentials(n: &Node, c: &Policy, id: Id, key: &Key) -> Result<()> {
